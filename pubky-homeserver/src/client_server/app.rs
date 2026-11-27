@@ -379,7 +379,7 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
         app
     };
 
-    if !state.context.config_toml.drive.webdav_enabled {
+    if !state.context.config_toml.drive.webdav {
         return Ok(app);
     }
 
