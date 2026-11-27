@@ -34,6 +34,7 @@ ignore unknown identifiers.
 - [Inbox](../docs/INBOX.md) — small pings to this homeserver's users; see also
   [its spam and abuse resistance](../docs/inbox-spam-resistance.md).
 - [CORS](../docs/deploy/cors.md) — CORS headers from the homeserver or a reverse proxy.
+- [WebDAV](../docs/WEBDAV.md) — read-only WebDAV share of each user's public folder.
 
 ## Library Usage
 
