@@ -21,7 +21,7 @@ use axum::{http::Method, middleware, routing::get, Router};
 use axum_server::Handle;
 use tokio::task::JoinHandle;
 
-use crate::shared::webdav::endpoint::{self as dav_endpoint, DavAccess};
+use crate::shared::webdav::endpoint as dav_endpoint;
 
 /// Admin password protected router.
 fn create_protected_router(password: &str) -> Router<AppState> {
@@ -70,8 +70,10 @@ pub(crate) fn create_app(state: AppState) -> axum::routing::IntoMakeService<Rout
         // server: it authenticates with Basic auth, which a browser caches and
         // attaches itself, so a page must never be able to drive it. Native
         // clients send no `Origin` and pass through — see `origin_rejection`.
-        // `DavEndpoint`'s own CORS is left in place but unreachable cross-origin.
-        .merge(dav_endpoint::router(DavAccess::ReadWrite, dav::dav_handler))
+        // There is deliberately no CORS layer on the admin share: origin
+        // rejection stands in for one, so `dav_endpoint::with_cors` is not used
+        // here (it is on the anonymous client share, which has no such guard).
+        .merge(dav_endpoint::router(dav::dav_handler))
         .with_state(state)
         // Outermost of the routes' layers, so it runs before any authentication.
         // There is deliberately no CORS layer: see `origin_rejection`.
