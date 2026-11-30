@@ -127,7 +127,7 @@ impl DavAccess {
     }
 
     /// Whether the share serves `method` at all.
-    fn allows(self, method: &Method) -> bool {
+    pub(crate) fn allows(self, method: &Method) -> bool {
         self.methods().contains(&method.as_str())
     }
 
