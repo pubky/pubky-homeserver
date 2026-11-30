@@ -17,10 +17,15 @@ for (const locked of [false, true]) {
     const sdk = Pubky.testnet();
     const signer = sdk.signer(Keypair.random());
     await signer.signup(HOMESERVER, await createSignupToken());
-    const session = await signer.signin("blob-recovery.test");
+    const session = await signer.signinBlocking("blob-recovery.test");
     const lock = locked ? await session.storage.lock(PATH, 30) : undefined;
     const exported = await session.exportLocalSecret();
     await sdk.restoreSession(exported);
+    // Both the rejected upload and its retry must still reach the bearer issuer.
+    const otherHost = Keypair.random().publicKey;
+    const otherHostId = otherHost.z32();
+    await signer.pkdns.publishHomeserverForce(otherHost);
+    t.equal((await sdk.getHomeserverOf(signer.publicKey))?.z32(), otherHostId);
     const originalFetch = globalThis.fetch;
     const statuses: number[] = [];
     const requests: Request[] = [];

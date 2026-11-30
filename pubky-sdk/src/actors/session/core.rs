@@ -115,8 +115,19 @@ impl PubkySession {
         method: Method,
         path: &str,
     ) -> Result<Response> {
-        let url = user_endpoint_url(self.info().public_key(), path)?;
-        let request = self.client.cross_request(method, url).await?;
+        let user = self.public_key();
+        let request = match self.credential.bound_homeserver().await {
+            Some(homeserver) => {
+                self.client
+                    .cross_request_via_homeserver(method, &homeserver, &user, path)
+                    .await?
+            }
+            None => {
+                self.client
+                    .cross_request(method, user_endpoint_url(&user, path)?)
+                    .await?
+            }
+        };
         let response = self.credential.send(request, &self.client).await?;
         self.client.check_http_status(response).await
     }

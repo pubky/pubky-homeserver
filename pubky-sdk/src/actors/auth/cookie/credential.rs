@@ -106,10 +106,6 @@ impl CookieCredential {
         }
     }
 
-    fn bound_homeserver(&self) -> Option<PublicKey> {
-        self.homeserver.read().ok().and_then(|hs| hs.clone())
-    }
-
     fn homeserver_for_unbound_session(
         user: &PublicKey,
         resolution: Result<Option<PublicKey>>,
@@ -290,7 +286,7 @@ impl SessionCredential for CookieCredential {
     }
 
     async fn signout(&self, client: &PubkyHttpClient) -> Result<()> {
-        let homeserver = match self.bound_homeserver() {
+        let homeserver = match self.bound_homeserver().await {
             Some(homeserver) => Some(homeserver),
             None => Self::resolve_unbound_homeserver(client, &self.user).await?,
         };
@@ -326,8 +322,8 @@ impl SessionCredential for CookieCredential {
         }
     }
 
-    async fn can_attach_to(&self, homeserver: &PublicKey) -> bool {
-        self.bound_homeserver().as_ref() == Some(homeserver)
+    async fn bound_homeserver(&self) -> Option<PublicKey> {
+        self.homeserver.read().ok().and_then(|hs| hs.clone())
     }
 
     async fn revalidate(
@@ -335,7 +331,7 @@ impl SessionCredential for CookieCredential {
         client: &PubkyHttpClient,
         user: &PublicKey,
     ) -> Result<Option<SessionInfo>> {
-        let bound_homeserver = self.bound_homeserver();
+        let bound_homeserver = self.bound_homeserver().await;
         let bind_on_success = bound_homeserver.is_none();
         let homeserver = match bound_homeserver {
             Some(homeserver) => Some(homeserver),
