@@ -1,4 +1,6 @@
 use super::*;
+use pubky_testnet::pubky::StoragePath;
+use pubky_testnet::pubky_common::storage_path::MAX_STORAGE_PATH_SEGMENT_LENGTH;
 
 /// `GET /account` on the homeserver's ICANN URL with an optional bearer.
 async fn get_account(
@@ -91,4 +93,54 @@ async fn account_requires_root_read_grant_and_survives_disable() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["disabled"], true);
+}
+
+/// Fill a compact quota patch with as many single-segment paths as it can hold.
+fn near_limit_quota_patch() -> (Vec<u8>, Vec<StoragePath>) {
+    const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
+    let width = MAX_STORAGE_PATH_SEGMENT_LENGTH;
+    let path = |id: usize| StoragePath::new(&format!("/{id:0width$}")).unwrap();
+    let bytes_per_entry = serde_json::to_vec(&path(0)).unwrap().len() + 1; // Includes the comma.
+    let list_budget = MAX_PATCH_BYTES - br#"{"allowed_write_paths":[]}"#.len();
+    // The final entry needs no trailing comma.
+    let path_count = (list_budget + 1) / bytes_per_entry;
+    let paths: Vec<_> = (0..path_count).map(path).collect();
+    let patch = serde_json::to_vec(&serde_json::json!({ "allowed_write_paths": paths })).unwrap();
+    assert!(patch.len() <= MAX_PATCH_BYTES && patch.len() + bytes_per_entry > MAX_PATCH_BYTES);
+    (patch, paths)
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn account_reads_both_path_lists_from_a_near_limit_quota_patch() {
+    let testnet = build_full_testnet().await;
+    let server = testnet.homeserver_app();
+    let pubky = testnet.sdk().unwrap();
+    let signer = pubky.signer(Keypair::random());
+    signer.signup(&server.public_key(), None).await.unwrap();
+    let session = signer
+        .signin(ClientId::new("app.root").unwrap())
+        .await
+        .unwrap();
+
+    let (patch, expected_paths) = near_limit_quota_patch();
+    let admin_socket = server.admin_server().unwrap().listen_socket();
+    let user = signer.public_key().z32();
+    let response = pubky
+        .client()
+        .request(
+            Method::PATCH,
+            &format!("http://{admin_socket}/users/{user}/quota"),
+        )
+        .header("X-Admin-Password", "admin")
+        .header("Content-Type", "application/json")
+        .body(patch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let quota = session.as_grant().unwrap().account().await.unwrap().quota;
+    assert!(quota.effective.allowed_write_paths.as_ref() == Some(&expected_paths));
+    assert!(quota.overrides.allowed_write_paths.as_ref() == Some(&expected_paths));
 }
