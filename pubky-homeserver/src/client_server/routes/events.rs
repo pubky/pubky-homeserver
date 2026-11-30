@@ -145,8 +145,10 @@ pub async fn feed(
 /// expires, even while idle. To keep receiving events the client reconnects
 /// with valid credentials. A mixed public/private subscription closes as a
 /// whole; public-only streams are not tied to authentication and remain
-/// unaffected. Bearer token rotation is enforced when opening a stream and does
-/// not terminate an already-open stream.
+/// unaffected. Rotating the bearer does not extend an open stream: it still
+/// ends at the expiry of the bearer that opened it. Rotation does not close the
+/// stream promptly either, except when the stream re-validates its credential
+/// after missing revocation signals and finds its bearer replaced.
 ///
 /// ## Response Format
 /// Each event is sent as an SSE message with the event type and multiline data:

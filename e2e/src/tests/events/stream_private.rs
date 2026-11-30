@@ -891,9 +891,9 @@ async fn events_stream_live_idle_private_closes_at_expiry_and_public_stays_open(
         .unwrap();
 
     let mut public_stream = public_stream(&testnet, &d.parent.iss).await;
-    let mut private_stream = short_lived_child_stream(&testnet, &d, 3).await;
+    let mut private_stream = short_lived_child_stream(&testnet, &d, 5).await;
 
-    let closed = timeout(Duration::from_secs(8), private_stream.next())
+    let closed = timeout(Duration::from_secs(10), private_stream.next())
         .await
         .expect("expiry should close an idle private stream");
     assert!(closed.is_none(), "expired private stream should close");

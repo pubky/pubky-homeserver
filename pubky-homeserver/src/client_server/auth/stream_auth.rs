@@ -102,7 +102,12 @@ impl StreamAuth {
         let AuthSession::Grant(grant) = session.as_ref() else {
             return None;
         };
-        let expires_at = UNIX_EPOCH + Duration::from_secs(grant.token_expires_at);
+        // An expiry too large to represent can only be a corrupt value, so
+        // treat it as already expired.
+        let Some(expires_at) = UNIX_EPOCH.checked_add(Duration::from_secs(grant.token_expires_at))
+        else {
+            return Some(Duration::ZERO);
+        };
         Some(
             expires_at
                 .duration_since(SystemTime::now())
@@ -198,6 +203,8 @@ impl StreamGuard for StreamAuth {
     /// a ready file event from cancelling it.
     async fn next_check(&mut self) -> impl Future<Output = bool> + Send {
         let time_until_expiry = self.time_until_expiry();
+        // `None` means the credential expired; `Some` carries what the
+        // revocation receiver returned.
         let received = match self {
             Self::Private { revocation_rx, .. } => tokio::select! {
                 // Expiry first, so an expired stream closes even while
@@ -313,12 +320,17 @@ mod tests {
                 Keypair::random().public_key(),
                 Capabilities::default(),
                 GrantId::generate(),
-                now.as_secs() + seconds_until_expiry,
+                now.as_secs().saturating_add(seconds_until_expiry),
             ))),
             revocation_rx,
             auth_state: Box::new(AuthState::new(context)),
         }
     }
+
+    /// Bearer lifetime for the stream tests. Expiry is in whole seconds, so the
+    /// bearer really lives up to a second less; this leaves at least two
+    /// seconds to open the stream and read from it.
+    const BEARER_LIFETIME_SECS: u64 = 3;
 
     /// A user whose grant outlives the bearer that opened its event stream.
     struct StreamedUser {
@@ -428,10 +440,12 @@ mod tests {
     #[pubky_test_utils::test]
     async fn bearer_expiring_before_its_grant_closes_an_idle_live_stream() {
         let user = StreamedUser::new().await;
-        let mut stream = user.open_stream(2, Mode::ForwardLive).await;
+        let mut stream = user
+            .open_stream(BEARER_LIFETIME_SECS, Mode::ForwardLive)
+            .await;
 
         user.write("/priv/app/before-expiry").await;
-        let before = timeout(Duration::from_secs(1), stream.next())
+        let before = timeout(Duration::from_secs(2), stream.next())
             .await
             .expect("stream should deliver an event before the bearer expires")
             .expect("stream should stay open before the bearer expires");
@@ -447,14 +461,16 @@ mod tests {
     #[pubky_test_utils::test]
     async fn expiry_closes_a_mixed_stream_before_a_queued_live_event() {
         let user = StreamedUser::new().await;
-        let mut stream = user.open_stream(2, Mode::ForwardLive).await;
+        let mut stream = user
+            .open_stream(BEARER_LIFETIME_SECS, Mode::ForwardLive)
+            .await;
 
         // Finish the empty replay, so the write below is queued as a live event.
         assert!(timeout(Duration::from_millis(100), stream.next())
             .await
             .is_err());
 
-        sleep(Duration::from_secs(2)).await;
+        sleep(Duration::from_secs(BEARER_LIFETIME_SECS)).await;
         user.write("/pub/after-expiry").await;
         user.write("/priv/app/after-expiry").await;
 
@@ -470,12 +486,12 @@ mod tests {
         let user = StreamedUser::new().await;
         user.write("/priv/app/first").await;
         user.write("/priv/app/second").await;
-        let mut stream = user.open_stream(2, Mode::Forward).await;
+        let mut stream = user.open_stream(BEARER_LIFETIME_SECS, Mode::Forward).await;
 
         let first = stream.next().await.expect("replay should start");
         assert_eq!(first.path.path().as_str(), "/priv/app/first");
 
-        sleep(Duration::from_secs(2)).await;
+        sleep(Duration::from_secs(BEARER_LIFETIME_SECS)).await;
         assert!(
             stream.next().await.is_none(),
             "replay must stop at expiry with history still unsent"
@@ -491,8 +507,11 @@ mod tests {
         let mut live = grant_stream(&context, receiver.resubscribe(), 3600);
         assert!(live.is_valid().await);
 
-        let mut expired = grant_stream(&context, receiver, 0);
+        let mut expired = grant_stream(&context, receiver.resubscribe(), 0);
         assert!(!expired.is_valid().await);
+
+        let mut unrepresentable = grant_stream(&context, receiver, u64::MAX);
+        assert!(!unrepresentable.is_valid().await);
     }
 
     #[tokio::test]
