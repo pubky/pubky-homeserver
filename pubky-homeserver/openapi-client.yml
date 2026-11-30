@@ -60,21 +60,6 @@ info:
     deprecated owner-relative routes do not, but their writes obey locks the
     same way. OpenAPI cannot list these methods, so they are described here.
 
-    ## Public WebDAV share
-
-    When the operator turns it on, `/dav/{user_z32}/pub/` serves the user's
-    public folder as a read-only WebDAV share (RFC 4918, class 1) to anyone,
-    without authentication. `/info` does not list it, and while it is off
-    these paths are handled as deprecated owner-relative storage paths. It
-    answers `OPTIONS`, `GET`, `HEAD` and
-    `PROPFIND`. OpenAPI cannot list `PROPFIND`, so it is described here; see
-    `docs/WEBDAV.md`.
-
-    `PROPFIND` lists a folder with `Depth: 0` or `Depth: 1`, and treats a
-    missing `Depth` as `1`. `Depth: infinity` returns `501`. Other WebDAV
-    methods return `405` with `Allow`, and unknown methods `501`. Paths outside
-    `/pub/` return `404`, and a path that names no user `400`.
-
     `LOCK` takes an exclusive write lock on one file path, mapped or not, for the
     caller with write capability on it. `Timeout: Second-N` requests a lifetime
     (capped at 60 seconds, default 30, `Infinite` grants the cap; refresh to
@@ -120,6 +105,21 @@ info:
     `/%70ub/file`, `/pub//file`, `/pub/./file` and
     `/storage/{user_z32}/pub/file` share the limits of `/pub/file`. Other
     requests match their path as sent.
+
+    ## Public WebDAV share
+
+    When the operator turns it on, `/dav/{user_z32}/pub/` serves the user's
+    public folder as a read-only WebDAV share (RFC 4918, class 1) to anyone,
+    without authentication. `/info` does not list it, and while it is off
+    these paths are handled as deprecated owner-relative storage paths. It
+    answers `OPTIONS`, `GET`, `HEAD` and
+    `PROPFIND`. OpenAPI cannot list `PROPFIND`, so it is described here; see
+    `docs/WEBDAV.md`.
+
+    `PROPFIND` lists a folder with `Depth: 0` or `Depth: 1`, and treats a
+    missing `Depth` as `1`. `Depth: infinity` returns `501`. Other WebDAV
+    methods return `405` with `Allow`, and unknown methods `501`. Paths outside
+    `/pub/` return `404`, and a path that names no user `400`.
   version: 0.9.0
   license:
     name: MIT

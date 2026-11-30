@@ -23,6 +23,8 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
   the drive root and `/priv/`, returns `404`.
 - A path that names no user, or that climbs out of the user's drive with `..`,
   returns `400`.
+- Only what `/storage` serves. A file or folder the homeserver has no record
+  of returns `404`, even if a leftover copy remains in the storage backend.
 - The share ignores sessions. A signed-in owner sees the same files as everyone
   else.
 
@@ -80,5 +82,8 @@ allowance on `/dav` is counted separately from its allowance on `/storage`.
 ## Limitations
 
 - Folder listings aren't capped or paginated.
+- A folder listing comes from the storage backend. After a failed delete it
+  can still name a file or an empty folder that is gone; reading that entry
+  returns `404`.
 - Under a [website](WEBSITES.md) `Host`, `/dav/...` reaches the share, not the
   site, so a site can't use `dav` as a top-level folder.
