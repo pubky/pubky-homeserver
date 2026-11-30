@@ -82,7 +82,7 @@ pub(crate) enum StreamAuth {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum RevocationSignal {
+enum CredentialSignal {
     Continue,
     Close,
     Revalidate,
@@ -115,28 +115,28 @@ impl StreamAuth {
             .is_some_and(|remaining| remaining.is_zero())
     }
 
-    fn pending_revocation(&mut self) -> RevocationSignal {
+    fn pending_revocation(&mut self) -> CredentialSignal {
         let Self::Private {
             session,
             revocation_rx,
             ..
         } = self
         else {
-            return RevocationSignal::Continue;
+            return CredentialSignal::Continue;
         };
 
         loop {
             match revocation_rx.try_recv() {
-                Ok(revocation) if revocation.matches(session) => return RevocationSignal::Close,
+                Ok(revocation) if revocation.matches(session) => return CredentialSignal::Close,
                 Ok(_) => continue,
-                Err(broadcast::error::TryRecvError::Empty) => return RevocationSignal::Continue,
+                Err(broadcast::error::TryRecvError::Empty) => return CredentialSignal::Continue,
                 // Revalidate this stream's own credential instead of
                 // disconnecting every private stream after an unrelated burst.
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     *revocation_rx = revocation_rx.resubscribe();
-                    return RevocationSignal::Revalidate;
+                    return CredentialSignal::Revalidate;
                 }
-                Err(broadcast::error::TryRecvError::Closed) => return RevocationSignal::Close,
+                Err(broadcast::error::TryRecvError::Closed) => return CredentialSignal::Close,
             }
         }
     }
@@ -181,9 +181,9 @@ impl StreamGuard for StreamAuth {
 
         loop {
             match self.pending_revocation() {
-                RevocationSignal::Continue => return true,
-                RevocationSignal::Close => return false,
-                RevocationSignal::Revalidate => {
+                CredentialSignal::Continue => return true,
+                CredentialSignal::Close => return false,
+                CredentialSignal::Revalidate => {
                     if !self.revalidate_session().await {
                         return false;
                     }
@@ -212,31 +212,31 @@ impl StreamGuard for StreamAuth {
         let signal = match received {
             None => {
                 tracing::debug!("closing private event stream after credential expiry");
-                RevocationSignal::Close
+                CredentialSignal::Close
             }
             Some(Ok(revocation)) if self.matches(&revocation) => {
                 tracing::debug!("closing private event stream after auth revocation");
-                RevocationSignal::Close
+                CredentialSignal::Close
             }
-            Some(Ok(_)) => RevocationSignal::Continue,
+            Some(Ok(_)) => CredentialSignal::Continue,
             Some(Err(broadcast::error::RecvError::Lagged(_))) => {
                 let Self::Private { revocation_rx, .. } = self else {
                     unreachable!("public streams never receive revocation signals")
                 };
                 *revocation_rx = revocation_rx.resubscribe();
-                RevocationSignal::Revalidate
+                CredentialSignal::Revalidate
             }
             Some(Err(broadcast::error::RecvError::Closed)) => {
                 tracing::warn!("auth revocation receiver closed; closing private event stream");
-                RevocationSignal::Close
+                CredentialSignal::Close
             }
         };
 
         async move {
             match signal {
-                RevocationSignal::Continue => true,
-                RevocationSignal::Close => false,
-                RevocationSignal::Revalidate => self.revalidate_session().await,
+                CredentialSignal::Continue => true,
+                CredentialSignal::Close => false,
+                CredentialSignal::Revalidate => self.revalidate_session().await,
             }
         }
     }
@@ -553,7 +553,7 @@ mod tests {
 
         assert!(matches!(
             stream_auth.pending_revocation(),
-            RevocationSignal::Close
+            CredentialSignal::Close
         ));
     }
 
@@ -568,7 +568,7 @@ mod tests {
 
         assert!(matches!(
             stream_auth.pending_revocation(),
-            RevocationSignal::Revalidate
+            CredentialSignal::Revalidate
         ));
 
         let StreamAuth::Private { revocation_rx, .. } = &stream_auth else {
@@ -579,7 +579,7 @@ mod tests {
         sender.send(AuthRevocation::CookieSession(1)).unwrap();
         assert!(matches!(
             stream_auth.pending_revocation(),
-            RevocationSignal::Close
+            CredentialSignal::Close
         ));
     }
 
