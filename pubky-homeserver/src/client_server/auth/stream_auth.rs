@@ -258,9 +258,28 @@ mod tests {
     use super::*;
     use crate::app_context::AppContext;
     use crate::client_server::auth::cookie::persistence::{SessionEntity, SessionSecret};
-    use crate::client_server::auth::grant::session::GrantSession;
-    use pubky_common::{auth::jws::GrantId, capabilities::Capabilities, crypto::Keypair};
-    use tokio::time::timeout;
+    use crate::client_server::auth::grant::{
+        crypto::session_token::SessionBearer,
+        persistence::{
+            grant::{GrantRepository, NewGrant},
+            grant_session::{GrantSessionRepository, NewGrantSession},
+        },
+        session::GrantSession,
+    };
+    use crate::persistence::sql::events::{EventEntity, EventType};
+    use crate::services::events_service::{Mode, UserEventsFilter};
+    use crate::shared::webdav::{EntryPath, StoragePath};
+    use futures_util::{Stream, StreamExt};
+    use pubky_common::{
+        auth::{
+            grant::GrantClaims,
+            jws::{ClientId, GrantId},
+        },
+        capabilities::{Capabilities, Capability},
+        crypto::{Keypair, PublicKey},
+    };
+    use std::{pin::Pin, sync::Arc};
+    use tokio::time::{sleep, timeout};
 
     /// A private stream for cookie session 1, re-validated against `context`.
     fn private_stream(
@@ -299,6 +318,168 @@ mod tests {
             revocation_rx,
             auth_state: Box::new(AuthState::new(context)),
         }
+    }
+
+    /// A user whose grant outlives the bearer that opened its event stream.
+    struct StreamedUser {
+        context: Arc<AppContext>,
+        id: i32,
+        public_key: PublicKey,
+    }
+
+    impl StreamedUser {
+        async fn new() -> Self {
+            let context = AppContext::test().await;
+            let public_key = Keypair::random().public_key();
+            let id = context.user_service.create(&public_key).await.unwrap().id;
+            Self {
+                context,
+                id,
+                public_key,
+            }
+        }
+
+        /// Record and broadcast a write to `path`, as the storage layer does.
+        async fn write(&self, path: &str) {
+            let path = EntryPath::new(self.public_key.clone(), StoragePath::new(path).unwrap());
+            let event = self
+                .context
+                .events_service
+                .create_event(
+                    self.id,
+                    EventType::Delete,
+                    &path,
+                    &mut self.context.sql_db.pool().into(),
+                )
+                .await
+                .unwrap();
+            self.context.events_service.broadcast_event(event);
+        }
+
+        /// Open a stream over `/pub/` and `/priv/` through the same resolve
+        /// and authorize steps as the route, with a bearer that expires
+        /// `bearer_lifetime_secs` from now under a grant that lasts an hour.
+        async fn open_stream(
+            &self,
+            bearer_lifetime_secs: u64,
+            mode: Mode,
+        ) -> Pin<Box<dyn Stream<Item = EventEntity> + Send>> {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let grant = GrantClaims {
+                iss: self.public_key.clone(),
+                client_id: ClientId::new("test.app").unwrap(),
+                caps: vec![Capability::root()],
+                cnf: Keypair::random().public_key(),
+                jti: GrantId::generate(),
+                iat: now,
+                exp: now + 3600,
+            };
+            GrantRepository::create(
+                &NewGrant::direct(&grant, self.id),
+                &mut self.context.sql_db.pool().into(),
+            )
+            .await
+            .unwrap();
+            let bearer = SessionBearer::generate();
+            GrantSessionRepository::replace_for_grant(
+                &NewGrantSession {
+                    token_hash: bearer.hash(),
+                    grant_id: grant.jti,
+                    expires_at: now + bearer_lifetime_secs,
+                },
+                &self.context.sql_db,
+            )
+            .await
+            .unwrap();
+
+            let auth_state = AuthState::new(&self.context);
+            let session = auth_state
+                .grant_auth_service
+                .resolve_grant_session_by_bearer(&bearer)
+                .await
+                .unwrap();
+            let stream_auth = PendingStreamAuth::subscribe(true, &auth_state)
+                .await
+                .unwrap()
+                .authorize(Some(AuthSession::Grant(session)), &auth_state)
+                .await
+                .unwrap();
+
+            Box::pin(
+                self.context.events_service.user_events_stream(
+                    UserEventsFilter {
+                        user_cursors: vec![(self.id, None)],
+                        allowed_paths: ["/pub/", "/priv/"]
+                            .map(|path| StoragePath::new(path).unwrap().into())
+                            .to_vec(),
+                        mode,
+                        limit: None,
+                    },
+                    stream_auth,
+                ),
+            )
+        }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn bearer_expiring_before_its_grant_closes_an_idle_live_stream() {
+        let user = StreamedUser::new().await;
+        let mut stream = user.open_stream(2, Mode::ForwardLive).await;
+
+        user.write("/priv/app/before-expiry").await;
+        let before = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("stream should deliver an event before the bearer expires")
+            .expect("stream should stay open before the bearer expires");
+        assert_eq!(before.path.path().as_str(), "/priv/app/before-expiry");
+
+        let closed = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("bearer expiry should close the idle stream");
+        assert!(closed.is_none());
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn expiry_closes_a_mixed_stream_before_a_queued_live_event() {
+        let user = StreamedUser::new().await;
+        let mut stream = user.open_stream(2, Mode::ForwardLive).await;
+
+        // Finish the empty replay, so the write below is queued as a live event.
+        assert!(timeout(Duration::from_millis(100), stream.next())
+            .await
+            .is_err());
+
+        sleep(Duration::from_secs(2)).await;
+        user.write("/pub/after-expiry").await;
+        user.write("/priv/app/after-expiry").await;
+
+        assert!(
+            stream.next().await.is_none(),
+            "an expired stream must close as a whole, public paths included"
+        );
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn expiry_closes_a_stream_during_historical_replay() {
+        let user = StreamedUser::new().await;
+        user.write("/priv/app/first").await;
+        user.write("/priv/app/second").await;
+        let mut stream = user.open_stream(2, Mode::Forward).await;
+
+        let first = stream.next().await.expect("replay should start");
+        assert_eq!(first.path.path().as_str(), "/priv/app/first");
+
+        sleep(Duration::from_secs(2)).await;
+        assert!(
+            stream.next().await.is_none(),
+            "replay must stop at expiry with history still unsent"
+        );
     }
 
     #[tokio::test]

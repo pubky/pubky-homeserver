@@ -36,6 +36,28 @@ async fn signed_in_user(
     (signer.public_key(), session, bearer)
 }
 
+/// Open an anonymous live stream of a user's events: no `path`, so public-only.
+async fn public_stream(
+    testnet: &pubky_testnet::EphemeralTestnet,
+    user: &pubky_testnet::pubky::PublicKey,
+) -> impl Stream<Item = Result<Event, impl Debug>> + Unpin {
+    let url = format!(
+        "https://{}/events-stream?user={}&live=true",
+        testnet.homeserver_app().public_key().z32(),
+        user.z32()
+    );
+    let response = testnet
+        .sdk()
+        .unwrap()
+        .client()
+        .request(Method::GET, &url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.bytes_stream().eventsource()
+}
+
 async fn assert_revocation_closes_private_stream<StreamError, Revoke, RevokeError>(
     stream: &mut (impl Stream<Item = Result<Event, StreamError>> + Unpin),
     writer: &pubky_testnet::pubky::PubkySession,
@@ -321,31 +343,14 @@ async fn events_stream_private_path_forbidden_cases() {
 #[tokio::test]
 #[pubky_testnet::test]
 async fn events_stream_live_excludes_private_for_anonymous() {
-    use eventsource_stream::Eventsource;
     use futures::StreamExt;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
     let testnet = build_full_testnet().await;
-    let server = testnet.homeserver_app();
-    let pubky = testnet.sdk().unwrap();
-    let server_host = server.public_key().z32();
     let (user, session, _bearer) = signed_in_user(&testnet, "live-leak.test").await;
 
-    // Anonymous live subscription, no path → public-only.
-    let url = format!(
-        "https://{}/events-stream?user={}&live=true",
-        server_host,
-        user.z32()
-    );
-    let response = pubky
-        .client()
-        .request(Method::GET, &url)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut stream = response.bytes_stream().eventsource();
+    let mut stream = public_stream(&testnet, &user).await;
 
     // Let the (empty) historical phase drain and transition to live.
     sleep(Duration::from_millis(300)).await;
@@ -692,7 +697,6 @@ async fn events_stream_live_closes_when_cookie_session_is_revoked() {
 #[tokio::test]
 #[pubky_testnet::test]
 async fn events_stream_live_public_remains_open_after_auth_revocation() {
-    use eventsource_stream::Eventsource;
     use futures::StreamExt;
     use pubky_testnet::pubky::GrantManager;
     use std::time::Duration;
@@ -701,7 +705,6 @@ async fn events_stream_live_public_remains_open_after_auth_revocation() {
     let testnet = build_full_testnet().await;
     let server = testnet.homeserver_app();
     let pubky = testnet.sdk().unwrap();
-    let server_host = server.public_key().z32();
 
     let signer = pubky.signer(Keypair::random());
     signer.signup(&server.public_key(), None).await.unwrap();
@@ -715,19 +718,7 @@ async fn events_stream_live_public_remains_open_after_auth_revocation() {
         .await
         .unwrap();
 
-    let url = format!(
-        "https://{}/events-stream?user={}&live=true",
-        server_host,
-        user.z32()
-    );
-    let response = pubky
-        .client()
-        .request(Method::GET, &url)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut stream = response.bytes_stream().eventsource();
+    let mut stream = public_stream(&testnet, &user).await;
 
     sleep(Duration::from_millis(300)).await;
     let revoked_grant = revoked_session.as_grant().unwrap().grant_id().await;
@@ -892,7 +883,6 @@ async fn events_stream_live_closes_when_grant_expires() {
 #[pubky_testnet::test]
 async fn events_stream_live_idle_private_closes_at_expiry_and_public_stays_open() {
     let testnet = build_full_testnet().await;
-    let server = testnet.homeserver_app();
     let d = ParentGrant::new(&testnet).await;
     let writer = d
         .signer
@@ -900,21 +890,7 @@ async fn events_stream_live_idle_private_closes_at_expiry_and_public_stays_open(
         .await
         .unwrap();
 
-    let public_url = format!(
-        "https://{}/events-stream?user={}&live=true",
-        server.public_key().z32(),
-        d.parent.iss.z32()
-    );
-    let response = testnet
-        .sdk()
-        .unwrap()
-        .client()
-        .request(Method::GET, &public_url)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut public_stream = response.bytes_stream().eventsource();
+    let mut public_stream = public_stream(&testnet, &d.parent.iss).await;
     let mut private_stream = short_lived_child_stream(&testnet, &d, 3).await;
 
     let closed = timeout(Duration::from_secs(8), private_stream.next())
