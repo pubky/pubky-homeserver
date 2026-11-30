@@ -15,7 +15,13 @@ use reqwest::Method;
 use super::{CustomPopError, DelegatedGrantCredentialState, GrantCredential};
 use crate::actors::session::core::PubkySession;
 use crate::custom_pop::CustomPop;
-use crate::errors::{RequestError, Result};
+use crate::errors::Result;
+use crate::util::read_json_body;
+
+// The admin API accepts quota patches up to Axum's default JSON body limit.
+const MAX_QUOTA_PATCH_BYTES: usize = 2 * 1024 * 1024;
+/// Both quota views include the allowed write paths. Reserve 4 KiB for other fields.
+pub(super) const MAX_ACCOUNT_RESPONSE_BYTES: usize = 2 * MAX_QUOTA_PATCH_BYTES + 4 * 1024;
 
 /// grant-only operations on a [`PubkySession`].
 #[derive(Debug)]
@@ -129,16 +135,18 @@ impl<'a> GrantSessionView<'a> {
     /// # Errors
     /// - Propagates HTTP errors from the homeserver (`401`/`403` for invalid
     ///   auth or no read permission on the root scope).
-    /// - Returns [`RequestError::DecodeJson`] if the response does not parse.
+    /// - Returns [`RequestError::Oversized`](crate::errors::RequestError::Oversized)
+    ///   if the response body exceeds 4 MiB + 4 KiB.
+    /// - Returns [`RequestError::Transport`](crate::errors::RequestError::Transport)
+    ///   if reading the response body fails, including when the request times out.
+    /// - Returns [`RequestError::DecodeJson`](crate::errors::RequestError::DecodeJson)
+    ///   if the complete body cannot be decoded as [`AccountInfo`].
     pub async fn account(&self) -> Result<AccountInfo> {
         let resp = self
             .session
             .send_account_request(Method::GET, "/account")
             .await?;
-        let account = resp.json().await.map_err(|e| RequestError::DecodeJson {
-            message: format!("decoding /account response: {e}"),
-        })?;
-        Ok(account)
+        read_json_body(resp, MAX_ACCOUNT_RESPONSE_BYTES, "/account response").await
     }
 
     /// Export the portable local secret material needed to restore this session.

@@ -1134,6 +1134,7 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::super::shared_session::{GrantSessionLease, SharedGrantSession};
+    use super::super::view::MAX_ACCOUNT_RESPONSE_BYTES;
     use super::*;
     #[allow(
         deprecated,
@@ -1602,7 +1603,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_error_status_does_not_wait_for_response_body() {
         let fixture = RequestFailureFixture::new_with_timeout(
-            TestServerBehavior::ReplyThenStall(
+            TestServerBehavior::HoldOpenAfterReply(
                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\n\r\n".to_vec(),
             ),
             Duration::from_secs(5),
@@ -1797,6 +1798,51 @@ mod tests {
                 status: None
             }))
         ));
+    }
+
+    #[tokio::test]
+    async fn account_reports_a_stalled_response_body_as_a_transport_timeout() {
+        let fixture = RequestFailureFixture::new_with_timeout(
+            TestServerBehavior::HoldOpenAfterReply(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{".to_vec(),
+            ),
+            Duration::from_secs(1),
+        )
+        .await;
+        let session = fixture.session(CredentialKind::Grant);
+        let grant = session.as_grant().unwrap();
+
+        let error = tokio::time::timeout(Duration::from_secs(5), grant.account())
+            .await
+            .expect("the client must time out while reading the stalled body")
+            .unwrap_err();
+        let Error::Request(RequestError::Transport(source)) = error else {
+            panic!("expected a transport timeout reading the account body, got {error:?}");
+        };
+        assert!(source.is_timeout(), "{source:?}");
+        assert!(
+            source.is_body() || source.is_decode(),
+            "expected a body read failure: {source:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_rejects_oversized_body_without_content_length() {
+        let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend(std::iter::repeat_n(b' ', MAX_ACCOUNT_RESPONSE_BYTES + 1));
+        let fixture = RequestFailureFixture::new_with_timeout(
+            TestServerBehavior::HoldOpenAfterReply(response),
+            Duration::from_secs(5),
+        )
+        .await;
+        let session = fixture.session(CredentialKind::Grant);
+
+        let error = session.as_grant().unwrap().account().await.unwrap_err();
+        let Error::Request(RequestError::Oversized { limit, label }) = error else {
+            panic!("expected an oversized account response, got {error:?}");
+        };
+        assert_eq!(limit, MAX_ACCOUNT_RESPONSE_BYTES);
+        assert_eq!(label, "/account response");
     }
 
     #[tokio::test]
@@ -2151,8 +2197,8 @@ mod tests {
         /// Write these raw HTTP bytes once the request headers have arrived.
         Reply(Vec<u8>),
         DeferredReply(tokio::sync::oneshot::Receiver<Vec<u8>>),
-        /// Write response headers, then keep the declared body pending.
-        ReplyThenStall(Vec<u8>),
+        /// Flush the response and let the client close the connection.
+        HoldOpenAfterReply(Vec<u8>),
         /// Keep the connection open without answering.
         Stall,
     }
@@ -2174,9 +2220,11 @@ mod tests {
                 TestServerBehavior::DeferredReply(response) => {
                     stream.write_all(&response.await.unwrap()).await.unwrap();
                 }
-                TestServerBehavior::ReplyThenStall(response) => {
+                TestServerBehavior::HoldOpenAfterReply(response) => {
                     stream.write_all(&response).await.unwrap();
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    stream.flush().await.unwrap();
+                    // Keep the response open until the client disconnects, even with an unread request body.
+                    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
                 }
                 TestServerBehavior::Stall => tokio::time::sleep(Duration::from_secs(1)).await,
             }
