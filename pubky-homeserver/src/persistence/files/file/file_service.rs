@@ -76,6 +76,21 @@ impl FileService {
         }
     }
 
+    /// Whether the database records anything at `path`: a file, or a folder
+    /// with at least one file beneath it. A folder may be named with or
+    /// without its trailing slash.
+    pub async fn exists(&self, path: &EntryPath) -> Result<bool, FileIoError> {
+        let mut executor = self.db.pool().into();
+        if path.path().is_file() {
+            match EntryRepository::get_by_path(path, &mut executor).await {
+                Ok(_) => return Ok(true),
+                Err(sqlx::Error::RowNotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(EntryRepository::contains_directory(path, &mut executor).await?)
+    }
+
     /// List the entries under `dir`, as paths, in path order, or descending
     /// when `reverse` is set.
     ///
