@@ -11,6 +11,10 @@
 all-features = true
 
 [advisories]
+# Report unmaintained crates only when the workspace depends on them directly.
+# This is the default since cargo-deny 0.22; set explicitly so older versions
+# agree with CI.
+unmaintained = "workspace"
 # GCS authentication uses blinded RSA signing, with no exposed RSA decryption
 # path. Accept residual signing timing risk until upstream provides a fix.
 # Revisit if our RSA usage changes: https://github.com/RustCrypto/RSA/issues/711
