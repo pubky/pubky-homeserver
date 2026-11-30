@@ -152,6 +152,10 @@ impl EventStreamBuilder {
     ///
     /// **Note**: Cannot be combined with `reverse()`.
     ///
+    /// A stream that includes a private path ends when the homeserver revokes
+    /// the credential that opened it or that credential's bearer expires.
+    /// Subscribe again with a valid session to keep receiving events.
+    ///
     /// ## Cleanup
     /// To stop a live stream, use the reader's `cancel()` method:
     /// ```typescript

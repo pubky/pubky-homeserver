@@ -1232,6 +1232,8 @@ paths:
 
         Public paths may be streamed anonymously. Private `/priv/...` paths require exactly
         one target user plus a bearer or cookie session with matching read capability.
+        A stream that includes a private path closes when that credential is revoked or
+        expires. Reconnect with valid credentials to keep receiving events.
         Slow clients that fall behind in live mode will have their connection closed.
 
         Each SSE message has an event type (`PUT` or `DEL`) and multiline data:

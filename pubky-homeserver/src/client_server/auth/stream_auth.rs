@@ -1,6 +1,10 @@
-//! Authentication state and revocation handling for private event streams.
+//! Authentication state, revocation and expiry handling for private event
+//! streams.
 
-use std::future::{self, Future};
+use std::{
+    future::{self, Future},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use tokio::sync::broadcast;
 
@@ -66,7 +70,8 @@ impl PendingStreamAuth {
 ///
 /// Public streams do not wait for auth revocations. Private streams hold the
 /// credential that authorized them, their local revocation receiver and the
-/// state the credential is re-validated against.
+/// state the credential is re-validated against. They close when that
+/// credential is revoked or expires.
 pub(crate) enum StreamAuth {
     Public,
     Private {
@@ -84,6 +89,32 @@ enum RevocationSignal {
 }
 
 impl StreamAuth {
+    /// Time left before the stream's credential expires, zero once it has.
+    /// `None` when nothing expires: public streams and cookie sessions.
+    ///
+    /// A bearer is minted to expire no later than its grant, and a child grant
+    /// no later than its parent, so the bearer's expiry is the earliest of the
+    /// three.
+    fn time_until_expiry(&self) -> Option<Duration> {
+        let Self::Private { session, .. } = self else {
+            return None;
+        };
+        let AuthSession::Grant(grant) = session.as_ref() else {
+            return None;
+        };
+        let expires_at = UNIX_EPOCH + Duration::from_secs(grant.token_expires_at);
+        Some(
+            expires_at
+                .duration_since(SystemTime::now())
+                .unwrap_or_default(),
+        )
+    }
+
+    fn is_expired(&self) -> bool {
+        self.time_until_expiry()
+            .is_some_and(|remaining| remaining.is_zero())
+    }
+
     fn pending_revocation(&mut self) -> RevocationSignal {
         let Self::Private {
             session,
@@ -140,9 +171,14 @@ impl StreamAuth {
 }
 
 impl StreamGuard for StreamAuth {
-    /// Drain buffered revocations before another event is emitted. A lagged
-    /// receiver only closes this stream when its own credential is invalid.
+    /// Check expiry and drain buffered revocations before another event is
+    /// emitted. A lagged receiver only closes this stream when its own
+    /// credential is invalid.
     async fn is_valid(&mut self) -> bool {
+        if self.is_expired() {
+            return false;
+        }
+
         loop {
             match self.pending_revocation() {
                 RevocationSignal::Continue => return true,
@@ -156,29 +192,41 @@ impl StreamGuard for StreamAuth {
         }
     }
 
-    /// Wait for the next auth-revocation signal, then return the check that must
-    /// complete after this future wins `select!`. Keeping database revalidation
-    /// in the returned future prevents a ready file event from cancelling it.
+    /// Wait for the next auth-revocation signal or the credential's expiry,
+    /// then return the check that must complete after this future wins
+    /// `select!`. Keeping database revalidation in the returned future prevents
+    /// a ready file event from cancelling it.
     async fn next_check(&mut self) -> impl Future<Output = bool> + Send {
+        let time_until_expiry = self.time_until_expiry();
         let received = match self {
-            Self::Private { revocation_rx, .. } => revocation_rx.recv().await,
+            Self::Private { revocation_rx, .. } => tokio::select! {
+                // Expiry first, so an expired stream closes even while
+                // revocations keep arriving.
+                biased;
+                () = sleep_or_pending(time_until_expiry) => None,
+                received = revocation_rx.recv() => Some(received),
+            },
             Self::Public => future::pending().await,
         };
 
         let signal = match received {
-            Ok(revocation) if self.matches(&revocation) => {
+            None => {
+                tracing::debug!("closing private event stream after credential expiry");
+                RevocationSignal::Close
+            }
+            Some(Ok(revocation)) if self.matches(&revocation) => {
                 tracing::debug!("closing private event stream after auth revocation");
                 RevocationSignal::Close
             }
-            Ok(_) => RevocationSignal::Continue,
-            Err(broadcast::error::RecvError::Lagged(_)) => {
+            Some(Ok(_)) => RevocationSignal::Continue,
+            Some(Err(broadcast::error::RecvError::Lagged(_))) => {
                 let Self::Private { revocation_rx, .. } = self else {
                     unreachable!("public streams never receive revocation signals")
                 };
                 *revocation_rx = revocation_rx.resubscribe();
                 RevocationSignal::Revalidate
             }
-            Err(broadcast::error::RecvError::Closed) => {
+            Some(Err(broadcast::error::RecvError::Closed)) => {
                 tracing::warn!("auth revocation receiver closed; closing private event stream");
                 RevocationSignal::Close
             }
@@ -194,12 +242,25 @@ impl StreamGuard for StreamAuth {
     }
 }
 
+/// Sleep for `duration`, or forever when there is none.
+async fn sleep_or_pending(duration: Option<Duration>) {
+    match duration {
+        // A zero-length sleep still yields once, which would let a signal
+        // that is already waiting win the `select!`.
+        Some(Duration::ZERO) => {}
+        Some(duration) => tokio::time::sleep(duration).await,
+        None => future::pending().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app_context::AppContext;
     use crate::client_server::auth::cookie::persistence::{SessionEntity, SessionSecret};
-    use pubky_common::{capabilities::Capabilities, crypto::Keypair};
+    use crate::client_server::auth::grant::session::GrantSession;
+    use pubky_common::{auth::jws::GrantId, capabilities::Capabilities, crypto::Keypair};
+    use tokio::time::timeout;
 
     /// A private stream for cookie session 1, re-validated against `context`.
     fn private_stream(
@@ -218,6 +279,87 @@ mod tests {
             revocation_rx,
             auth_state: Box::new(AuthState::new(context)),
         }
+    }
+
+    /// A private stream for a grant session whose bearer expires
+    /// `seconds_until_expiry` from now.
+    fn grant_stream(
+        context: &AppContext,
+        revocation_rx: broadcast::Receiver<AuthRevocation>,
+        seconds_until_expiry: u64,
+    ) -> StreamAuth {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        StreamAuth::Private {
+            session: Box::new(AuthSession::Grant(GrantSession::test(
+                Keypair::random().public_key(),
+                Capabilities::default(),
+                GrantId::generate(),
+                now.as_secs() + seconds_until_expiry,
+            ))),
+            revocation_rx,
+            auth_state: Box::new(AuthState::new(context)),
+        }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn expired_bearer_invalidates_a_private_stream() {
+        let context = AppContext::test().await;
+        let (_sender, receiver) = broadcast::channel(1);
+
+        let mut live = grant_stream(&context, receiver.resubscribe(), 3600);
+        assert!(live.is_valid().await);
+
+        let mut expired = grant_stream(&context, receiver, 0);
+        assert!(!expired.is_valid().await);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn idle_private_stream_closes_at_bearer_expiry() {
+        let context = AppContext::test().await;
+        let (_sender, receiver) = broadcast::channel(1);
+        let mut stream_auth = grant_stream(&context, receiver, 2);
+
+        assert!(
+            timeout(Duration::from_millis(200), stream_auth.next_check())
+                .await
+                .is_err(),
+            "stream should stay open before expiry"
+        );
+
+        let check = timeout(Duration::from_secs(5), stream_auth.next_check())
+            .await
+            .expect("expiry should close an idle stream without any other signal");
+        assert!(!check.await);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn expired_stream_closes_before_a_ready_event_or_revocation() {
+        let context = AppContext::test().await;
+        let (sender, receiver) = broadcast::channel(1);
+        sender.send(AuthRevocation::CookieSession(2)).unwrap();
+        let mut stream_auth = grant_stream(&context, receiver, 0);
+
+        let check = tokio::select! {
+            biased;
+            check = stream_auth.next_check() => check,
+            _ = future::ready(()) => panic!("ready event bypassed the expiry"),
+        };
+
+        assert!(!check.await);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn cookie_and_public_streams_have_no_expiry() {
+        let context = AppContext::test().await;
+        let (_sender, receiver) = broadcast::channel(1);
+
+        let cookie = private_stream(&context, receiver);
+        assert_eq!(cookie.time_until_expiry(), None);
+        assert_eq!(StreamAuth::Public.time_until_expiry(), None);
     }
 
     #[tokio::test]

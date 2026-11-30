@@ -139,13 +139,14 @@ pub async fn feed(
 /// If a client cannot consume events fast enough in live mode, the broadcast channel will lag and the connection will be closed.
 /// It is recommended that low memory clients poll this endpoint: Ie `live=true` with a low `limit`
 ///
-/// ## Revocation Behavior
+/// ## Revocation and Expiry Behavior
 /// A stream that includes a private path is bound to the cookie or grant that
-/// authorized it. It closes promptly when that credential is revoked. A mixed
-/// public/private subscription closes as a whole; public-only streams are not
-/// tied to authentication and remain unaffected. Credential expiry and bearer
-/// token rotation are enforced when opening a stream and do not terminate an
-/// already-open stream.
+/// authorized it. It closes promptly when that credential is revoked or
+/// expires, even while idle. To keep receiving events the client reconnects
+/// with valid credentials. A mixed public/private subscription closes as a
+/// whole; public-only streams are not tied to authentication and remain
+/// unaffected. Bearer token rotation is enforced when opening a stream and does
+/// not terminate an already-open stream.
 ///
 /// ## Response Format
 /// Each event is sent as an SSE message with the event type and multiline data:

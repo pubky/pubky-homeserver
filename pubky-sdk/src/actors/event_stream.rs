@@ -333,6 +333,10 @@ impl EventStreamBuilder {
     ///
     /// **Note**: Cannot be combined with `reverse()`.
     ///
+    /// A stream that includes a private path ends when the homeserver revokes
+    /// the credential that opened it or that credential's bearer expires.
+    /// Subscribe again with a valid session to keep receiving events.
+    ///
     /// # Cleanup
     /// To stop the stream, simply drop it. The underlying HTTP connection will be closed.
     /// ```ignore

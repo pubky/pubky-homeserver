@@ -7,7 +7,11 @@ use crate::tests::auth::child_grant::ParentGrant;
 use eventsource_stream::{Event, Eventsource};
 use futures::{Stream, StreamExt};
 use pubky_testnet::pubky::ClientId;
-use std::{fmt::Debug, future::Future, time::Duration};
+use std::{
+    fmt::Debug,
+    future::Future,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::time::{sleep, timeout};
 
 /// Sign up a fresh user and return an authenticated grant session plus the
@@ -822,4 +826,111 @@ async fn events_stream_live_closes_when_parent_is_revoked() {
         "/priv/app/after-parent-revoke.txt",
     )
     .await;
+}
+
+/// Exchange a child grant that expires `lifetime_secs` from now and open a live
+/// private stream with its bearer. The bearer is minted to expire with the grant.
+async fn short_lived_child_stream(
+    testnet: &pubky_testnet::EphemeralTestnet,
+    d: &ParentGrant,
+    lifetime_secs: u64,
+) -> impl Stream<Item = Result<Event, impl Debug>> + Unpin {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let mut app = d.app("https://chat.example/auth/callback", "/priv/app/:r");
+    app.child.grant.exp = now.as_secs() + lifetime_secs;
+    let session = d.exchange(&app).await;
+    assert_eq!(session.session.token_expires_at, app.child.grant.exp);
+    child_stream(testnet, d, &session.token).await
+}
+
+/// A private stream delivers matching events until its grant expires, then
+/// closes: a later private write through another valid session never arrives.
+#[tokio::test]
+#[pubky_testnet::test]
+async fn events_stream_live_closes_when_grant_expires() {
+    let testnet = build_full_testnet().await;
+    let d = ParentGrant::new(&testnet).await;
+    let writer = d
+        .signer
+        .signin(ClientId::new("stream-writer.test").unwrap())
+        .await
+        .unwrap();
+    let mut stream = short_lived_child_stream(&testnet, &d, 5).await;
+
+    sleep(Duration::from_millis(300)).await;
+    writer
+        .storage()
+        .put("/priv/app/before-expiry.txt", vec![1])
+        .await
+        .unwrap();
+    let before = timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("private stream should receive a live event before expiry")
+        .expect("private stream should not close before expiry")
+        .expect("private stream should decode its live event");
+    assert!(before.data.contains("/priv/app/before-expiry.txt"));
+
+    // Outlast the grant, so the write below can only reach an expired stream.
+    sleep(Duration::from_secs(6)).await;
+    writer
+        .storage()
+        .put("/priv/app/after-expiry.txt", vec![2])
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("expired private stream should be closed")
+            .is_none(),
+        "expired stream must not receive later private events"
+    );
+}
+
+/// An idle private stream closes at expiry with no storage event or revocation
+/// to wake it, while an anonymous public stream opened alongside stays open.
+#[tokio::test]
+#[pubky_testnet::test]
+async fn events_stream_live_idle_private_closes_at_expiry_and_public_stays_open() {
+    let testnet = build_full_testnet().await;
+    let server = testnet.homeserver_app();
+    let d = ParentGrant::new(&testnet).await;
+    let writer = d
+        .signer
+        .signin(ClientId::new("stream-writer.test").unwrap())
+        .await
+        .unwrap();
+
+    let public_url = format!(
+        "https://{}/events-stream?user={}&live=true",
+        server.public_key().z32(),
+        d.parent.iss.z32()
+    );
+    let response = testnet
+        .sdk()
+        .unwrap()
+        .client()
+        .request(Method::GET, &public_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut public_stream = response.bytes_stream().eventsource();
+    let mut private_stream = short_lived_child_stream(&testnet, &d, 3).await;
+
+    let closed = timeout(Duration::from_secs(8), private_stream.next())
+        .await
+        .expect("expiry should close an idle private stream");
+    assert!(closed.is_none(), "expired private stream should close");
+
+    writer
+        .storage()
+        .put("/pub/after-expiry.txt", vec![1])
+        .await
+        .unwrap();
+    let event = timeout(Duration::from_secs(5), public_stream.next())
+        .await
+        .expect("public stream should stay open")
+        .expect("public stream should emit an event")
+        .expect("public stream event should decode");
+    assert!(event.data.contains("/pub/after-expiry.txt"));
 }
