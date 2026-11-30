@@ -140,10 +140,11 @@ pub async fn feed(
 /// It is recommended that low memory clients poll this endpoint: Ie `live=true` with a low `limit`
 ///
 /// ## Revocation and Expiry Behavior
-/// A stream that includes a private path is bound to the cookie or grant that
-/// authorized it. It closes promptly when that credential is revoked or
-/// expires, even while idle. To keep receiving events the client reconnects
-/// with valid credentials. A mixed public/private subscription closes as a
+/// A stream that includes a private path is bound to the cookie session or
+/// grant bearer that opened it. It closes promptly when that credential is
+/// revoked, and when the bearer expires, even while idle; cookie sessions do
+/// not expire. To keep receiving events the client reconnects with valid
+/// credentials. A mixed public/private subscription closes as a
 /// whole; public-only streams are not tied to authentication and remain
 /// unaffected. Rotating the bearer does not extend an open stream: it still
 /// ends at the expiry of the bearer that opened it. Rotation does not close the

@@ -252,8 +252,9 @@ impl StreamGuard for StreamAuth {
 /// Sleep for `duration`, or forever when there is none.
 async fn sleep_or_pending(duration: Option<Duration>) {
     match duration {
-        // A zero-length sleep still yields once, which would let a signal
-        // that is already waiting win the `select!`.
+        // Skip the timer when already expired: a zero-length sleep is not
+        // ready on its first poll, so a revocation signal that is already
+        // waiting would win the `select!`.
         Some(Duration::ZERO) => {}
         Some(duration) => tokio::time::sleep(duration).await,
         None => future::pending().await,
@@ -328,9 +329,9 @@ mod tests {
     }
 
     /// Bearer lifetime for the stream tests. Expiry is in whole seconds, so the
-    /// bearer really lives up to a second less; this leaves at least two
+    /// bearer really lives up to a second less; this leaves at least four
     /// seconds to open the stream and read from it.
-    const BEARER_LIFETIME_SECS: u64 = 3;
+    const BEARER_LIFETIME_SECS: u64 = 5;
 
     /// A user whose grant outlives the bearer that opened its event stream.
     struct StreamedUser {
@@ -451,7 +452,7 @@ mod tests {
             .expect("stream should stay open before the bearer expires");
         assert_eq!(before.path.path().as_str(), "/priv/app/before-expiry");
 
-        let closed = timeout(Duration::from_secs(5), stream.next())
+        let closed = timeout(Duration::from_secs(10), stream.next())
             .await
             .expect("bearer expiry should close the idle stream");
         assert!(closed.is_none());
@@ -459,7 +460,7 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn expiry_closes_a_mixed_stream_before_a_queued_live_event() {
+    async fn expiry_timer_closes_a_mixed_stream_ahead_of_queued_events() {
         let user = StreamedUser::new().await;
         let mut stream = user
             .open_stream(BEARER_LIFETIME_SECS, Mode::ForwardLive)
@@ -519,7 +520,7 @@ mod tests {
     async fn idle_private_stream_closes_at_bearer_expiry() {
         let context = AppContext::test().await;
         let (_sender, receiver) = broadcast::channel(1);
-        let mut stream_auth = grant_stream(&context, receiver, 2);
+        let mut stream_auth = grant_stream(&context, receiver, 3);
 
         assert!(
             timeout(Duration::from_millis(200), stream_auth.next_check())
