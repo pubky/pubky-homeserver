@@ -21,6 +21,9 @@
 //! and logs therefore see the storage path a request reads, so a limit on
 //! `/pub/a.txt` covers the file on either route.
 //!
+//! Reads are gated on the database as `/storage` reads are: a path with no
+//! entry recorded at or beneath it is `404`, whatever the blob store holds.
+//!
 //! The confinement to `/pub/` is enforced twice: the handler refuses any
 //! resolved path outside the public folder, and the operator the endpoint is
 //! built on is scoped to that folder at the storage boundary, so a mistake in
@@ -65,6 +68,16 @@ async fn dav_handler(
         return Err(HttpError::not_found());
     }
 
+    // dav-server reads the blob store, which can hold what the database no
+    // longer records: a blob whose delete committed but whose removal failed.
+    // `/storage` serves only recorded entries, so a read here does the same.
+    if ACCESS.allows(req.method())
+        && req.method() != Method::OPTIONS
+        && !state.context.file_service.exists(&target).await?
+    {
+        return Err(HttpError::not_found());
+    }
+
     // Built per request rather than shared, because the confinement is the
     // point: the operator is scoped to this drive's public folder.
     let operator = state
@@ -82,15 +95,21 @@ mod tests {
     //! rate limits and bandwidth limits it is merged beside. How a URL names
     //! a drive is pinned in `request_tenant.rs`; the endpoint's own
     //! behaviour in `endpoint.rs`.
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use axum::http::{header, StatusCode};
     use axum_test::{TestRequest, TestServer};
-    use pubky_common::{capabilities::Capability, crypto::Keypair};
+    use pubky_common::{
+        capabilities::Capability,
+        crypto::{Keypair, PublicKey},
+    };
 
     use super::*;
     use crate::client_server::client_identity::with_http_header_identity;
     use crate::client_server::test_utils::signup_cookie;
+    use crate::persistence::sql::entry::EntryRepository;
+    use crate::shared::webdav::StoragePath;
     use crate::{app_context::AppContext, client_server::ClientServer, ConfigToml};
 
     #[tokio::test]
@@ -109,6 +128,52 @@ mod tests {
             .get(&share.storage("/pub/dav.txt"))
             .await
             .assert_text("hello");
+        // A website `Host` does not turn `/dav` into a site folder.
+        share
+            .server
+            .get(&share.dav("/pub/dav.txt"))
+            .add_header(header::HOST, share.public_key.clone())
+            .await
+            .assert_text("hello");
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_blob_the_database_does_not_record_is_not_served() {
+        // A delete removes the entry row and then the blob. When the second
+        // step fails the blob is left behind; `/storage` no longer serves
+        // it, so neither may `/dav`.
+        let share = Share::new().await;
+        share.put("gone/file.txt", b"deleted").await;
+        let owner = PublicKey::try_from_z32(&share.public_key).unwrap();
+        let entry = EntryPath::new(owner, StoragePath::new("/pub/gone/file.txt").unwrap());
+        EntryRepository::delete_by_path(&entry, &mut share.context.sql_db.pool().into())
+            .await
+            .unwrap();
+        share
+            .context
+            .file_service
+            .opendal
+            .operator
+            .stat(entry.as_str())
+            .await
+            .expect("the blob is still in storage");
+
+        for path in ["/pub/gone/file.txt", "/pub/gone/", "/pub/gone"] {
+            share
+                .server
+                .get(&share.dav(path))
+                .await
+                .assert_status(StatusCode::NOT_FOUND);
+            propfind(&share.server, &share.dav(path))
+                .await
+                .assert_status(StatusCode::NOT_FOUND);
+        }
+        share
+            .server
+            .get(&share.storage("/pub/gone/file.txt"))
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -555,7 +620,7 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn anonymous_reads_share_the_rest_routes_bandwidth_limit() {
+    async fn anonymous_reads_obey_the_configured_bandwidth_limit() {
         // The bandwidth quotas configured for REST apply here too. For an
         // anonymous read that is the per-IP limit; a 3 kB file at 1 kB/s
         // cannot finish in under a second if the limit is really in the path.
@@ -592,6 +657,7 @@ mod tests {
         server: TestServer,
         cookie: String,
         public_key: String,
+        context: Arc<AppContext>,
     }
 
     impl Share {
@@ -607,7 +673,7 @@ mod tests {
                 configure(c);
             })
             .await;
-            let router = ClientServer::create_router(context).unwrap();
+            let router = ClientServer::create_router(context.clone()).unwrap();
             let router = with_http_header_identity(router, CLIENT_IP_HEADER).unwrap();
             let mut server = TestServer::new(router);
             server.add_header(CLIENT_IP_HEADER, CLIENT_IP);
@@ -617,6 +683,7 @@ mod tests {
                 server,
                 cookie,
                 public_key: user.public_key().z32(),
+                context,
             }
         }
 
