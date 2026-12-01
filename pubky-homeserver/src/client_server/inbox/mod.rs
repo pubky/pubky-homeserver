@@ -36,7 +36,7 @@ mod tests;
 
 use std::{sync::Arc, time::Duration};
 
-use axum::Router;
+use axum::{http::header::CACHE_CONTROL, middleware, response::Response, Router};
 use opentelemetry::metrics::ObservableGauge;
 use pubky_common::crypto::Keypair;
 use sqlx::PgPool;
@@ -47,7 +47,9 @@ use self::{
     sender_session::SenderSessions,
 };
 use crate::{
-    client_server::auth::AuthState, observability::Metrics, services::user_service::UserService,
+    client_server::{auth::AuthState, cache_policy::CACHE_CONTROL_NO_STORE},
+    observability::Metrics,
+    services::user_service::UserService,
     InboxToml,
 };
 
@@ -68,7 +70,7 @@ pub(crate) struct Inbox {
 /// Keeps the background tasks and the capacity gauges alive.
 struct BackgroundTasks {
     _stop_on_drop: DropGuard,
-    _capacity_gauges: [ObservableGauge<u64>; 2],
+    _capacity_gauges: Vec<ObservableGauge<u64>>,
 }
 
 impl Inbox {
@@ -135,12 +137,18 @@ impl Inbox {
     /// Merge them outside the client server's middleware: senders' tokens
     /// aren't grant bearers, and the routes apply their own limits.
     pub(crate) fn router(&self, auth: AuthState, shutdown: CancellationToken) -> Router {
-        sender_session::router(self.sender_sessions.clone()).merge(pings::router(
-            self.pings.clone(),
-            auth,
-            shutdown,
-        ))
+        sender_session::router(self.sender_sessions.clone())
+            .merge(pings::router(self.pings.clone(), auth, shutdown))
+            .layer(middleware::map_response(no_store))
     }
+}
+
+/// Every inbox response is personal: tokens, identities, or pings.
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, CACHE_CONTROL_NO_STORE);
+    response
 }
 
 /// A test homeserver whose inbox tables exist but whose inbox isn't running,

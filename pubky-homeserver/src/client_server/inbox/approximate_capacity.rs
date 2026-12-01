@@ -67,6 +67,11 @@ impl ApproximateCapacity {
         self.inner.estimated_rows.load(Ordering::Relaxed) >= self.inner.limit
     }
 
+    /// The cap the estimate is checked against.
+    pub(crate) fn limit(&self) -> u64 {
+        self.inner.limit
+    }
+
     /// The current estimate of the table's unexpired rows.
     pub(crate) fn estimated_rows(&self) -> u64 {
         self.inner.estimated_rows.load(Ordering::Relaxed)

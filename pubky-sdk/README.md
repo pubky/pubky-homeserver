@@ -284,6 +284,37 @@ signer.pkdns().get_homeserver().await?;
 # Ok(()) }
 ```
 
+## Inbox
+
+Send small encrypted pings to other users, and receive your own. Pings live on
+the recipient's homeserver: sign in there as a sender with your grant session,
+and receive with your own session. See [the inbox guide](../docs/INBOX.md).
+
+```rust no_run
+use std::time::Duration;
+use pubky::{FetchOptions, InboxSender, OutgoingPing, Pubky, PubkySession, PublicKey};
+# async fn run(pubky: Pubky, session: PubkySession, recipient: PublicKey) -> pubky::Result<()> {
+// Send: sign in at the recipient's homeserver, then send.
+let homeserver = pubky.get_homeserver_of(&recipient).await?.expect("published homeserver");
+let sender = InboxSender::sign_in(&session, &homeserver).await?;
+sender
+    .send(&OutgoingPing {
+        recipient: recipient.clone(),
+        slot: "my-app".into(),
+        payload: "<encrypted, encoded payload>".into(),
+        ttl: None,
+    })
+    .await?;
+
+// Receive: wait up to 25 seconds, store, then acknowledge.
+let pings = session
+    .inbox()
+    .fetch(FetchOptions { wait: Some(Duration::from_secs(25)), ..FetchOptions::default() })
+    .await?;
+session.inbox().acknowledge(&pings).await?;
+# Ok(()) }
+```
+
 ### Pubky QR auth for third-party and keyless apps
 
 Request an authorization URL and await approval.

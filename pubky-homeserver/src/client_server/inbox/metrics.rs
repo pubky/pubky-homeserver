@@ -147,7 +147,7 @@ impl InboxMetrics {
                 .build(),
             cleanup_failures: meter
                 .u64_counter("inbox_cleanup_failures")
-                .with_description("Failed cleanup runs, by job")
+                .with_description("Failed cleanup runs, by task")
                 .build(),
             ping_listener_errors: meter
                 .u64_counter("inbox_ping_listener_errors")
@@ -156,32 +156,48 @@ impl InboxMetrics {
         }
     }
 
-    /// Reports the capacity estimates at every scrape. Reading them is free:
-    /// their own refreshes keep them current, so scraping never queries the
-    /// database. Keep the returned gauges alive as long as they should report.
+    /// Reports the capacity estimates and their limits at every scrape.
+    /// Reading them is free: their own refreshes keep the estimates current,
+    /// so scraping never queries the database. Keep the returned gauges alive
+    /// as long as they should report.
     pub(crate) fn observe_capacity(
         metrics: &Metrics,
         ping_capacity: PingCapacity,
         session_capacity: SenderSessionCapacity,
-    ) -> [ObservableGauge<u64>; 2] {
+    ) -> Vec<ObservableGauge<u64>> {
         let meter = metrics.meter();
-        let pending_pings = meter
-            .u64_observable_gauge("inbox_pending_pings")
-            .with_description("Unexpired pending pings, as estimated for the homeserver-wide limit")
-            .with_callback(move |observer| {
-                observer.observe(ping_capacity.estimated_pending_pings(), &[]);
-            })
-            .build();
-        let replay_records = meter
-            .u64_observable_gauge("inbox_replay_records")
-            .with_description(
-                "Unexpired replay records of sender sign-ins, as estimated for their limit",
-            )
-            .with_callback(move |observer| {
-                observer.observe(session_capacity.estimated_replay_records(), &[]);
-            })
-            .build();
-        [pending_pings, replay_records]
+        let pending_pings_limit = ping_capacity.pending_pings_limit();
+        let replay_records_limit = session_capacity.replay_records_limit();
+        vec![
+            meter
+                .u64_observable_gauge("inbox_pending_pings")
+                .with_description(
+                    "Unexpired pending pings, as estimated for the homeserver-wide limit",
+                )
+                .with_callback(move |observer| {
+                    observer.observe(ping_capacity.estimated_pending_pings(), &[]);
+                })
+                .build(),
+            meter
+                .u64_observable_gauge("inbox_pending_pings_limit")
+                .with_description("The homeserver-wide limit on pending pings")
+                .with_callback(move |observer| observer.observe(pending_pings_limit, &[]))
+                .build(),
+            meter
+                .u64_observable_gauge("inbox_replay_records")
+                .with_description(
+                    "Unexpired replay records of sender sign-ins, as estimated for their limit",
+                )
+                .with_callback(move |observer| {
+                    observer.observe(session_capacity.estimated_replay_records(), &[]);
+                })
+                .build(),
+            meter
+                .u64_observable_gauge("inbox_replay_records_limit")
+                .with_description("The limit on unexpired replay records of sender sign-ins")
+                .with_callback(move |observer| observer.observe(replay_records_limit, &[]))
+                .build(),
+        ]
     }
 
     pub(crate) fn record_ping_sent(&self, outcome: SendOutcome) {
@@ -230,7 +246,7 @@ impl InboxMetrics {
 
     pub(crate) fn record_cleanup_failure(&self, job: CleanupJob) {
         self.cleanup_failures
-            .add(1, &[KeyValue::new("job", job.label())]);
+            .add(1, &[KeyValue::new("task", job.label())]);
     }
 
     pub(crate) fn record_ping_listener_error(&self, error: ListenerError) {

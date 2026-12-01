@@ -127,7 +127,7 @@ mod tests {
         clean_up(&db, &metrics.inbox).await;
 
         assert_eq!(
-            metrics.sample(r#"inbox_cleanup_failures_total{job="pings""#),
+            metrics.sample(r#"inbox_cleanup_failures_total{task="pings""#),
             1.0
         );
     }

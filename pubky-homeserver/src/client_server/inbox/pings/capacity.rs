@@ -137,6 +137,11 @@ impl PingCapacity {
         self.total.estimated_rows()
     }
 
+    /// The homeserver-wide limit on pending pings.
+    pub(crate) fn pending_pings_limit(&self) -> u64 {
+        self.total.limit()
+    }
+
     /// Counts a committed new ping against the service-wide limit until its
     /// next refresh. Replacements aren't new pings.
     pub(crate) fn record_new_ping(&self) {

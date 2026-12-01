@@ -53,6 +53,11 @@ impl SenderSessionCapacity {
         self.replay_records.estimated_rows()
     }
 
+    /// The limit on unexpired replay records.
+    pub(crate) fn replay_records_limit(&self) -> u64 {
+        self.replay_records.limit()
+    }
+
     /// Counts a committed replay record until the next refresh.
     pub(crate) fn record_consumed_proof(&self) {
         self.replay_records.record_allocation();

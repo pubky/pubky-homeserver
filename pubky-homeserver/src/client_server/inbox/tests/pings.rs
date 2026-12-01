@@ -33,6 +33,8 @@ async fn a_sent_ping_is_fetched_by_its_recipient_and_acknowledged() {
     assert!(accepted["accepted_at"].is_string());
     assert!(accepted["expires_at"].is_string());
 
+    let fetch = app.fetch(&recipient.grant_token, "").await;
+    assert_eq!(fetch.headers[axum::http::header::CACHE_CONTROL], "no-store");
     let pending = app.pending(&recipient).await;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["sender"], sender.identity());
@@ -529,4 +531,25 @@ async fn the_inbox_is_advertised_and_can_be_disabled() {
         .await;
     assert!(session.status.is_client_error(), "{}", session.status);
     assert_eq!(disabled.count_rows("inbox_sender_sessions").await, 0);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn the_metrics_report_pending_pings_and_their_limit() {
+    let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_total = 1234).await;
+    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+
+    let text = app.context.metrics.render().unwrap();
+
+    let sample = |name: &str| {
+        text.lines()
+            .find(|line| line.starts_with(&format!("{name}{{")))
+            .and_then(|line| line.rsplit(' ').next())
+            .unwrap_or_else(|| panic!("no {name} in:\n{text}"))
+            .to_owned()
+    };
+    assert_eq!(sample("inbox_pending_pings"), "1");
+    assert_eq!(sample("inbox_pending_pings_limit"), "1234");
+    assert_eq!(sample("inbox_pings_sent_total"), "1");
 }
