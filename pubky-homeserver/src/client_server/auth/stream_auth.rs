@@ -171,7 +171,9 @@ impl StreamAuth {
             return false;
         }
 
-        true
+        // Validation reads the clock before it waits on the database, so the
+        // bearer can expire while it runs.
+        !self.is_expired()
     }
 }
 
