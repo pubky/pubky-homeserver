@@ -462,30 +462,35 @@ the account and grant against the record ID and returns the keys directly.
 
 #### Issue child grants through a parent grant
 
-One Ring approval can sign in every first-party app. A holder such as Pubky
-Accounts gets a parent grant, then issues each app a child grant with keys for
-only that app's `e` scopes. The holder can decrypt everything under its approved
-scopes, so read
+With one Ring approval, a parent app such as Pubky Suite can sign in multiple
+first-party apps. It issues each app a child grant with keys for only that app's
+`e` scopes. The parent app can decrypt everything under its approved scopes,
+so read
 [parent and child grants](../../../../docs/delegated-grants.md) first.
 
 ```js
 // Get the parent grant from Ring. This opens no session.
 const flow = await pubky.startGrantAuthFlow("/pub/:rwe,/priv/:rwe", AuthFlowKind.signin(), {
-  clientId: "https://accounts.example/auth/callback",
+  clientId: "suite",
   parentGrant: true,
 });
 renderQr(flow.authorizationUrl);
 const { id } = await pubky.parentGrantStore.save(await flow.awaitParentGrant());
 
-// When an app redirects here, check its request against your app catalog,
-// then send the user back.
-const request = ChildGrantRequest.parse(location.href);
-const parent = await pubky.parentGrantStore.restore(id);
-location.replace(await parent.issueChild(request));
+// Look up the app by cid. Keep unknown apps and invalid requests on this page.
+const app = catalog.get(new URL(location.href).searchParams.get("cid"));
+if (!app) throw new Error("Unknown app");
+const request = ChildGrantRequest.parse(location.href, app.clientId, app.callbackUrl);
+if (app.allows(request.capabilities)) {
+  const parent = await pubky.parentGrantStore.restore(id);
+  location.replace(await parent.issueChild(request));
+} else {
+  location.replace(request.declinedUrl("access_denied"));
+}
 ```
 
 `save()` encrypts the approval in IndexedDB. A copied parent record alone won't
-reveal its scoped keys. Scripts on the Accounts origin can still decrypt it.
+reveal its scoped keys. Scripts on the parent app's origin can still decrypt it.
 
 `issueChild()` rejects requests that exceed the parent, such as keys the user
 declined to share. The error has `data.denial === "insufficient_permissions"`:
@@ -501,12 +506,13 @@ callbacks in your catalog, and show an error for an unknown one.
   Delivered keys stay usable. `browserSessionStore.clearAll()` leaves saved
   parents in place.
 
-#### Sign in through Pubky Accounts
+#### Sign in through a parent app
 
-Call `startRedirectAuthFlow(caps, { accountsUrl, callbackUrl })`, then navigate to
-its `authorizationUrl`. On the callback page, call `completeRedirectAuthFlow()`
+Call `startRedirectAuthFlow(caps, { clientId, parentAppUrl, callbackUrl })`,
+then navigate to its `authorizationUrl`. On the callback page, call `completeRedirectAuthFlow()`
 before routing or analytics. The SDK saves the session and deletes its stored
-keys on sign-out. See [redirect sign-in](../../../../docs/delegated-grants.md#sign-in-an-app).
+keys on sign-out.
+See [redirect sign-in](../../../../docs/delegated-grants.md#sign-in-an-app).
 
 #### Validate and normalize capabilities
 

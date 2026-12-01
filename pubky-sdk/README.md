@@ -443,24 +443,25 @@ and grant you expect.
 
 #### Issue child grants through a parent grant
 
-One Ring approval can sign in every first-party app. A holder such as Pubky
-Accounts gets a parent grant, then issues each app a child grant with keys for
-only that app's `e` scopes. The holder can decrypt everything under its approved
-scopes, so read [parent and child grants](../docs/delegated-grants.md) first.
+With one Ring approval, a parent app such as Pubky Suite can sign in multiple
+first-party apps. It issues each app a child grant with keys for only that app's
+`e` scopes. The parent app can decrypt everything under its approved scopes,
+so read [parent and child grants](../docs/delegated-grants.md) first.
 
 ```rust no_run
 # use pubky::{AuthFlowKind, Capabilities, ClientId, Pubky, PubkyGrantAuthFlow};
 # use pubky::deep_links::ChildGrantRequest;
+# use pubky::errors::RedirectDenial;
 # async fn parent_grants(
 #     pubky: Pubky,
 #     app_request: url::Url,
-# ) -> Result<(), Box<dyn std::error::Error>> {
+# ) -> Result<url::Url, Box<dyn std::error::Error>> {
 // Get the parent grant from Ring. This opens no session.
 let caps: Capabilities = "/pub/:rwe,/priv/:rwe".parse()?;
 let flow = PubkyGrantAuthFlow::builder(
     &caps,
     AuthFlowKind::signin(),
-    ClientId::new("https://accounts.example/auth/callback").expect("valid client id"),
+    ClientId::new("suite")?,
 )
 .parent_grant()
 .client(pubky.client().clone())
@@ -468,11 +469,13 @@ let flow = PubkyGrantAuthFlow::builder(
 println!("Scan to approve: {}", flow.authorization_url());
 let parent = flow.await_parent_credential().await?;
 
-// When an app redirects here, check its request against your app catalog,
-// then send the user to `callback`.
-let request = ChildGrantRequest::parse(&app_request)?;
-let callback = parent.issue_child(&request, None).await?;
-# Ok(()) }
+// For the "chat" catalog entry, check the ID, callback and allowed capabilities.
+let request = ChildGrantRequest::parse(&app_request, "chat", "https://chat.example/auth/callback")?;
+if request.capabilities() != &"/pub/chat/:rw".parse::<Capabilities>()? {
+    return Ok(request.declined_url(RedirectDenial::AccessDenied));
+}
+Ok(parent.issue_child(&request, None).await?)
+# }
 ```
 
 If the request exceeds the parent, such as keys the user declined to share,
@@ -487,15 +490,16 @@ store that key and `parent.signed_approval()` securely, and restore with
 - Before Ring approves a parent, check
   `pubky.grant_delegation_support(&user)`. `Unsupported` means the homeserver
   needs an upgrade, and `Unknown` means the check can be retried.
-- After the user confirms, `parent.reconnect_app(&client, &callback)` lets an
+- After the user confirms, `parent.reconnect_app(&client, &client_id)` lets an
   app they removed sign in again.
 - `parent.signout(&client)` revokes the parent and all its children. Delivered
   keys stay usable. To retry after a restart, keep `parent.parent_grant()` and
   the key, and call `ParentGrantCredential::revoke_with_keypair`.
 
-#### Sign in through a parent grant holder
+#### Sign in through a parent app
 
-Use `PubkyRedirectAuthFlow` with your Accounts URL and registered HTTPS callback.
+Pass the registered client ID, exact HTTPS callback and parent app's authorization URL
+to `pubky.start_redirect_auth_flow(&caps, client_id, callback, parent_app_url)`.
 Save the flow before navigating, then accept and exchange the callback.
 See [redirect sign-in](../docs/delegated-grants.md#sign-in-an-app) for persistence,
 retries, and sign-out.

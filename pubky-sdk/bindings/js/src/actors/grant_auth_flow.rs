@@ -47,8 +47,8 @@ pub struct GrantAuthFlowOptions {
     #[tsify(optional, type = "string | null")]
     pub(crate) expected_signer: Option<String>,
     /// Request a parent grant, and finish with `awaitParentGrant()`. A parent
-    /// issues child grants but opens no session. It requires an exact HTTPS
-    /// callback as `clientId` and ignores `approvalFormat`.
+    /// issues child grants but opens no session. Its `clientId` identifies the
+    /// holder. Parent grants ignore `approvalFormat`.
     #[tsify(optional)]
     pub(crate) parent_grant: Option<bool>,
 }

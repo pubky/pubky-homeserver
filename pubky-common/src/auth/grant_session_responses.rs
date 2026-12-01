@@ -60,7 +60,7 @@ impl GrantKind {
 pub struct GrantInfo {
     /// Grant identifier (revocation target).
     pub grant_id: GrantId,
-    /// Application identifier: a domain string, or a child grant's exact callback URL.
+    /// Application identifier chosen by the app.
     pub client_id: String,
     /// Capabilities this grant authorizes, formatted as a comma-separated string.
     pub capabilities: String,

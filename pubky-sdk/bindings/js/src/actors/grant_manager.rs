@@ -34,7 +34,7 @@ impl GrantManager {
     /// Revoke a specific grant by id.
     ///
     /// Revoking a parent grant also revokes its children. Revoking a child
-    /// also blocks that app under its parent until Accounts reconnects it.
+    /// also blocks that app under its parent until the parent app reconnects it.
     ///
     /// Requires a root-capability session. Malformed ids throw
     /// `InvalidInput`.

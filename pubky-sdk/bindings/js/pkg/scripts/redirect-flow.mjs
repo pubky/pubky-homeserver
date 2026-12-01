@@ -1,4 +1,4 @@
-// Redirect sign-in across real HTTPS origins: Accounts holds a parent grant, and
+// Redirect sign-in across real HTTPS origins: the parent app holds a grant, and
 // two apps sign in through it. Runs in Chromium, Firefox and WebKit against the
 // static testnet. Ring is played by the SDK in Node, so its approvals can be counted.
 //
@@ -129,16 +129,79 @@ async function ring() {
       await signer.approveAuthWithCapabilities(url, capabilities);
     },
     /** Active child grants for an app, as the homeserver lists them. */
-    async children(callback) {
+    async children(clientId) {
       const root = await signer.signin("redirect-harness.root");
       const grants = await new GrantManager(root).list();
-      return grants.filter(grant => grant.kind === "child" && grant.clientId === callback).length;
+      return grants.filter(grant => grant.kind === "child" && grant.clientId === clientId).length;
     },
   };
 }
 
+async function checkParentSignout(context, user, parentApp, chat, callback, otherParentOrigin) {
+  const active = await complete(chat, (await call(chat, "app.start", CHAT_CAPS)).authorizationUrl);
+  assert.equal(active.ok, true);
+  const otherParent = await open(context, otherParentOrigin);
+  await user.approve(await call(otherParent, "parentApp.startParent"), "/pub/:rw,/priv/:rwe");
+  await call(otherParent, "parentApp.finishParent");
+  const otherCallback = `${callback}/other-parent`;
+  const otherRequest = await call(chat, "app.start", CHAT_CAPS, {
+    callbackUrl: otherCallback, parentAppUrl: `${otherParentOrigin}/authorize`,
+  });
+  const tenantCallback = `${callback}/other-tenant`;
+  await call(chat, "app.start", CHAT_CAPS, {
+    callbackUrl: tenantCallback, parentAppUrl: new URL("/authorize?tenant=other", parentApp.url()).href,
+  });
+
+  const receiver = await context.newPage();
+  async function interruptExchange(issuer, callbackUrl, fault = "loseExchange") {
+    await call(issuer, "parentApp.registerChatCallback", callbackUrl);
+    const request = await call(chat, "app.start", CHAT_CAPS, { callbackUrl });
+    const [approval] = await call(issuer, "parentApp.issueTwice", request.authorizationUrl);
+    await call(chat, "app.arm", fault);
+    assert.equal((await complete(receiver, approval)).ok, false);
+    const flow = await call(chat, "app.rawFlow", callbackUrl);
+    assert.equal(flow.status, "exchangePending");
+    return { callbackUrl, id: flow.logoutRecord?.id };
+  }
+
+  // A verified approval can identify a different parent even at the same endpoint.
+  const otherApproval = await interruptExchange(otherParent, `${callback}/other-approval`, "failPrepare");
+  const older = await interruptExchange(parentApp, `${callback}/older`);
+  const newer = await interruptExchange(parentApp, `${callback}/newer`);
+  await call(parentApp, "parentApp.registerChatCallback", callback);
+
+  // The session's own DELETE succeeds. Fail the first pending DELETE and still attempt the second.
+  await call(chat, "app.arm", "allowLogout");
+  await call(chat, "app.arm", "failLogout");
+  await assert.rejects(call(chat, "app.signOut"));
+  assert.equal(await call(chat, "app.rawSession", active.id), undefined);
+  const failed = [];
+  for (const child of [older, newer]) {
+    if (await call(chat, "app.rawSession", child.id)) failed.push(child);
+  }
+  assert.equal(failed.length, 1);
+  assert.equal((await call(chat, "app.pending", tenantCallback)).status, "awaitingCallback");
+  await call(chat, "app.cancel", tenantCallback);
+  assert.equal((await call(chat, "app.pending", otherCallback)).status, "awaitingCallback");
+  assert.equal((await call(chat, "app.pending", otherApproval.callbackUrl)).status, "exchangePending");
+
+  // A new request may reuse the failed child's callback before revocation is retried.
+  await call(chat, "app.start", CHAT_CAPS, { callbackUrl: failed[0].callbackUrl });
+  await call(chat, "app.signOut");
+  assert.equal(await call(chat, "app.rawSession", failed[0].id), undefined);
+  await call(chat, "app.cancel", failed[0].callbackUrl);
+  const restored = await complete(receiver, otherApproval.callbackUrl);
+  assert.equal(restored.ok, true);
+  await call(receiver, "app.signOut");
+  assert.equal((await complete(receiver, otherRequest.authorizationUrl)).ok, true);
+  await call(receiver, "app.signOut");
+  assert.equal(await user.children("chat"), 0);
+  await receiver.close();
+  await otherParent.close();
+}
+
 async function scenario(browserType, origins) {
-  const { accounts: ACCOUNTS, chat: CHAT, shop: SHOP } = origins;
+  const { parentApp: PARENT_ORIGIN, chat: CHAT, shop: SHOP } = origins;
   const CHAT_CALLBACK = `${CHAT}/auth/callback`;
   const SHOP_CALLBACK = `${SHOP}/auth/callback`;
   const browser = await browserType.launch();
@@ -149,12 +212,12 @@ async function scenario(browserType, origins) {
     page.on("pageerror", error => logs.push(String(error)));
   });
   try {
-    // One Ring approval gives Accounts a parent. The user shares keys for
+    // One Ring approval gives the parent app a grant. The user shares keys for
     // `/priv/` only.
     const user = await ring();
-    const accounts = await open(context, `${ACCOUNTS}/`);
-    await user.approve(await call(accounts, "accounts.startParent"), "/pub/:rw,/priv/:rwe");
-    await call(accounts, "accounts.finishParent");
+    const parentApp = await open(context, `${PARENT_ORIGIN}/`);
+    await user.approve(await call(parentApp, "parentApp.startParent"), "/pub/:rw,/priv/:rwe");
+    await call(parentApp, "parentApp.finishParent");
 
     // Queue the first sign-in behind an upgrade held open by an older tab.
     const olderTab = await open(context, `${CHAT}/`);
@@ -179,7 +242,7 @@ async function scenario(browserType, origins) {
     const pending = await call(chat, "app.rawFlow");
     assert.equal(pending.status, "awaitingCallback");
     assert.ok(!started.authorizationUrl.includes(pending.approvalKeySecret));
-    const [superseded] = await call(accounts, "accounts.issueTwice", started.authorizationUrl);
+    const [superseded] = await call(parentApp, "parentApp.issueTwice", started.authorizationUrl);
     const restarting = await open(context, `${CHAT}/`);
     started = await call(restarting, "app.start", CHAT_CAPS);
     await restarting.close();
@@ -193,10 +256,21 @@ async function scenario(browserType, origins) {
     assert.equal((await call(chat, "app.pending")).authorizationUrl, started.authorizationUrl);
     await assert.rejects(call(chat, "app.start", CHAT_CAPS, { callbackUrl: SHOP_CALLBACK }), /this page's origin/);
 
+    for (const [field, value] of [["cid", "unregistered"], ["redirect_uri", SHOP_CALLBACK]]) {
+      const url = new URL(started.authorizationUrl);
+      url.searchParams.set(field, value);
+      const page = await open(context, url.href);
+      assert.equal(await page.locator("body").getAttribute("data-state"), "invalid-request");
+      assert.equal(page.url(), url.href);
+      await page.close();
+    }
+
     // Chat signs in through real redirects, and the fragment is gone before
     // any other code runs.
     const signedIn = await complete(chat, started.authorizationUrl);
     assert.equal(signedIn.ok, true, JSON.stringify(signedIn.error));
+    assert.equal(signedIn.clientId, "chat");
+    assert.equal(signedIn.href, CHAT_CALLBACK);
     assert.equal(signedIn.hashAfterCapture, "");
     assert.ok(!signedIn.href.includes("#"));
     assert.deepEqual(signedIn.scopes, ["/priv/chat/"]);
@@ -230,7 +304,7 @@ async function scenario(browserType, origins) {
     // callbacks can't select competing children.
     const shop = await open(context, `${SHOP}/`);
     const shopStart = await call(shop, "app.start", "/pub/shop/:rw");
-    const [first, second] = await call(accounts, "accounts.issueTwice", shopStart.authorizationUrl);
+    const [first, second] = await call(parentApp, "parentApp.issueTwice", shopStart.authorizationUrl);
     const approval = new URLSearchParams(new URL(first).hash.slice(1)).get("approval");
     const invalid = [
       withFragment(first, params => params.set("state", "other")),
@@ -259,7 +333,7 @@ async function scenario(browserType, origins) {
     assert.deepEqual(winners[0].scopes, [], "storage-only approvals deliver no keys");
     await call(shop, "app.restore", winners[0].id);
     await call(shop, "app.write", "/pub/shop/order");
-    assert.equal(await user.children(SHOP_CALLBACK), 1);
+    assert.equal(await user.children("shop"), 1);
 
     // Keys the parent doesn't hold, or permissions outside the catalog, end
     // in an explicit denial and never in another Ring approval.
@@ -274,7 +348,12 @@ async function scenario(browserType, origins) {
     // Signing out deletes the keys and approval at once. A failed revocation
     // keeps only what retrying needs, and stale handles can't bring them back.
     const beforeLogout = await call(chat, "app.start", CHAT_CAPS);
-    const [afterLogout] = await call(accounts, "accounts.issueTwice", beforeLogout.authorizationUrl);
+    const movedCallback = `${CHAT}/auth/new-callback`;
+    await call(chat, "app.start", CHAT_CAPS, { callbackUrl: movedCallback });
+    assert.equal((await call(chat, "app.pending", movedCallback)).status, "awaitingCallback");
+    const siblingCallback = `${CHAT}/other-app/callback`;
+    await call(chat, "app.start", CHAT_CAPS, { clientId: "other-app", callbackUrl: siblingCallback });
+    const [afterLogout] = await call(parentApp, "parentApp.issueTwice", beforeLogout.authorizationUrl);
     await call(chat, "app.arm", "failLogout");
     await assert.rejects(call(chat, "app.signOut"));
     // Check fields without printing the record: it may hold secrets.
@@ -282,6 +361,9 @@ async function scenario(browserType, origins) {
     assert.ok(!("signedApproval" in logoutOnly), "sign-out deleted the approval");
     assert.ok(logoutOnly.logoutPending === true, "the record is logout-only");
     assert.ok((await call(chat, "app.pending")) == null);
+    assert.ok((await call(chat, "app.pending", movedCallback)) == null);
+    assert.equal((await call(chat, "app.pending", siblingCallback)).status, "awaitingCallback");
+    await call(chat, "app.cancel", siblingCallback);
     const staleCallback = await context.newPage();
     assert.equal(reason(await complete(staleCallback, afterLogout)), "RedirectCallbackHandled");
     await staleCallback.close();
@@ -290,7 +372,7 @@ async function scenario(browserType, origins) {
     await assert.rejects(call(chatTab, "app.save"));
     await assert.rejects(call(chat, "app.restore", chatId), /signed out/);
     assert.ok((await call(chat, "app.rawSession", chatId)) === undefined, "the record is gone");
-    assert.equal(await user.children(CHAT_CALLBACK), 0);
+    assert.equal(await user.children("chat"), 0);
     await call(shop, "app.restore", winners[0].id);
     await call(shop, "app.write", "/pub/shop/after-chat-sign-out");
 
@@ -308,7 +390,7 @@ async function scenario(browserType, origins) {
     assert.equal(resumed.ok, true, JSON.stringify(resumed.error));
     assert.equal(await call(chat, "app.keyHex", "/priv/chat/note"), chatKey);
     assert.equal(await call(chat, "app.decrypt", "/priv/chat/note"), "secret note");
-    assert.equal(await user.children(CHAT_CALLBACK), 1);
+    assert.equal(await user.children("chat"), 1);
 
     // A failed save keeps the accepted child for an explicit resume.
     await call(chat, "app.arm", "failCommit");
@@ -317,7 +399,7 @@ async function scenario(browserType, origins) {
     assert.equal((await call(chat, "app.pending")).status, "exchangePending");
     await call(chat, "app.resume");
     assert.equal(await call(chat, "app.keyHex", "/priv/chat/note"), chatKey);
-    assert.equal(await user.children(CHAT_CALLBACK), 1);
+    assert.equal(await user.children("chat"), 1);
 
     // Cancelling before the callback deletes the request's keys, and a late
     // callback can't revive it. After the exchange may have happened,
@@ -325,7 +407,7 @@ async function scenario(browserType, origins) {
     const keysBefore = await call(shop, "app.rawKeyIds");
     const cancelled = await call(shop, "app.start", "/pub/shop/:rw");
     const flowKey = (await call(shop, "app.rawFlow")).keyId;
-    const [late] = await call(accounts, "accounts.issueTwice", cancelled.authorizationUrl);
+    const [late] = await call(parentApp, "parentApp.issueTwice", cancelled.authorizationUrl);
     await call(shop, "app.cancel");
     assert.ok((await call(shop, "app.pending")) == null);
     assert.ok(!(await call(shop, "app.rawKeyIds")).includes(flowKey));
@@ -355,9 +437,9 @@ async function scenario(browserType, origins) {
     await assert.rejects(call(shop, "app.restore", cancelledChild.sessionId), /signed out/);
     assert.equal(await call(shop, "app.rawSession", cancelledChild.sessionId), undefined);
     await call(shop, "app.write", "/pub/shop/after-cleanup");
-    assert.equal(await user.children(SHOP_CALLBACK), 1);
+    assert.equal(await user.children("shop"), 1);
     await call(shop, "app.signOut");
-    assert.equal(await user.children(SHOP_CALLBACK), 0);
+    assert.equal(await user.children("shop"), 0);
     assert.deepEqual((await call(shop, "app.list")).filter(id => id !== winners[0].id), []);
 
     // Sign-out wins even after an exchange reached the homeserver.
@@ -383,7 +465,7 @@ async function scenario(browserType, origins) {
     await call(chat, "app.releaseExchange");
     assert.equal((await completing).ok, false);
     await signingOut;
-    assert.equal(await user.children(CHAT_CALLBACK), 0);
+    assert.equal(await user.children("chat"), 0);
     await logoutTab.close();
 
     // Local removal also invalidates callbacks and their temporary keys.
@@ -393,11 +475,13 @@ async function scenario(browserType, origins) {
       assert.equal(active.ok, true);
       const waiting = await call(chat, "app.start", CHAT_CAPS);
       const pendingKey = (await call(chat, "app.rawFlow")).keyId;
-      const [late] = await call(accounts, "accounts.issueTwice", waiting.authorizationUrl);
+      const [late] = await call(parentApp, "parentApp.issueTwice", waiting.authorizationUrl);
       await call(chat, `app.${action}`, active.id);
       assert.ok(!(await call(chat, "app.rawKeyIds")).includes(pendingKey));
       assert.equal((await complete(chat, late)).ok, false);
     }
+
+    await checkParentSignout(context, user, parentApp, chat, CHAT_CALLBACK, origins.otherParent);
 
     // Nothing logged an approval.
     for (const line of logs) {
@@ -415,19 +499,27 @@ const timeout = setTimeout(() => {
   process.exit(1);
 }, 600_000);
 try {
-  const [accounts, chat, shop] = await Promise.all([origin(), origin(), origin()]);
-  servers.push(accounts.server, chat.server, shop.server);
-  accounts.attributes = {
-    role: "accounts",
-    "parent-client": `${accounts.url}/auth/callback`,
-    // Each app's exact callback and what it may request.
+  const [parentApp, chat, shop, otherParent] = await Promise.all([origin(), origin(), origin(), origin()]);
+  servers.push(parentApp.server, chat.server, shop.server, otherParent.server);
+  parentApp.attributes = {
+    role: "parentApp",
+    "parent-client": "suite",
     catalog: JSON.stringify({
-      [`${chat.url}/auth/callback`]: CHAT_CAPS.split(","),
-      [`${shop.url}/auth/callback`]: ["/pub/shop/:rw", "/pub/shop/:rwe"],
+      chat: { callbackUrl: `${chat.url}/auth/callback`, capabilities: CHAT_CAPS.split(",") },
+      shop: {
+        callbackUrl: `${shop.url}/auth/callback`, capabilities: ["/pub/shop/:rw", "/pub/shop/:rwe"],
+      },
     }),
   };
-  for (const app of [chat, shop]) {
-    app.attributes = { role: "app", accounts: `${accounts.url}/authorize` };
+  otherParent.attributes = {
+    role: "parentApp",
+    "parent-client": "other-suite",
+    catalog: JSON.stringify({
+      chat: { callbackUrl: `${chat.url}/auth/callback/other-parent`, capabilities: CHAT_CAPS.split(",") },
+    }),
+  };
+  for (const [id, app] of [["chat", chat], ["shop", shop]]) {
+    app.attributes = { role: "app", "client-id": id, "parent-app-url": `${parentApp.url}/authorize?catalog=main` };
   }
 
   const names = (process.env.PUBKY_REDIRECT_BROWSERS ?? "chromium,firefox,webkit").split(",");
@@ -435,7 +527,7 @@ try {
   for (const name of names) {
     const browserType = playwright[name];
     try {
-      await scenario(browserType, { accounts: accounts.url, chat: chat.url, shop: shop.url });
+      await scenario(browserType, { parentApp: parentApp.url, chat: chat.url, shop: shop.url, otherParent: otherParent.url });
     } catch (error) {
       const missing = /Executable doesn't exist/.test(String(error?.message));
       if (!missing || process.env.PUBKY_REDIRECT_ALLOW_MISSING !== "1") throw error;

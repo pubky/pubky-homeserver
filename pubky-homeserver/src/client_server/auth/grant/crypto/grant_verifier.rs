@@ -13,7 +13,7 @@
 use pubky_common::{
     auth::{
         grant::{
-            caps_within, is_exact_callback, parent_grant_ceiling, ChildGrantClaims, GrantClaims,
+            caps_within, parent_grant_ceiling, ChildGrantClaims, GrantClaims,
             MAX_PARENT_GRANT_LIFETIME_SECS,
         },
         jws::{CHILD_GRANT_JWS_TYP, GRANT_JWS_TYP, PARENT_GRANT_JWS_TYP},
@@ -63,15 +63,13 @@ pub fn verify_parent(compact: &JwsCompact) -> Result<GrantClaims, Error> {
 
 /// Verify a parent grant, allowing expired or overlong parents for revocation.
 ///
-/// Checks the user's signature, the type, the lifetime order, the callback, and
-/// the parent ceiling.
+/// Checks the user's signature, the type, the lifetime order and the parent ceiling.
 pub fn verify_parent_for_revocation(compact: &JwsCompact) -> Result<GrantClaims, Error> {
     let issuer_key = extract_issuer_key(compact.as_str())?;
     let parent: GrantClaims = verify_signed(compact.as_str(), &issuer_key, PARENT_GRANT_JWS_TYP)?;
     if parent.iat >= parent.exp {
         return Err(Error::InvalidTimestamps);
     }
-    check_callback(&parent)?;
     check_permitted(&parent_grant_ceiling(), &parent.caps)?;
     Ok(parent)
 }
@@ -104,7 +102,6 @@ pub fn verify_chain_for_revocation(
     {
         return Err(Error::InvalidTimestamps);
     }
-    check_callback(&child.grant)?;
     check_permitted(&parent.caps.clone().into(), &child.grant.caps)?;
     Ok(GrantChain { parent, child })
 }
@@ -165,17 +162,6 @@ fn check_parent_usable(raw: &GrantClaims) -> Result<(), Error> {
     Ok(())
 }
 
-/// Check that a delegated grant's callback is a canonical HTTPS URL.
-///
-/// Accounts must enforce each app's registered callback. Canonical URLs with
-/// different paths, queries or non-default ports remain distinct app identities.
-fn check_callback(raw: &GrantClaims) -> Result<(), Error> {
-    if !is_exact_callback(&raw.client_id) {
-        return Err(Error::InvalidCallback);
-    }
-    Ok(())
-}
-
 /// Check every scope and action against `limit`.
 fn check_permitted(limit: &Capabilities, caps: &[Capability]) -> Result<(), Error> {
     if !caps_within(limit, caps) {
@@ -214,10 +200,6 @@ pub enum Error {
     /// The grant was issued further ahead than the clock-skew allowance.
     #[error("grant was issued in the future")]
     IssuedInFuture,
-
-    /// A delegated grant's `client_id` is not an exact HTTPS callback URL.
-    #[error("delegated grant client_id must be an exact HTTPS callback URL")]
-    InvalidCallback,
 
     /// A capability exceeds the parent, or the parent exceeds the ceiling.
     #[error("grant capabilities exceed the parent grant limit")]
@@ -359,12 +341,12 @@ mod tests {
 
     // ── Grant chains ───────────────────────────────────────────────
 
-    const PARENT_CALLBACK: &str = "https://accounts.example/auth/callback";
+    const PARENT_CALLBACK: &str = "https://parent.example/auth/callback";
     const CHILD_CALLBACK: &str = "https://chat.example/auth/callback";
 
     struct ChainFixture {
         user: Keypair,
-        accounts: Keypair,
+        parent_key: Keypair,
         parent: GrantClaims,
         child: ChildGrantClaims,
     }
@@ -372,13 +354,13 @@ mod tests {
     impl ChainFixture {
         fn new() -> Self {
             let user = Keypair::random();
-            let accounts = Keypair::random();
+            let parent_key = Keypair::random();
             let now = Timestamp::now().as_seconds() as u64;
             let parent = GrantClaims {
                 iss: user.public_key(),
                 client_id: ClientId::new(PARENT_CALLBACK).unwrap(),
                 caps: vec!["/pub/:rwe".parse().unwrap(), "/priv/:rwe".parse().unwrap()],
-                cnf: accounts.public_key(),
+                cnf: parent_key.public_key(),
                 jti: GrantId::generate(),
                 iat: now,
                 exp: now + 3600,
@@ -397,7 +379,7 @@ mod tests {
             };
             Self {
                 user,
-                accounts,
+                parent_key,
                 parent,
                 child,
             }
@@ -408,7 +390,7 @@ mod tests {
         }
 
         fn child_jws(&self) -> JwsCompact {
-            sign(&self.accounts, CHILD_GRANT_JWS_TYP, &self.child)
+            sign(&self.parent_key, CHILD_GRANT_JWS_TYP, &self.child)
         }
 
         fn verify(&self) -> Result<GrantChain, Error> {
@@ -479,7 +461,7 @@ mod tests {
             verify_chain(&child_as_parent, &chain.child_jws()),
             Err(Error::InvalidHeaderType(PARENT_GRANT_JWS_TYP))
         ));
-        let parent_as_child = sign(&chain.accounts, PARENT_GRANT_JWS_TYP, &chain.child);
+        let parent_as_child = sign(&chain.parent_key, PARENT_GRANT_JWS_TYP, &chain.child);
         assert!(matches!(
             verify_chain(&chain.parent_jws(), &parent_as_child),
             Err(Error::InvalidHeaderType(CHILD_GRANT_JWS_TYP))
@@ -615,28 +597,12 @@ mod tests {
     }
 
     #[test]
-    fn delegated_grants_require_exact_https_callbacks() {
-        for client_id in [
-            "chat.example",
-            "http://chat.example/cb",
-            "HTTPS://chat.example/cb",
-            "https://chat.example",
-            "https://user@chat.example/cb",
-            "https://chat.example/cb#fragment",
-        ] {
-            let mut chain = ChainFixture::new();
-            chain.child.grant.client_id = ClientId::new(client_id).unwrap();
-            assert!(
-                matches!(chain.verify(), Err(Error::InvalidCallback)),
-                "child accepted {client_id}"
-            );
-
-            let mut chain = ChainFixture::new();
-            chain.parent.client_id = ClientId::new(client_id).unwrap();
-            assert!(
-                matches!(chain.verify(), Err(Error::InvalidCallback)),
-                "parent accepted {client_id}"
-            );
-        }
+    fn delegated_grants_accept_app_chosen_client_ids() {
+        let mut chain = ChainFixture::new();
+        chain.parent.client_id = ClientId::new("Pubky Suite").unwrap();
+        chain.child.grant.client_id = ClientId::new("chat").unwrap();
+        let verified = chain.verify().unwrap();
+        assert_eq!(verified.parent.client_id, chain.parent.client_id);
+        assert_eq!(verified.child.grant.client_id, chain.child.grant.client_id);
     }
 }

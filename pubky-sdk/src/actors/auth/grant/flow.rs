@@ -777,7 +777,7 @@ mod tests {
 
     fn parent_request() -> ParentGrantParams {
         ParentGrantParams {
-            client_id: ClientId::new("https://accounts.example/auth/callback").unwrap(),
+            client_id: ClientId::new("https://parent.example/auth/callback").unwrap(),
             client_pk: Keypair::from_secret(&[8; 32]).public_key(),
             capabilities: "/pub/app/:rwe".parse().unwrap(),
             relay: Url::parse("http://localhost/inbox").unwrap(),

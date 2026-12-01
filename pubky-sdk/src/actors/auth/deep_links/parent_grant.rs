@@ -1,6 +1,6 @@
 use pubky_common::{
     auth::{
-        grant::{caps_within, is_exact_callback, parent_grant_ceiling},
+        grant::{caps_within, parent_grant_ceiling},
         jws::ClientId,
     },
     capabilities::Capabilities,
@@ -39,7 +39,7 @@ pub struct ParentGrantParams {
     pub relay: Url,
     /// Temporary HPKE public key the approval is encrypted to.
     pub ephemeral_public_key: [u8; 32],
-    /// The holder's exact HTTPS callback URL.
+    /// The holder's app-chosen identifier.
     pub client_id: ClientId,
     /// Public key bound by the parent's `cnf` claim. It signs child grants.
     pub client_pk: PublicKey,
@@ -59,12 +59,6 @@ impl ParentGrantParams {
             return Err(invalid_query_input(
                 "caps",
                 "parent grants are limited to /pub/:rwe and /priv/:rwe",
-            ));
-        }
-        if !is_exact_callback(&self.client_id) {
-            return Err(invalid_query_input(
-                "cid",
-                "parent grants require an exact HTTPS callback URL",
             ));
         }
         Ok(())
@@ -104,7 +98,7 @@ mod tests {
     use super::*;
     use crate::actors::auth::deep_links::{DeepLink, DeepLinkScheme};
 
-    const CALLBACK: &str = "https://accounts.example/auth/callback";
+    const CALLBACK: &str = "https://parent.example/auth/callback";
 
     fn url(caps: &str, client_id: &str) -> String {
         format!(
@@ -116,7 +110,7 @@ mod tests {
 
     #[test]
     fn round_trips_through_the_generic_parser() {
-        let link: ParentGrantDeepLink = url("/pub/:rwe,/priv/:rwe", CALLBACK).parse().unwrap();
+        let link: ParentGrantDeepLink = url("/pub/:rwe,/priv/:rwe", "suite").parse().unwrap();
         assert_eq!(link.scheme(), DeepLinkScheme::PubkyAuth);
         assert_eq!(link.intent(), "parent_grant");
         let parsed: DeepLink = link.to_string().parse().unwrap();
@@ -128,13 +122,11 @@ mod tests {
         for (caps, client_id) in [
             ("/:rw", CALLBACK),
             ("/pub/:rwe,/:r", CALLBACK),
-            ("/pub/:rwe", "accounts.example"),
-            ("/pub/:rwe", "http://accounts.example/auth/callback"),
-            ("/pub/:rwe", "https://ACCOUNTS.example/auth/callback"),
+            ("/pub/:rwe", ""),
             // A repeated parameter.
             (
                 "/pub/:rwe",
-                "https://accounts.example/auth/callback&cid=https://evil.example/cb",
+                "https://parent.example/auth/callback&cid=https://evil.example/cb",
             ),
         ] {
             assert!(

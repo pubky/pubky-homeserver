@@ -1,6 +1,6 @@
 //! Apps sign in through a parent grant holder with the SDK's redirect flow.
 //!
-//! One Ring approval gives Accounts a parent. Each app then redirects to Accounts,
+//! One Ring approval gives the parent app a grant. Each app redirects to it,
 //! receives a child grant and exchanges it through the SDK, which sends the parent
 //! with every exchange, refresh and sign-out.
 
@@ -15,10 +15,10 @@ use pubky_testnet::pubky_common::{
 };
 use reqwest::Url;
 
-const ACCOUNTS: &str = "https://accounts.example/auth/callback";
-const CHAT: &str = "https://chat.example/auth/callback";
-const SHOP: &str = "https://shop.example/auth/callback";
-const AUTHORIZE: &str = "https://accounts.example/authorize";
+const PARENT_ID: &str = "suite";
+const CHAT: (&str, &str) = ("chat", "https://chat.example/auth/callback");
+const SHOP: (&str, &str) = ("shop", "https://shop.example/auth/callback");
+const AUTHORIZE: &str = "https://parent.example/authorize";
 
 struct Suite {
     testnet: EphemeralTestnet,
@@ -28,7 +28,7 @@ struct Suite {
 }
 
 impl Suite {
-    /// A signed-up user whose Accounts holds a parent after one Ring approval.
+    /// A signed-up user whose parent app holds a grant after one Ring approval.
     async fn new(parent_caps: &str) -> Self {
         let testnet = build_full_testnet().await;
         let user = Keypair::random();
@@ -40,7 +40,7 @@ impl Suite {
         let flow = PubkyGrantAuthFlow::builder(
             &"/pub/:rwe,/priv/:rwe".parse().unwrap(),
             AuthFlowKind::signin(),
-            ClientId::new(ACCOUNTS).unwrap(),
+            ClientId::new(PARENT_ID).unwrap(),
         )
         .parent_grant()
         .relay(testnet.http_relay().local_link_url())
@@ -64,10 +64,11 @@ impl Suite {
         self.testnet.sdk().unwrap().client().clone()
     }
 
-    fn flow(&self, callback: &str, caps: &str) -> PubkyRedirectAuthFlow {
+    fn flow(&self, (id, callback): (&str, &str), caps: &str) -> PubkyRedirectAuthFlow {
         PubkyRedirectAuthFlow::builder(
             &caps.parse().unwrap(),
-            ClientId::new(callback).unwrap(),
+            ClientId::new(id).unwrap(),
+            callback,
             Url::parse(AUTHORIZE).unwrap(),
         )
         .client(self.client())
@@ -75,16 +76,20 @@ impl Suite {
         .unwrap()
     }
 
-    /// What Accounts does with the request: issue a child and redirect back.
-    async fn accounts_redirect(&self, flow: &PubkyRedirectAuthFlow) -> Url {
-        let request = ChildGrantRequest::parse(flow.authorization_url()).unwrap();
+    /// Issue a child grant and redirect back to the app.
+    async fn parent_redirect(
+        &self,
+        flow: &PubkyRedirectAuthFlow,
+        (id, callback): (&str, &str),
+    ) -> Url {
+        let request = ChildGrantRequest::parse(flow.authorization_url(), id, callback).unwrap();
         self.parent.issue_child(&request, None).await.unwrap()
     }
 
     /// Run a whole sign-in for an app and return its session.
-    async fn sign_in(&self, callback: &str, caps: &str) -> PubkySession {
-        let flow = self.flow(callback, caps);
-        let callback = self.accounts_redirect(&flow).await;
+    async fn sign_in(&self, app: (&str, &str), caps: &str) -> PubkySession {
+        let flow = self.flow(app, caps);
+        let callback = self.parent_redirect(&flow, app).await;
         flow.complete(&callback).await.unwrap()
     }
 
@@ -121,7 +126,7 @@ async fn apps_sign_in_through_one_parent_approval_with_isolated_keys() {
 
     // Each session describes its own child and is limited to its capabilities.
     let info = chat.as_grant().unwrap().session_info().await;
-    assert_eq!(info.client_id.as_str(), CHAT);
+    assert_eq!(info.client_id.as_str(), CHAT.0);
     assert_eq!(info.pubky, suite.user.public_key());
     chat.storage().put("/pub/chat/hello", "hi").await.unwrap();
     let error = chat
@@ -171,6 +176,53 @@ async fn apps_sign_in_through_one_parent_approval_with_isolated_keys() {
 
 #[tokio::test]
 #[pubky_testnet::test]
+async fn changing_a_callback_preserves_replacement_and_blocks_until_reconnect() {
+    let suite = Suite::new("/pub/:rw").await;
+    let sign_in = async |callback: &str| {
+        let app = (CHAT.0, callback);
+        let flow = suite.flow(app, "/pub/chat/:rw");
+        let response = suite.parent_redirect(&flow, app).await;
+        flow.complete(&response).await
+    };
+
+    let first = sign_in(CHAT.1).await.unwrap();
+    let moved = sign_in("https://chat.example/signin").await.unwrap();
+    let moved_id = moved.as_grant().unwrap().grant_id().await;
+    assert_ne!(first.as_grant().unwrap().grant_id().await, moved_id);
+    let children: Vec<_> = suite
+        .grants()
+        .await
+        .into_iter()
+        .filter(|grant| grant.kind == GrantKind::Child)
+        .collect();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].client_id, "chat");
+    assert_eq!(children[0].grant_id, moved_id);
+
+    let root = suite
+        .signer
+        .signin(ClientId::new("root.test").unwrap())
+        .await
+        .unwrap();
+    GrantManager::new(&root).revoke(&moved_id).await.unwrap();
+    let new_callback = "https://chat.example/return";
+    let error = sign_in(new_callback).await.unwrap_err();
+    assert!(is_status(&error, StatusCode::FORBIDDEN), "{error:?}");
+    suite
+        .parent
+        .reconnect_app(&suite.client(), &ClientId::new("chat").unwrap())
+        .await
+        .unwrap();
+    let session = sign_in(new_callback).await.unwrap();
+    session
+        .storage()
+        .put("/pub/chat/reconnected", "hi")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
 async fn refresh_and_restore_send_the_parent() {
     let suite = Suite::new("/pub/:rwe,/priv/:rwe").await;
     let chat = suite.sign_in(CHAT, "/pub/chat/:rw,/priv/chat/:rwe").await;
@@ -203,7 +255,7 @@ async fn refresh_and_restore_send_the_parent() {
     let (claims, _) = pubky_testnet::pubky::GrantCredential::restore_encryption_keys(&token)
         .unwrap()
         .unwrap();
-    assert_eq!(claims.client_id.as_str(), CHAT);
+    assert_eq!(claims.client_id.as_str(), CHAT.0);
 }
 
 #[tokio::test]
@@ -211,7 +263,7 @@ async fn refresh_and_restore_send_the_parent() {
 async fn an_interrupted_exchange_resumes_with_the_same_child() {
     let suite = Suite::new("/pub/:rwe,/priv/:rwe").await;
     let flow = suite.flow(CHAT, "/pub/chat/:rw");
-    let callback = suite.accounts_redirect(&flow).await;
+    let callback = suite.parent_redirect(&flow, CHAT).await;
     let approval = flow
         .accept(&RedirectCallback::parse(&callback).unwrap())
         .unwrap();
@@ -317,7 +369,7 @@ async fn a_parent_without_keys_still_signs_in_storage_only_apps() {
 
     // A key request gets an explicit denial instead of another Ring approval.
     let flow = suite.flow(SHOP, "/priv/shop/:rwe");
-    let request = ChildGrantRequest::parse(flow.authorization_url()).unwrap();
+    let request = ChildGrantRequest::parse(flow.authorization_url(), SHOP.0, SHOP.1).unwrap();
     let denial = match suite.parent.issue_child(&request, None).await.unwrap_err() {
         Error::Authentication(AuthError::RedirectDeclined(denial)) => denial,
         other => panic!("{other:?}"),

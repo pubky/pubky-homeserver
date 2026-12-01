@@ -183,12 +183,12 @@ mod tests {
     const CHAT: &str = "https://chat.example/auth/callback";
     const SHOP: &str = "https://shop.example/auth/callback";
 
-    /// A user with a parent grant held by an Accounts key.
+    /// A user with a parent grant held by the parent app.
     struct ParentGrant {
         service: GrantAuthService,
         user: Keypair,
         user_id: i32,
-        accounts: Keypair,
+        parent_key: Keypair,
         parent: GrantClaims,
     }
 
@@ -207,13 +207,13 @@ mod tests {
         }
 
         fn for_user(service: GrantAuthService, user: Keypair, user_id: i32) -> Self {
-            let accounts = Keypair::random();
+            let parent_key = Keypair::random();
             let now = Timestamp::now().as_seconds() as u64;
             let parent = GrantClaims {
                 iss: user.public_key(),
-                client_id: ClientId::new("https://accounts.example/auth/callback").unwrap(),
+                client_id: ClientId::new("https://parent.example/auth/callback").unwrap(),
                 caps: vec!["/pub/:rwe".parse().unwrap(), "/priv/:rwe".parse().unwrap()],
-                cnf: accounts.public_key(),
+                cnf: parent_key.public_key(),
                 jti: GrantId::generate(),
                 iat: now,
                 exp: now + 7200,
@@ -222,7 +222,7 @@ mod tests {
                 service,
                 user,
                 user_id,
-                accounts,
+                parent_key,
                 parent,
             }
         }
@@ -253,7 +253,7 @@ mod tests {
         }
 
         fn child_jws(&self, app: &App) -> JwsCompact {
-            sign_jws(&self.accounts, CHILD_GRANT_JWS_TYP, &app.child)
+            sign_jws(&self.parent_key, CHILD_GRANT_JWS_TYP, &app.child)
         }
 
         async fn exchange(&self, app: &App) -> Result<GrantSessionResponse, AuthServiceError> {
@@ -271,7 +271,7 @@ mod tests {
         }
 
         async fn parent_signout(&self) -> Result<(), AuthServiceError> {
-            let pop = pop_for(&self.service, &self.accounts, &self.parent.jti);
+            let pop = pop_for(&self.service, &self.parent_key, &self.parent.jti);
             self.service
                 .signout_with_proof(&self.parent_jws(), &pop)
                 .await
@@ -294,7 +294,7 @@ mod tests {
         }
 
         async fn reconnect(&self, callback: &str) -> Result<(), AuthServiceError> {
-            let proof = self.reconnect_proof(&self.accounts, RECONNECT_JWS_TYP, callback);
+            let proof = self.reconnect_proof(&self.parent_key, RECONNECT_JWS_TYP, callback);
             self.service.reconnect_app(&self.parent_jws(), &proof).await
         }
 
@@ -385,7 +385,7 @@ mod tests {
         let app = d.app(CHAT);
         let (parent, child) = (d.parent_jws(), d.child_jws(&app));
 
-        for wrong_key in [&d.accounts, &d.user] {
+        for wrong_key in [&d.parent_key, &d.user] {
             let pop = pop_for(&d.service, wrong_key, &app.child.grant.jti);
             assert!(matches!(
                 d.service
@@ -421,7 +421,7 @@ mod tests {
     async fn delegated_grants_are_never_accepted_as_direct_grants() {
         let d = ParentGrant::new().await;
         let app = d.app(CHAT);
-        let parent_pop = pop_for(&d.service, &d.accounts, &d.parent.jti);
+        let parent_pop = pop_for(&d.service, &d.parent_key, &d.parent.jti);
         let child_pop = pop_for(&d.service, &app.key, &app.child.grant.jti);
 
         for (grant, pop) in [
@@ -623,7 +623,7 @@ mod tests {
         let app = d.app(CHAT);
         let session = d.exchange(&app).await.unwrap();
 
-        let pop = pop_for(&d.service, &d.accounts, &app.child.grant.jti);
+        let pop = pop_for(&d.service, &d.parent_key, &app.child.grant.jti);
         assert!(matches!(
             d.service
                 .signout_child_with_proof(&d.parent_jws(), &d.child_jws(&app), &pop)
@@ -770,7 +770,7 @@ mod tests {
         let parent = d.parent_jws();
 
         // A child's key and an ordinary PoP from the parent's key are both refused.
-        for (signer, typ) in [(&app.key, RECONNECT_JWS_TYP), (&d.accounts, POP_JWS_TYP)] {
+        for (signer, typ) in [(&app.key, RECONNECT_JWS_TYP), (&d.parent_key, POP_JWS_TYP)] {
             let proof = d.reconnect_proof(signer, typ, CHAT);
             assert!(matches!(
                 d.service.reconnect_app(&parent, &proof).await,
@@ -786,7 +786,7 @@ mod tests {
         ));
 
         // A proof can't be replayed.
-        let proof = d.reconnect_proof(&d.accounts, RECONNECT_JWS_TYP, CHAT);
+        let proof = d.reconnect_proof(&d.parent_key, RECONNECT_JWS_TYP, CHAT);
         d.service.reconnect_app(&parent, &proof).await.unwrap();
         assert!(matches!(
             d.service.reconnect_app(&parent, &proof).await,

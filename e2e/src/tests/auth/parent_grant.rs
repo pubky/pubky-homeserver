@@ -27,7 +27,7 @@ use pubky_testnet::pubky_common::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const ACCOUNTS: &str = "https://accounts.example/auth/callback";
+const PARENT_ID: &str = "https://parent.example/auth/callback";
 const CHAT: &str = "https://chat.example/auth/callback";
 
 async fn signed_up_user(testnet: &EphemeralTestnet) -> (Keypair, PubkySigner) {
@@ -44,7 +44,7 @@ fn parent_flow(testnet: &EphemeralTestnet, key: Keypair) -> PubkyGrantAuthFlow {
     PubkyGrantAuthFlow::builder(
         &"/pub/:rwe,/priv/:rwe".parse().unwrap(),
         AuthFlowKind::signin(),
-        ClientId::new(ACCOUNTS).unwrap(),
+        ClientId::new(PARENT_ID).unwrap(),
     )
     .parent_grant()
     .client_keypair(key)
@@ -81,7 +81,7 @@ async fn signer_approval_gives_the_holder_a_parent_and_its_keys() {
 
     let parent = parent_for(&testnet, &signer, Keypair::random()).await;
     assert_eq!(parent.claims().iss, user.public_key());
-    assert_eq!(parent.claims().client_id.as_str(), ACCOUNTS);
+    assert_eq!(parent.claims().client_id.as_str(), PARENT_ID);
     let scopes = ["/pub/", "/priv/"].map(|scope| StoragePath::new(scope).unwrap());
     assert!(parent.encryption_keys().scopes().eq(&scopes));
 
@@ -140,20 +140,19 @@ async fn parent_and_session_flows_cannot_be_mixed_up() {
     signer.approve_auth(flow.authorization_url()).await.unwrap();
     flow.await_parent_credential().await.unwrap_err();
 
-    // A parent request can't exceed the ceiling, use an inexact client or name a signer.
-    let builder = |caps: &str, client_id: &str| {
+    // A parent request can't exceed the ceiling or name a signer.
+    let builder = |caps: &str| {
         PubkyGrantAuthFlow::builder(
             &caps.parse().unwrap(),
             AuthFlowKind::signin(),
-            ClientId::new(client_id).unwrap(),
+            ClientId::new("suite").unwrap(),
         )
         .parent_grant()
         .relay(testnet.http_relay().local_link_url())
         .client(testnet.sdk().unwrap().client().clone())
     };
-    builder("/:rw", ACCOUNTS).start().unwrap_err();
-    builder("/pub/:rw", "accounts.example").start().unwrap_err();
-    builder("/pub/:rw", ACCOUNTS)
+    builder("/:rw").start().unwrap_err();
+    builder("/pub/:rw")
         .expected_signer(user.public_key())
         .start()
         .unwrap_err();
@@ -167,7 +166,7 @@ async fn the_homeserver_accepts_reconnects_and_sign_outs_from_the_holder() {
     let key = Keypair::random();
     let parent = parent_for(&testnet, &signer, key.clone()).await;
     let client = testnet.sdk().unwrap().client().clone();
-    let chat = ClientId::new(CHAT).unwrap();
+    let chat = ClientId::new("chat").unwrap();
 
     // Clearing a block that doesn't exist succeeds, so callers can retry.
     parent.reconnect_app(&client, &chat).await.unwrap();
@@ -239,9 +238,10 @@ async fn an_app_signs_in_with_a_child_the_holder_issued() {
     let (hpke_secret, hpke_public) = X25519HkdfSha256::derive_keypair(&random_bytes::<32>());
     let epk = URL_SAFE_NO_PAD.encode(hpke_public.to_bytes());
     let request_url = reqwest::Url::parse_with_params(
-        "https://accounts.example/authorize",
+        "https://parent.example/authorize",
         [
-            ("cid", CHAT),
+            ("cid", "chat"),
+            ("redirect_uri", CHAT),
             ("caps", "/pub/chat/:rw,/priv/chat/:rwe"),
             ("cpk", app_key.public_key().z32().as_str()),
             ("epk", epk.as_str()),
@@ -249,7 +249,7 @@ async fn an_app_signs_in_with_a_child_the_holder_issued() {
         ],
     )
     .unwrap();
-    let request = ChildGrantRequest::parse(&request_url).unwrap();
+    let request = ChildGrantRequest::parse(&request_url, "chat", CHAT).unwrap();
 
     // The holder issues the child, and the app opens the approval it gets back.
     let callback = parent.issue_child(&request, None).await.unwrap();
@@ -284,7 +284,7 @@ async fn an_app_signs_in_with_a_child_the_holder_issued() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let session: GrantSessionResponse = response.json().await.unwrap();
-    assert_eq!(session.session.client_id.as_str(), CHAT);
+    assert_eq!(session.session.client_id.as_str(), "chat");
     assert_eq!(session.session.grant_id, child.grant.jti);
 
     // The session is limited to the child's capabilities.
