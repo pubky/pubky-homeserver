@@ -12,7 +12,7 @@ use crate::services::user_service::UserService;
 #[cfg(any(test, feature = "testing"))]
 use crate::ConnectionString;
 use crate::{
-    client_server::auth::RevocationListener,
+    client_server::{auth::RevocationListener, inbox::Inbox},
     observability::{Metrics, MetricsInitError},
     persistence::{
         files::{FileIoError, FileService},
@@ -65,6 +65,9 @@ pub enum AppContextBuildError {
     /// Failed to initialize metrics.
     #[error("Failed to initialize metrics: {0}")]
     Metrics(MetricsInitError),
+    /// Failed to start the inbox.
+    #[error("Failed to start the inbox: {0}")]
+    Inbox(sqlx::Error),
 }
 
 /// The application context shared between all components.
@@ -111,6 +114,9 @@ pub struct AppContext {
     pub(crate) signup_service: SignupService,
     /// Lock service for the write locks on storage paths.
     pub(crate) lock_service: LockService,
+    /// The inbox, if `[inbox].enabled`. Its background tasks stop once the
+    /// last clone is dropped.
+    pub(crate) inbox: Option<Inbox>,
 }
 
 impl AppContext {
@@ -260,6 +266,20 @@ impl AppContext {
         )
         .map_err(AppContextBuildError::Storage)?;
         let pkarr_builder = Self::build_pkarr_builder_from_config(&config)?;
+        let inbox = if config.inbox.enabled {
+            let inbox = Inbox::start(
+                sql_db.pool().clone(),
+                &keypair,
+                user_service.clone(),
+                &config.inbox,
+                &metrics,
+            )
+            .await
+            .map_err(AppContextBuildError::Inbox)?;
+            Some(inbox)
+        } else {
+            None
+        };
 
         Ok(Self {
             sql_db,
@@ -281,6 +301,7 @@ impl AppContext {
             user_service,
             signup_service,
             lock_service,
+            inbox,
         })
     }
 }

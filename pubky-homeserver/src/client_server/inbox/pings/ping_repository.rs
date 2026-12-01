@@ -1,0 +1,380 @@
+//! Ping storage.
+
+use pubky_common::crypto::PublicKey;
+use sqlx::{PgConnection, PgPool};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{
+    capacity::PendingCounts,
+    notifier::PING_CHANNEL,
+    types::{AcceptedPing, Acknowledgment, PendingPing, PingSubmission},
+};
+use crate::client_server::inbox::advisory_lock::AdvisoryLock;
+
+/// Takes the capacity locks of the ping's sender and then its recipient, so
+/// that concurrent sends that share either can't exceed its limits together.
+///
+/// Every transaction takes the two locks in this order, so they can't
+/// deadlock: no transaction that holds a recipient lock waits for a sender
+/// lock.
+pub(crate) async fn lock_capacity(
+    transaction: &mut PgConnection,
+    ping: &PingSubmission,
+) -> Result<(), sqlx::Error> {
+    AdvisoryLock::PingSender
+        .acquire(transaction, &ping.sender.z32())
+        .await?;
+    AdvisoryLock::PingRecipient
+        .acquire(transaction, &ping.recipient.z32())
+        .await
+}
+
+/// Whether the submission's slot holds an unexpired ping that it would
+/// replace. An expired ping in the slot doesn't count.
+pub(crate) async fn slot_has_pending_ping(
+    transaction: &mut PgConnection,
+    ping: &PingSubmission,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM inbox_pings
+             WHERE sender_pubky = $1 AND recipient_pubky = $2 AND slot = $3
+               AND expires_at > now()
+         )",
+    )
+    .bind(ping.sender.z32())
+    .bind(ping.recipient.z32())
+    .bind(ping.slot.as_str())
+    .fetch_one(transaction)
+    .await
+}
+
+/// Counts the unexpired pending pings that limit a new ping like `ping`.
+///
+/// The counts per pair, sender, and recipient are exact under
+/// [`lock_capacity`], and so is the count per origin in the recipient's
+/// inbox, because every send to the recipient holds its lock. The counts per
+/// origin network and site across all inboxes have no lock,
+/// because a lock would make all sends from one origin run one at a time, and
+/// all users behind one shared address wait for each other. Concurrent sends
+/// from one origin therefore don't see each other's pings, and can exceed its
+/// limits by the number of sends in progress, at most half the pool per
+/// instance.
+pub(crate) async fn count_pending_pings(
+    transaction: &mut PgConnection,
+    ping: &PingSubmission,
+) -> Result<PendingCounts, sqlx::Error> {
+    // An origin network lies within its origin site, so the site's rows
+    // include every row of the network.
+    let row: PendingCountsRow = sqlx::query_as(
+        "SELECT
+             count(*) FILTER (WHERE sender_pubky = $1 AND recipient_pubky = $2) AS pair,
+             count(*) FILTER (WHERE sender_pubky = $1) AS sender,
+             count(*) FILTER (WHERE origin_network_hash = $3) AS origin_network,
+             count(*) FILTER (WHERE origin_site_hash = $4) AS origin_site,
+             count(*) FILTER (WHERE origin_site_hash = $4 AND recipient_pubky = $2)
+                 AS origin_site_to_recipient,
+             count(*) FILTER (WHERE recipient_pubky = $2) AS recipient
+         FROM inbox_pings
+         WHERE (sender_pubky = $1 OR recipient_pubky = $2 OR origin_site_hash = $4)
+           AND expires_at > now()",
+    )
+    .bind(ping.sender.z32())
+    .bind(ping.recipient.z32())
+    .bind(ping.sender_origin.network.as_bytes().as_slice())
+    .bind(ping.sender_origin.site.as_bytes().as_slice())
+    .fetch_one(transaction)
+    .await?;
+    let to_count = |count: i64| u64::try_from(count).expect("a row count is never negative");
+    Ok(PendingCounts {
+        pair: to_count(row.pair),
+        sender: to_count(row.sender),
+        origin_network: to_count(row.origin_network),
+        origin_site: to_count(row.origin_site),
+        origin_site_to_recipient: to_count(row.origin_site_to_recipient),
+        recipient: to_count(row.recipient),
+    })
+}
+
+/// The counts as [`count_pending_pings`] reads them.
+#[derive(sqlx::FromRow)]
+struct PendingCountsRow {
+    pair: i64,
+    sender: i64,
+    origin_network: i64,
+    origin_site: i64,
+    origin_site_to_recipient: i64,
+    recipient: i64,
+}
+
+/// How a recipient's unexpired pending pings spread across the origin sites
+/// they're charged to, and how long they've piled up.
+#[derive(sqlx::FromRow)]
+pub(crate) struct InboxOriginSpread {
+    /// How many origin sites hold pings in the inbox.
+    pub origins: i64,
+    /// How many pings the origin site with the most holds.
+    pub largest_origin_pings: i64,
+    /// Age of the oldest ping in the inbox, or 0 without any.
+    pub oldest_ping_age_seconds: f64,
+}
+
+/// Measures how `recipient`'s pending pings spread across origin sites.
+pub(crate) async fn inbox_origin_spread(
+    transaction: &mut PgConnection,
+    recipient: &PublicKey,
+) -> Result<InboxOriginSpread, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT count(*) AS origins,
+                coalesce(max(pings), 0) AS largest_origin_pings,
+                coalesce(extract(epoch FROM now() - min(oldest_received_at)), 0)::float8
+                    AS oldest_ping_age_seconds
+         FROM (
+             SELECT count(*) AS pings, min(received_at) AS oldest_received_at FROM inbox_pings
+             WHERE recipient_pubky = $1 AND expires_at > now()
+             GROUP BY origin_site_hash
+         ) AS per_origin",
+    )
+    .bind(recipient.z32())
+    .fetch_one(transaction)
+    .await
+}
+
+/// Creates the ping in its `(sender, recipient, slot)`, or replaces the ping
+/// there.
+///
+/// Both cases assign a new random revision, set the acceptance time to
+/// database now, set the expiry `ttl_seconds` later, and move the ping to the
+/// back of the recipient's receive order. An expired ping in the slot is
+/// simply replaced. The unique constraint on the slot resolves concurrent
+/// submissions.
+///
+/// A new ping is charged to the sender's origin, the client IP the send comes
+/// from. A replacement keeps the origin of the ping it replaces, because it
+/// passed no capacity check: if it moved the charge, sending new pings from
+/// one address and replacing them from another would free the first
+/// address's allowance without end. An expired ping in the slot counts as
+/// gone, so the send was checked as a new ping and is charged to its origin.
+pub(crate) async fn create_or_replace_ping(
+    transaction: &mut PgConnection,
+    ping: &PingSubmission,
+) -> Result<StoredPing, sqlx::Error> {
+    let (accepted_at, expires_at, inserted_row): (OffsetDateTime, OffsetDateTime, bool) =
+        sqlx::query_as(
+            "INSERT INTO inbox_pings (sender_pubky, recipient_pubky, slot, revision,
+                            payload, received_at, expires_at,
+                            origin_network_hash, origin_site_hash)
+         VALUES ($1, $2, $3, $4, $5, now(), now() + make_interval(secs => $6), $7, $8)
+         ON CONFLICT ON CONSTRAINT inbox_pings_slot_unique DO UPDATE SET
+             revision = EXCLUDED.revision,
+             payload = EXCLUDED.payload,
+             received_at = EXCLUDED.received_at,
+             expires_at = EXCLUDED.expires_at,
+             -- On the right of SET, `inbox_pings` is the row before the update.
+             origin_network_hash = CASE WHEN inbox_pings.expires_at > now()
+                                        THEN inbox_pings.origin_network_hash
+                                        ELSE EXCLUDED.origin_network_hash END,
+             origin_site_hash = CASE WHEN inbox_pings.expires_at > now()
+                                     THEN inbox_pings.origin_site_hash
+                                     ELSE EXCLUDED.origin_site_hash END
+         RETURNING received_at, expires_at, xmax = 0 AS inserted_row",
+        )
+        .bind(ping.sender.z32())
+        .bind(ping.recipient.z32())
+        .bind(ping.slot.as_str())
+        .bind(Uuid::new_v4())
+        .bind(ping.payload.as_str())
+        .bind(f64::from(ping.ttl_seconds))
+        .bind(ping.sender_origin.network.as_bytes().as_slice())
+        .bind(ping.sender_origin.site.as_bytes().as_slice())
+        .fetch_one(transaction)
+        .await?;
+
+    Ok(StoredPing {
+        accepted: AcceptedPing {
+            accepted_at,
+            expires_at,
+        },
+        inserted_row,
+    })
+}
+
+/// What [`create_or_replace_ping`] did.
+pub(crate) struct StoredPing {
+    pub accepted: AcceptedPing,
+    /// Whether the slot had no row, expired or pending, so the ping got a new
+    /// one.
+    pub inserted_row: bool,
+}
+
+/// Queues a wake-up for the recipient's waiting fetches. PostgreSQL delivers
+/// it only when the transaction commits, so a woken fetch finds the ping.
+pub(crate) async fn notify_recipient(
+    transaction: &mut PgConnection,
+    recipient: &PublicKey,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(PING_CHANNEL)
+        .bind(recipient.z32())
+        .execute(transaction)
+        .await?;
+    Ok(())
+}
+
+/// Returns up to `limit` unexpired pings for `recipient`, oldest first.
+/// Expired pings are excluded even if cleanup hasn't deleted them yet.
+pub(crate) async fn fetch_pending_pings(
+    db: &PgPool,
+    recipient: &PublicKey,
+    limit: u32,
+) -> Result<Vec<PendingPing>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT sender_pubky, slot, revision, received_at, expires_at, payload
+         FROM inbox_pings
+         WHERE recipient_pubky = $1 AND expires_at > now()
+         ORDER BY received_at, row_id
+         LIMIT $2",
+    )
+    .bind(recipient.z32())
+    .bind(i64::from(limit))
+    .fetch_all(db)
+    .await
+}
+
+/// Deletes the acknowledged pings of `recipient` whose current revision
+/// matches, as one atomic statement.
+///
+/// Entries for unknown pings, other recipients, or replaced revisions match
+/// nothing and are ignored. Duplicate entries delete the ping once. Returns
+/// the number of deleted pings.
+pub(crate) async fn delete_acknowledged_pings(
+    db: &PgPool,
+    recipient: &PublicKey,
+    acknowledgments: &[Acknowledgment],
+) -> Result<u64, sqlx::Error> {
+    let senders: Vec<String> = acknowledgments.iter().map(|ack| ack.sender.z32()).collect();
+    let slots: Vec<&str> = acknowledgments
+        .iter()
+        .map(|ack| ack.slot.as_str())
+        .collect();
+    let revisions: Vec<Uuid> = acknowledgments.iter().map(|ack| ack.revision).collect();
+
+    let deleted = sqlx::query(
+        "DELETE FROM inbox_pings
+         USING unnest($2::text[], $3::text[], $4::uuid[])
+             AS acknowledged(sender_pubky, slot, revision)
+         WHERE inbox_pings.recipient_pubky = $1
+           AND inbox_pings.sender_pubky = acknowledged.sender_pubky
+           AND inbox_pings.slot = acknowledged.slot
+           AND inbox_pings.revision = acknowledged.revision",
+    )
+    .bind(recipient.z32())
+    .bind(senders)
+    .bind(slots)
+    .bind(revisions)
+    .execute(db)
+    .await?;
+    Ok(deleted.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use pubky_common::crypto::Keypair;
+
+    use super::*;
+    use crate::client_server::inbox::{
+        client_ip_hash::IpHashPepper,
+        pings::types::{PingPayload, PingSlot},
+    };
+
+    fn random_identity() -> PublicKey {
+        Keypair::random().public_key()
+    }
+
+    async fn store_ping_from(db: &PgPool, recipient: &PublicKey, client_ip: &str) {
+        let ping = PingSubmission {
+            sender: random_identity(),
+            sender_origin: IpHashPepper::new([7; 32]).hash_client_ip(client_ip.parse().unwrap()),
+            recipient: recipient.clone(),
+            slot: PingSlot::parse("s1").unwrap(),
+            payload: PingPayload::new("x".to_owned()).unwrap(),
+            ttl_seconds: 3600,
+        };
+        let mut connection = db.acquire().await.unwrap();
+        create_or_replace_ping(&mut connection, &ping)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn the_spread_counts_origin_sites_and_the_largest_ones_pings() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let recipient = random_identity();
+        for _ in 0..3 {
+            store_ping_from(&db, &recipient, "203.0.113.7").await;
+        }
+        // Two /64s in one /48 count as one origin site.
+        store_ping_from(&db, &recipient, "2001:db8:1:1::1").await;
+        store_ping_from(&db, &recipient, "2001:db8:1:2::1").await;
+        // Another inbox doesn't count.
+        store_ping_from(&db, &random_identity(), "198.51.100.1").await;
+
+        let mut connection = db.acquire().await.unwrap();
+        let spread = inbox_origin_spread(&mut connection, &recipient)
+            .await
+            .unwrap();
+
+        assert_eq!(spread.origins, 2);
+        assert_eq!(spread.largest_origin_pings, 3);
+        assert!(
+            (0.0..60.0).contains(&spread.oldest_ping_age_seconds),
+            "{}",
+            spread.oldest_ping_age_seconds
+        );
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn the_spread_measures_the_age_of_the_oldest_ping() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let recipient = random_identity();
+        store_ping_from(&db, &recipient, "203.0.113.7").await;
+        store_ping_from(&db, &recipient, "198.51.100.1").await;
+        sqlx::query(
+            "UPDATE inbox_pings SET received_at = now() - interval '2 hours'
+             WHERE row_id = (SELECT min(row_id) FROM inbox_pings)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let mut connection = db.acquire().await.unwrap();
+        let spread = inbox_origin_spread(&mut connection, &recipient)
+            .await
+            .unwrap();
+
+        let two_hours = 7_200.0;
+        assert!(
+            (two_hours..two_hours + 60.0).contains(&spread.oldest_ping_age_seconds),
+            "{}",
+            spread.oldest_ping_age_seconds
+        );
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn an_empty_inbox_has_no_origins() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let mut connection = db.acquire().await.unwrap();
+
+        let spread = inbox_origin_spread(&mut connection, &random_identity())
+            .await
+            .unwrap();
+
+        assert_eq!(spread.origins, 0);
+        assert_eq!(spread.largest_origin_pings, 0);
+        assert_eq!(spread.oldest_ping_age_seconds, 0.0);
+    }
+}

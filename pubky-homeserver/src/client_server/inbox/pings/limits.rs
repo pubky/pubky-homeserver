@@ -1,0 +1,97 @@
+//! Fixed limits of the ping API.
+//!
+//! These are part of the protocol contract with clients, so they change with a
+//! release rather than per deployment.
+
+use std::time::Duration;
+
+/// Maximum payload size, in UTF-8 bytes of the unescaped string. Clients pad
+/// every payload to this size, so the service learns nothing from payload
+/// lengths.
+pub(crate) const PAYLOAD_MAX_BYTES: usize = 512;
+
+/// Maximum length of a slot, in Base64url characters.
+pub(crate) const SLOT_MAX_CHARS: usize = 64;
+
+/// Maximum HTTP body size of `POST /v1/pings`.
+pub(crate) const SEND_BODY_MAX_BYTES: usize = 4 * 1024;
+
+/// Maximum HTTP body size of `POST /v1/pings/ack`.
+pub(crate) const ACK_BODY_MAX_BYTES: usize = 32 * 1024;
+
+/// Maximum number of entries in one acknowledgment batch.
+pub(crate) const ACK_BATCH_MAX_ENTRIES: usize = 100;
+
+/// Maximum and default number of pings returned by one fetch.
+pub(crate) const FETCH_LIMIT_MAX: u32 = 100;
+
+/// Maximum time a fetch waits for a ping. Reverse-proxy timeouts must exceed it.
+pub(crate) const MAX_WAIT_SECONDS: u32 = 25;
+
+/// How often a waiting fetch rechecks the database, in case a notification
+/// was lost.
+pub(crate) const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Long polls one identity can have waiting at once. A newer one ends the
+/// oldest. The inbox supports one receiving client per account, which needs
+/// one; the rest leaves room for a client that loses track of its requests.
+pub(crate) const MAX_LONG_POLLS_PER_IDENTITY: usize = 4;
+
+/// How long a long poll waits before a newer one can end it. Until then, a
+/// poll beyond [`MAX_LONG_POLLS_PER_IDENTITY`] is rejected. As long as the
+/// recheck interval, so taking over a place costs about as much as keeping a
+/// poll waiting.
+pub(crate) const MIN_WAIT_BEFORE_ENDING: Duration = RECHECK_INTERVAL;
+
+/// Sends that can be running or waiting at once for one sender, and for one
+/// recipient. Beyond it, a send is rejected right away instead of waiting.
+/// Each send takes milliseconds, so a full queue still drains quickly.
+pub(crate) const SEND_QUEUE_MAX_LENGTH: usize = 32;
+
+/// `Retry-After` of a send rejected because its queue is full.
+pub(crate) const SEND_QUEUE_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// Sends one identity can make per minute, on average. Replacements count:
+/// they cost a database write and a notification like any send.
+pub(crate) const SENDS_PER_IDENTITY_PER_MINUTE: u32 = 30;
+
+/// Sends one identity can make at once.
+pub(crate) const SEND_BURST_PER_IDENTITY: u32 = 10;
+
+/// Identities whose send rate is tracked at once, about 100 bytes each. Beyond
+/// it, identities that aren't tracked yet must wait until tracked ones have
+/// sent nothing for a while.
+pub(crate) const MAX_TRACKED_SENDERS: usize = 1_000_000;
+
+/// Client IPs whose send rate is tracked at once, per level.
+pub(crate) const MAX_TRACKED_SEND_IPS: usize = 1_000_000;
+
+/// Length of a public key in raw z-base-32: 32 bytes, 5 bits per character.
+const PUBKY_ID_CHARS: usize = 52;
+
+/// Length of a revision: a hyphenated UUID.
+const REVISION_CHARS: usize = 36;
+
+/// Room for JSON field names, quotes, and separators around each object.
+const JSON_OVERHEAD_BYTES: usize = 64;
+
+/// Clients may write any character as a six-byte `\uXXXX` escape, so a string
+/// grows at most sixfold in JSON. One-byte characters reach that worst case.
+const fn json_escaped_max_bytes(utf8_bytes: usize) -> usize {
+    utf8_bytes * 6
+}
+
+const _: () = assert!(
+    SEND_BODY_MAX_BYTES
+        >= json_escaped_max_bytes(PAYLOAD_MAX_BYTES + SLOT_MAX_CHARS + PUBKY_ID_CHARS)
+            + JSON_OVERHEAD_BYTES,
+    "the send body limit must fit the longest slot, a recipient, and the largest payload, \
+     all fully escaped"
+);
+
+const _: () = assert!(
+    ACK_BODY_MAX_BYTES
+        >= ACK_BATCH_MAX_ENTRIES
+            * (PUBKY_ID_CHARS + SLOT_MAX_CHARS + REVISION_CHARS + JSON_OVERHEAD_BYTES),
+    "the acknowledgment body limit must fit a full batch"
+);

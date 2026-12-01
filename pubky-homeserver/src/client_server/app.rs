@@ -23,6 +23,7 @@ use axum_server::{
     Handle,
 };
 use std::{net::SocketAddr, sync::Arc};
+use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use tower_cookies::CookieManagerLayer;
 use tower_http::cors::CorsLayer;
@@ -85,6 +86,9 @@ pub struct ClientServer {
 
     pub(crate) pubky_tls_handle: Handle<SocketAddr>,
     pub(crate) pubky_tls_socket: SocketAddr,
+
+    /// Ends long-lived requests, such as waiting inbox fetches, on shutdown.
+    requests_shutdown: CancellationToken,
 }
 
 impl ClientServer {
@@ -102,7 +106,9 @@ impl ClientServer {
     ) -> std::result::Result<Self, ClientServerBuildError> {
         // Validate both listeners before binding either socket.
         let drive = &context.config_toml.drive;
-        let router = Self::create_router(Arc::clone(&context))?;
+        let state = AppState::new(Arc::clone(&context));
+        let requests_shutdown = state.shutdown.clone();
+        let router = super::create_app(state)?;
         let (icann_router, icann_identity_acceptor) =
             configure_client_identity(router.clone(), &drive.icann_client_identity, "ICANN HTTP")?;
         let (pubky_router, pubky_identity_acceptor) =
@@ -123,9 +129,12 @@ impl ClientServer {
             pubky_tls_handle,
             icann_http_socket,
             pubky_tls_socket,
+            requests_shutdown,
         })
     }
 
+    /// The router `start` serves, for tests that call it in process.
+    #[cfg(test)]
     pub(crate) fn create_router(
         context: Arc<AppContext>,
     ) -> std::result::Result<Router, ClientServerBuildError> {
@@ -204,6 +213,9 @@ impl ClientServer {
 
     /// Shutdown the http and tls servers.
     pub fn shutdown(&self) {
+        // Waiting inbox fetches would otherwise hold the graceful shutdown for
+        // up to 25 seconds, past its 5-second limit.
+        self.requests_shutdown.cancel();
         self.icann_http_handle
             .graceful_shutdown(Some(Duration::from_secs(5)));
         self.pubky_tls_handle
@@ -275,6 +287,7 @@ fn base() -> Router<AppState> {
 
 pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBuildError> {
     let auth_state = state.auth_state.clone();
+    let auth_state_for_inbox = state.auth_state.clone();
     let request_rate_limit_layer = RequestRateLimitLayer::from_path_limits(
         state.context.config_toml.drive.rate_limits.clone(),
     )
@@ -305,6 +318,12 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
         .layer(middleware)
         // Keep feature discovery independent of authentication and database-backed quotas.
         .route("/info", get(info::get).with_state(state.clone()));
+    // The inbox authenticates its own requests: sender tokens aren't grant
+    // bearers, and recipients' routes resolve grant sessions themselves.
+    let app = match &state.context.inbox {
+        Some(inbox) => app.merge(inbox.router(auth_state_for_inbox, state.shutdown.clone())),
+        None => app,
+    };
 
     // Resolve the target before tracing and authentication. Valid `/storage/...`
     // requests are therefore logged using their Pubky URL, and website requests
@@ -628,7 +647,7 @@ mod tests {
         response.assert_header(header::CONTENT_TYPE, "application/json");
         response.assert_header(header::CACHE_CONTROL, "no-store");
         response.assert_json(&serde_json::json!({
-            "features": ["path-addressed-storage", "grant-proof-logout", "grant-delegation", "webdav-locks", "websites"]
+            "features": ["path-addressed-storage", "grant-proof-logout", "grant-delegation", "webdav-locks", "websites", "inbox"]
         }));
     }
 

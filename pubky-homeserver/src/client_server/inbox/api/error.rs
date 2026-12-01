@@ -1,0 +1,274 @@
+//! The inbox API's JSON error envelope.
+//!
+//! The inbox keeps its own envelope, `{"error": {"code", "message"}}`, instead
+//! of the homeserver's plain-text errors: clients branch on the codes, for
+//! example to tell a full inbox from a rate limit.
+
+use std::time::Duration;
+
+use axum::{
+    http::{header::RETRY_AFTER, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+
+/// The `Retry-After` of capacity errors. It's advisory: capacity frees up
+/// when recipients acknowledge pings or records expire, which the inbox
+/// can't predict, so a retry after this delay can fail again.
+const CAPACITY_RETRY_AFTER_SECONDS: u32 = 60;
+
+/// An error response: an HTTP status, a stable machine-readable `code`, and a
+/// human-readable `message`.
+///
+/// Messages are fixed strings. They never echo request data, so they can't
+/// leak credentials or reveal which authentication check failed.
+#[derive(Debug)]
+pub(crate) struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+    /// Sent as `Retry-After` on errors that a later retry can overcome.
+    retry_after_seconds: Option<u32>,
+}
+
+impl ApiError {
+    const fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            message,
+            retry_after_seconds: None,
+        }
+    }
+
+    /// An error caused by full capacity, which a later retry can overcome. It
+    /// carries `Retry-After`.
+    const fn retryable_after_capacity_frees(
+        status: StatusCode,
+        code: &'static str,
+        message: &'static str,
+    ) -> Self {
+        Self {
+            retry_after_seconds: Some(CAPACITY_RETRY_AFTER_SECONDS),
+            ..Self::new(status, code, message)
+        }
+    }
+
+    pub(crate) const fn invalid_request() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "The request is malformed.",
+        )
+    }
+
+    pub(crate) const fn invalid_recipient() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_recipient",
+            "The recipient is not a valid Pubky public key.",
+        )
+    }
+
+    pub(crate) const fn invalid_slot() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_slot",
+            "The slot must be 1 to 64 characters from the Base64url alphabet.",
+        )
+    }
+
+    pub(crate) const fn invalid_payload() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_payload",
+            "The payload must be a non-empty string without NUL characters.",
+        )
+    }
+
+    pub(crate) const fn payload_too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "The payload exceeds 512 UTF-8 bytes.",
+        )
+    }
+
+    pub(crate) const fn invalid_ttl() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_ttl",
+            "The TTL must be at least one second.",
+        )
+    }
+
+    pub(crate) const fn inbox_not_found() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "inbox_not_found",
+            "This homeserver has no inbox for the recipient.",
+        )
+    }
+
+    pub(crate) const fn unauthenticated() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "A valid session token is required.",
+        )
+    }
+
+    pub(crate) const fn session_expired() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "session_expired",
+            "The session has expired.",
+        )
+    }
+
+    pub(crate) const fn invalid_authentication() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_authentication",
+            "The authentication credentials were rejected.",
+        )
+    }
+
+    pub(crate) const fn request_too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+            "The request body is too large.",
+        )
+    }
+
+    pub(crate) const fn credential_too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "credential_too_large",
+            "An authentication credential is too large.",
+        )
+    }
+
+    pub(crate) const fn unsupported_media_type() -> Self {
+        Self::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "The request body must be application/json.",
+        )
+    }
+
+    pub(crate) const fn sender_recipient_limit() -> Self {
+        Self::retryable_after_capacity_frees(
+            StatusCode::TOO_MANY_REQUESTS,
+            "sender_recipient_limit",
+            "You have the maximum number of pending pings to this recipient.",
+        )
+    }
+
+    pub(crate) const fn sender_limit() -> Self {
+        Self::retryable_after_capacity_frees(
+            StatusCode::TOO_MANY_REQUESTS,
+            "sender_limit",
+            "You have the maximum number of pending pings.",
+        )
+    }
+
+    pub(crate) const fn ip_limit() -> Self {
+        Self::retryable_after_capacity_frees(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ip_limit",
+            "The network this request comes from has the maximum number of pending pings, \
+             in total or to this recipient.",
+        )
+    }
+
+    pub(crate) const fn inbox_full() -> Self {
+        Self::retryable_after_capacity_frees(
+            StatusCode::TOO_MANY_REQUESTS,
+            "inbox_full",
+            "The recipient inbox has reached its capacity.",
+        )
+    }
+
+    pub(crate) const fn auth_capacity_exceeded() -> Self {
+        Self::retryable_after_capacity_frees(
+            StatusCode::TOO_MANY_REQUESTS,
+            "auth_capacity_exceeded",
+            "The service can't create more sessions right now.",
+        )
+    }
+
+    /// Too many requests from one client. `Retry-After` says when the next
+    /// one is allowed, rounded up to whole seconds.
+    pub(crate) fn rate_limited(retry_after: Duration) -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many requests. Retry after the delay in Retry-After.",
+        )
+        .with_retry_after(retry_after)
+    }
+
+    /// Too many sends from the network the request comes from.
+    /// `Retry-After` says when the next one is allowed, rounded up to whole
+    /// seconds.
+    pub(crate) fn ip_rate_limited(retry_after: Duration) -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ip_rate_limited",
+            "The network this request comes from sends too often.",
+        )
+        .with_retry_after(retry_after)
+    }
+
+    fn with_retry_after(self, retry_after: Duration) -> Self {
+        let seconds = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
+        Self {
+            retry_after_seconds: Some(u32::try_from(seconds.max(1)).unwrap_or(u32::MAX)),
+            ..self
+        }
+    }
+
+    pub(crate) const fn storage_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "The service is temporarily unavailable.",
+        )
+    }
+
+    pub(crate) const fn service_capacity_exceeded() -> Self {
+        Self::retryable_after_capacity_frees(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_capacity_exceeded",
+            "The service has reached its capacity.",
+        )
+    }
+}
+
+/// Converts a database failure into `503 storage_unavailable`. The response
+/// hides the cause, so this logs it.
+impl From<sqlx::Error> for ApiError {
+    fn from(error: sqlx::Error) -> Self {
+        tracing::error!(%error, "inbox database operation failed");
+        Self::storage_unavailable()
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({
+            "error": {
+                "code": self.code,
+                "message": self.message,
+            }
+        });
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(seconds) = self.retry_after_seconds {
+            response.headers_mut().insert(RETRY_AFTER, seconds.into());
+        }
+        response
+    }
+}
