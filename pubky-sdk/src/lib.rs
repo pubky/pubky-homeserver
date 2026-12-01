@@ -48,6 +48,10 @@ pub use actors::SessionInfo;
 #[doc(inline)]
 pub use actors::deep_links;
 #[doc(inline)]
+pub use actors::inbox::{
+    AcceptedPing, FetchOptions, Inbox, InboxSender, MAX_FETCH_WAIT, OutgoingPing, ReceivedPing,
+};
+#[doc(inline)]
 pub use actors::{
     ChildGrantApproval, DEFAULT_REDIRECT_FLOW_LIFETIME, DelegatedRedirectAuthFlowState,
     PubkyRedirectAuthFlow, RedirectAuthFlowBuilder, RedirectAuthFlowState, RedirectCallback,

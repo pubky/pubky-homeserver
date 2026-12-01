@@ -1,0 +1,223 @@
+//! JavaScript bindings for the homeserver inbox.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tsify::{Ts, Tsify};
+use wasm_bindgen::prelude::*;
+
+use super::session::Session;
+use crate::client::constructor::Client;
+use crate::js_error::{JsResult, PubkyError, PubkyErrorName, deserialize_ts, serialize_ts};
+use crate::wrappers::keys::PublicKey;
+
+/// A pending ping, as its recipient receives it.
+#[derive(Serialize, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceivedPing {
+    /// The sender's public key in z-base-32.
+    pub sender: String,
+    /// The slot the sender chose. A newer ping in the same slot replaces this one.
+    pub slot: String,
+    /// The version of the ping in its slot. Acknowledge with it.
+    pub revision: String,
+    /// When the homeserver accepted the ping, as RFC 3339.
+    pub received_at: String,
+    /// When the ping stops being pending, as RFC 3339.
+    pub expires_at: String,
+    /// The payload exactly as the sender submitted it.
+    pub payload: String,
+}
+
+impl From<pubky::ReceivedPing> for ReceivedPing {
+    fn from(ping: pubky::ReceivedPing) -> Self {
+        Self {
+            sender: ping.sender,
+            slot: ping.slot,
+            revision: ping.revision,
+            received_at: ping.received_at,
+            expires_at: ping.expires_at,
+            payload: ping.payload,
+        }
+    }
+}
+
+impl From<ReceivedPing> for pubky::ReceivedPing {
+    fn from(ping: ReceivedPing) -> Self {
+        Self {
+            sender: ping.sender,
+            slot: ping.slot,
+            revision: ping.revision,
+            received_at: ping.received_at,
+            expires_at: ping.expires_at,
+            payload: ping.payload,
+        }
+    }
+}
+
+/// A list of received pings: what `Inbox.fetch` returns and
+/// `Inbox.acknowledge` takes.
+#[derive(Serialize, Deserialize, Tsify)]
+#[serde(transparent)]
+pub struct ReceivedPings(pub Vec<ReceivedPing>);
+
+/// Options of `Inbox.fetch`.
+#[derive(Default, Deserialize, Tsify)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FetchOptions {
+    /// Maximum number of pings, 1 to 100. Defaults to 100.
+    #[tsify(optional)]
+    pub limit: Option<u32>,
+    /// Seconds to wait for a ping if none is pending, 0 to 25. Defaults to 0.
+    #[tsify(optional)]
+    pub wait_seconds: Option<u32>,
+}
+
+/// A ping to send.
+#[derive(Deserialize, Tsify)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutgoingPing {
+    /// The recipient's public key in z-base-32.
+    pub recipient: String,
+    /// 1 to 64 characters from `A`–`Z`, `a`–`z`, `0`–`9`, `-`, and `_`.
+    pub slot: String,
+    /// 1 to 512 UTF-8 bytes, without NUL characters. Encrypt and encode it first.
+    pub payload: String,
+    /// Seconds the ping stays pending. Defaults to the homeserver's default and
+    /// is capped at its maximum.
+    #[tsify(optional)]
+    pub ttl_seconds: Option<u32>,
+}
+
+/// What the recipient's homeserver reports for an accepted ping.
+#[derive(Serialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptedPing {
+    /// When the homeserver accepted the ping, as RFC 3339.
+    pub accepted_at: String,
+    /// When the ping stops being pending, as RFC 3339.
+    pub expires_at: String,
+}
+
+/// Your inbox on your homeserver, through your grant session.
+///
+/// Run one receive loop per account: fetch, store the pings durably,
+/// acknowledge them, then process them.
+#[wasm_bindgen]
+pub struct Inbox(pub(crate) pubky::Inbox);
+
+#[wasm_bindgen]
+impl Session {
+    /// This user's inbox on their homeserver. Needs a grant-backed session.
+    ///
+    /// @returns {Inbox}
+    #[wasm_bindgen(getter)]
+    pub fn inbox(&self) -> Inbox {
+        Inbox(self.0.inbox())
+    }
+}
+
+#[wasm_bindgen]
+impl Inbox {
+    /// Pending pings, oldest first. With `waitSeconds`, waits up to that long
+    /// for a ping when none is pending.
+    pub async fn fetch(&self, options: Option<Ts<FetchOptions>>) -> JsResult<Ts<ReceivedPings>> {
+        let options = options
+            .as_ref()
+            .map(deserialize_ts)
+            .transpose()?
+            .unwrap_or_default();
+        let pings = self
+            .0
+            .fetch(pubky::FetchOptions {
+                limit: options.limit,
+                wait: options
+                    .wait_seconds
+                    .map(|seconds| Duration::from_secs(u64::from(seconds))),
+            })
+            .await?;
+        serialize_ts(&ReceivedPings(
+            pings.into_iter().map(ReceivedPing::from).collect(),
+        ))
+    }
+
+    /// Removes the pings in the revision you received. A ping its sender
+    /// replaced since stays pending. Acknowledge only pings you have stored.
+    pub async fn acknowledge(&self, pings: Ts<ReceivedPings>) -> JsResult<()> {
+        let ReceivedPings(pings) = deserialize_ts(&pings)?;
+        let pings: Vec<pubky::ReceivedPing> = pings.into_iter().map(Into::into).collect();
+        self.0.acknowledge(&pings).await?;
+        Ok(())
+    }
+}
+
+/// A sender session at one homeserver: it sends pings to that homeserver's users.
+///
+/// Sign in once per recipient homeserver and keep the session. Persist it with
+/// `token` and `InboxSender.restore`. When a send fails with `401`, sign in again.
+#[wasm_bindgen]
+pub struct InboxSender(pubky::InboxSender);
+
+#[wasm_bindgen]
+impl InboxSender {
+    /// Signs the session's user in as a sender at `homeserver`, the recipients'
+    /// homeserver. Find it with `pubky.getHomeserverOf(recipient)`.
+    #[wasm_bindgen(js_name = "signIn")]
+    pub async fn sign_in(session: &Session, homeserver: &PublicKey) -> JsResult<InboxSender> {
+        Ok(Self(
+            pubky::InboxSender::sign_in(&session.0, &homeserver.0).await?,
+        ))
+    }
+
+    /// A sender session from a token that `token` returned earlier.
+    pub fn restore(client: &Client, homeserver: &PublicKey, token: String) -> InboxSender {
+        Self(pubky::InboxSender::restore(
+            client.0.clone(),
+            homeserver.0.clone(),
+            token,
+        ))
+    }
+
+    /// The bearer token, for persisting the session. Store it as you would a
+    /// password: anyone who holds it can send as this user.
+    #[wasm_bindgen(getter)]
+    pub fn token(&self) -> String {
+        self.0.token().to_owned()
+    }
+
+    /// The homeserver this session sends to.
+    #[wasm_bindgen(getter)]
+    pub fn homeserver(&self) -> PublicKey {
+        PublicKey(self.0.homeserver().clone())
+    }
+
+    /// Creates the ping in its slot, or replaces the pending ping there.
+    /// Retrying with the same slot is safe.
+    pub async fn send(&self, ping: Ts<OutgoingPing>) -> JsResult<Ts<AcceptedPing>> {
+        let ping: OutgoingPing = deserialize_ts(&ping)?;
+        let recipient = pubky::PublicKey::try_from_z32(&ping.recipient)
+            .map_err(|error| PubkyError::new(PubkyErrorName::InvalidInput, error))?;
+        let accepted = self
+            .0
+            .send(&pubky::OutgoingPing {
+                recipient,
+                slot: ping.slot,
+                payload: ping.payload,
+                ttl: ping
+                    .ttl_seconds
+                    .map(|seconds| Duration::from_secs(u64::from(seconds))),
+            })
+            .await?;
+        serialize_ts(&AcceptedPing {
+            accepted_at: accepted.accepted_at,
+            expires_at: accepted.expires_at,
+        })
+    }
+
+    /// Ends this sender session on the homeserver.
+    #[wasm_bindgen(js_name = "signOut")]
+    pub async fn sign_out(&self) -> JsResult<()> {
+        self.0.clone().sign_out().await?;
+        Ok(())
+    }
+}
