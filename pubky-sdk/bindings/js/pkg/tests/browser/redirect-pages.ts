@@ -37,6 +37,10 @@ globalThis.fetch = async (input, init) => {
   if (isSession && request.method === "DELETE" && !takeFault("allowLogout") && takeFault("failLogout")) {
     throw new TypeError("Simulated failed sign-out request");
   }
+  if (isSession && request.method === "POST" && takeFault("unavailableExchange")) {
+    // A response the SDK can read needs a URL, so the harness origin serves it.
+    return await realFetch(`${location.origin}/unavailable`);
+  }
   const url = new URL(request.url);
   const response = url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname)
     ? await realFetch(`${location.origin}/testnet/${url.port}${url.pathname}${url.search}`, {
@@ -153,6 +157,11 @@ const parentApp = {
   async finishParent() {
     const parent = await parentFlow!.awaitParentGrant();
     return { id: (await sdk.parentGrantStore.save(parent)).id, capabilities: parent.capabilities };
+  },
+  /** Let an app the user removed sign in again, after the user confirms. */
+  async reconnect(clientId: string) {
+    const [saved] = await sdk.parentGrantStore.list();
+    await sdk.parentGrantStore.reconnectApp(saved.id, clientId);
   },
   /** Answer one request twice, as a holder replaying it would, without navigating. */
   async issueTwice(authorizationUrl: string) {

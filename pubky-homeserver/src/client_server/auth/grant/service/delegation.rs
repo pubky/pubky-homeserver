@@ -1,6 +1,8 @@
 //! Parent and child grant exchange, signout, and app reconnection.
 
-use pubky_common::auth::grant_session_responses::GrantSessionResponse;
+use pubky_common::auth::{
+    grant::MAX_ACTIVE_CHILDREN_PER_PARENT, grant_session_responses::GrantSessionResponse,
+};
 use time::Timestamp;
 
 use super::GrantAuthService;
@@ -26,6 +28,8 @@ impl GrantAuthService {
     ///
     /// The first exchange of a child records it and replaces the app's previous
     /// child under this parent. Repeating an exchange only rotates the bearer.
+    /// A new app is refused once the parent has
+    /// [`MAX_ACTIVE_CHILDREN_PER_PARENT`] active apps.
     /// Everything after the proof checks runs in one transaction, holding the
     /// parent's lock, so concurrent lifecycle changes under the parent apply one
     /// at a time and can't leave a second active child.
@@ -59,6 +63,14 @@ impl GrantAuthService {
                     GrantRepository::revoke_children(&parent.jti, Some(client_id), uexecutor!(tx))
                         .await?;
                 Self::end_sessions(&replaced, &mut tx).await?;
+                // The app's previous child was revoked above, so replacing it
+                // never counts against the limit.
+                let active =
+                    GrantRepository::count_active_children(&parent.jti, now, uexecutor!(tx))
+                        .await?;
+                if active >= MAX_ACTIVE_CHILDREN_PER_PARENT {
+                    return Err(AuthServiceError::TooManyActiveChildren);
+                }
             }
             Err(e) => return Err(e.into()),
         }
@@ -585,6 +597,50 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
+    async fn a_parent_holds_a_limited_number_of_active_apps() {
+        let d = ParentGrant::new().await;
+        let callback = |i: usize| format!("https://app{i}.example/auth/callback");
+        let mut apps = Vec::new();
+        for i in 0..MAX_ACTIVE_CHILDREN_PER_PARENT {
+            let app = d.app(&callback(i));
+            d.exchange(&app).await.unwrap();
+            apps.push(app);
+        }
+
+        let extra = d.app(&callback(MAX_ACTIVE_CHILDREN_PER_PARENT));
+        assert!(matches!(
+            d.exchange(&extra).await,
+            Err(AuthServiceError::TooManyActiveChildren)
+        ));
+        // The refusal changes nothing: every app is still signed in.
+        assert_eq!(
+            d.active_children().await.len(),
+            MAX_ACTIVE_CHILDREN_PER_PARENT
+        );
+
+        // Replacing an app's child and refreshing a current child still work.
+        let replacement = d.app(&callback(0));
+        d.exchange(&replacement).await.unwrap();
+        d.exchange(&apps[1]).await.unwrap();
+
+        // Another parent of the same user has its own limit.
+        let other_parent = d.sibling();
+        other_parent
+            .exchange(&other_parent.app(CHAT))
+            .await
+            .unwrap();
+
+        // Signing an app out frees its slot.
+        d.app_signout(&apps[2]).await.unwrap();
+        d.exchange(&extra).await.unwrap();
+        assert!(matches!(
+            d.exchange(&d.app(CHAT)).await,
+            Err(AuthServiceError::TooManyActiveChildren)
+        ));
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
     async fn app_signout_is_independent_and_leaves_no_block() {
         let d = ParentGrant::new().await;
         let (chat, shop) = (d.app(CHAT), d.app(SHOP));
@@ -924,6 +980,176 @@ mod tests {
             d.exchange(&d.app(CHAT)).await,
             Err(AuthServiceError::GrantRevoked)
         ));
+    }
+
+    // ── Revocation before first use ─────────────────────────────────
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn an_unseen_parent_revoked_by_id_can_never_be_used() {
+        let d = ParentGrant::new().await;
+        let root = d.stored_root().await;
+        // Repeating the revocation is harmless.
+        for _ in 0..2 {
+            d.service
+                .revoke_user_grant(&d.parent.jti, &root)
+                .await
+                .unwrap();
+        }
+
+        let app = d.app(CHAT);
+        assert!(matches!(
+            d.exchange(&app).await,
+            Err(AuthServiceError::GrantRevoked)
+        ));
+        assert!(matches!(
+            d.reconnect(CHAT).await,
+            Err(AuthServiceError::GrantRevoked)
+        ));
+        // Proof sign-out still works for the parent app and its apps.
+        d.app_signout(&app).await.unwrap();
+        d.parent_signout().await.unwrap();
+        let listed = d.service.list_active_grants(d.user_id).await.unwrap();
+        assert!(listed.iter().all(|grant| grant.kind == GrantKind::Direct));
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn an_unseen_child_revoked_by_id_is_refused_without_blocking_its_app() {
+        let d = ParentGrant::new().await;
+        let root = d.stored_root().await;
+        let current = d.app(CHAT);
+        let session = d.exchange(&current).await.unwrap();
+        let unseen = d.app(CHAT);
+
+        d.service
+            .revoke_user_grant(&unseen.child.grant.jti, &root)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            d.exchange(&unseen).await,
+            Err(AuthServiceError::GrantRevoked)
+        ));
+        // The refused exchange replaced nothing, and the app isn't blocked.
+        d.resolve(&session).await.unwrap();
+        assert_eq!(
+            d.active_children().await,
+            vec![current.child.grant.jti.to_string()]
+        );
+        d.exchange(&d.app(CHAT)).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn an_unseen_direct_grant_revoked_by_id_gets_no_session() {
+        let d = ParentGrant::new().await;
+        let root = d.stored_root().await;
+        let client = Keypair::random();
+        let (grant_jws, pop, direct) =
+            sign_grant(&d.user, &client, &d.service.homeserver_public_key());
+
+        d.service
+            .revoke_user_grant(&direct.jti, &root)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            d.service.create_grant_session(&grant_jws, &pop).await,
+            Err(AuthServiceError::GrantRevoked)
+        ));
+        assert_eq!(d.session_count(&direct.jti).await, 0);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn another_users_revocation_of_an_id_leaves_this_users_grant_alone() {
+        let d = ParentGrant::new().await;
+        let (other_user, other_user_id) = create_test_user(&d.service).await;
+        let other = ParentGrant::for_user(d.service.clone(), other_user, other_user_id);
+        let other_root = other.stored_root().await;
+        let app = d.app(CHAT);
+
+        for id in [&d.parent.jti, &app.child.grant.jti] {
+            d.service.revoke_user_grant(id, &other_root).await.unwrap();
+        }
+
+        let session = d.exchange(&app).await.unwrap();
+        d.resolve(&session).await.unwrap();
+        // Once the grant is stored for this user, it belongs to them.
+        assert!(matches!(
+            d.service
+                .revoke_user_grant(&app.child.grant.jti, &other_root)
+                .await,
+            Err(AuthServiceError::GrantOwnershipMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_revocation_recorded_after_first_use_still_applies() {
+        // A revocation that found no grant can commit after the grant's first
+        // exchange. Record it directly to reproduce that order.
+        let d = ParentGrant::new().await;
+        let record = |id: GrantId| {
+            let (service, user_id) = (d.service.clone(), d.user_id);
+            async move {
+                GrantRepository::record_revocation(user_id, &id, &mut service.sql_db.pool().into())
+                    .await
+                    .unwrap();
+            }
+        };
+        let client = Keypair::random();
+        let (grant_jws, pop, direct) =
+            sign_grant(&d.user, &client, &d.service.homeserver_public_key());
+        let direct_session = d
+            .service
+            .create_grant_session(&grant_jws, &pop)
+            .await
+            .unwrap();
+        let (chat, shop) = (d.app(CHAT), d.app(SHOP));
+        let chat_session = d.exchange(&chat).await.unwrap();
+        let shop_session = d.exchange(&shop).await.unwrap();
+
+        record(direct.jti.clone()).await;
+        record(chat.child.grant.jti.clone()).await;
+
+        for session in [&direct_session, &chat_session] {
+            assert!(matches!(
+                d.resolve(session).await,
+                Err(AuthServiceError::GrantRevoked)
+            ));
+        }
+        let pop = pop_for(&d.service, &client, &direct.jti);
+        assert!(matches!(
+            d.service.create_grant_session(&grant_jws, &pop).await,
+            Err(AuthServiceError::GrantRevoked)
+        ));
+        assert!(matches!(
+            d.exchange(&chat).await,
+            Err(AuthServiceError::GrantRevoked)
+        ));
+        let listed = |d: &ParentGrant| {
+            let service = d.service.clone();
+            let user_id = d.user_id;
+            async move {
+                let grants = service.list_active_grants(user_id).await.unwrap();
+                grants
+                    .into_iter()
+                    .map(|g| g.id.to_string())
+                    .collect::<std::collections::BTreeSet<_>>()
+            }
+        };
+        let expected = [&d.parent.jti, &shop.child.grant.jti].map(ToString::to_string);
+        assert_eq!(listed(&d).await, expected.into());
+
+        // A parent's recorded revocation ends its remaining apps too.
+        record(d.parent.jti.clone()).await;
+        assert!(matches!(
+            d.resolve(&shop_session).await,
+            Err(AuthServiceError::GrantRevoked)
+        ));
+        assert!(listed(&d).await.is_empty());
     }
 
     #[tokio::test]

@@ -5,9 +5,10 @@ use std::sync::Arc;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use pubky::{
     ClientId, DelegatedRedirectAuthFlowState, PubkyRedirectAuthFlow, RedirectCallback,
-    errors::{AuthError, RedirectDenial},
+    errors::{AuthError, RedirectDenial, RequestError},
 };
 use pubky_common::auth::grant::parse_exact_callback;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tsify::Tsify;
@@ -405,8 +406,10 @@ impl RedirectAuthRequest {
     }
 
     /// `awaitingCallback` until the parent app answers. `exchangePending` once a
-    /// callback was accepted but the session isn't saved yet: finish it with
-    /// `resumeRedirectAuthFlow()`.
+    /// callback was accepted but the session isn't saved yet, for example after
+    /// a network error or a `5xx`: finish it with `resumeRedirectAuthFlow()`.
+    /// A final refusal, a `4xx` other than `408` and `429`, ends the request
+    /// instead, so `startRedirectAuthFlow()` can start a new one.
     #[wasm_bindgen(
         getter,
         unchecked_return_type = "\"awaitingCallback\" | \"exchangePending\""
@@ -698,7 +701,19 @@ async fn exchange(
         prepared.logout_record = Some(logout_record(pubky, record, &approval).await?);
         lease.replace(Some(record), Some(&prepared), None).await?;
     }
-    let credential = flow.exchange(&approval).await?;
+    let credential = match flow.exchange(&approval).await {
+        Ok(credential) => credential,
+        Err(error) => {
+            // A refusal a retry can't change, such as a blocked app or a revoked
+            // parent, ends the sign-in so a new one can start. Cancelling also
+            // revokes the child in case an earlier attempt stored it. Other
+            // failures keep the flow pending for `resumeRedirectAuthFlow()`.
+            if is_final_rejection(&error) {
+                let _ = cancel_exchange(pubky, lease, &prepared).await;
+            }
+            return Err(error.into());
+        }
+    };
     let session = pubky::PubkySession::from_grant_credential(pubky.client().clone(), credential);
     let grant = session.as_grant().expect("grant credential");
     let stored = StoredSessionRecord::for_session(&grant).await?;
@@ -717,6 +732,18 @@ async fn exchange(
         stored_session: stored.metadata.clone(),
         session,
     })
+}
+
+/// Whether the homeserver refused an exchange for good: a 4xx status other than
+/// 408 (request timeout) and 429 (rate limit).
+fn is_final_rejection(error: &pubky::Error) -> bool {
+    matches!(
+        error,
+        pubky::Error::Request(RequestError::Server { status, .. })
+            if status.is_client_error()
+                && *status != StatusCode::REQUEST_TIMEOUT
+                && *status != StatusCode::TOO_MANY_REQUESTS
+    )
 }
 
 /// Prepare enough public material to revoke a possibly interrupted exchange.

@@ -10,7 +10,7 @@ use pubky_common::{
     crypto::PublicKey,
 };
 use sea_query::{
-    Expr, ExprTrait, Iden, LockType, PostgresQueryBuilder, Query, SelectStatement, SimpleExpr,
+    Expr, ExprTrait, Func, Iden, LockType, PostgresQueryBuilder, Query, SelectStatement, SimpleExpr,
 };
 use sea_query_sqlx::SqlxBinder;
 use sqlx::{postgres::PgRow, FromRow, Row};
@@ -21,6 +21,13 @@ use crate::persistence::sql::{
     migrations::m20260325_create_grant_sessions::{GrantIden, GRANTS_TABLE},
     UnifiedExecutor,
 };
+
+/// Grant IDs a user revoked before the homeserver first saw them.
+///
+/// Every read of a grant's revocation state joins this table on the user and
+/// the grant ID, so the result doesn't depend on whether the revocation or the
+/// grant's first use committed first.
+const GRANT_REVOCATIONS_TABLE: &str = "grant_revocations";
 
 /// Repository for grant CRUD operations.
 pub struct GrantRepository;
@@ -72,6 +79,9 @@ impl GrantRepository {
     }
 
     /// Select a grant with its user's public key.
+    ///
+    /// `revoked_at` also covers a revocation of the grant's ID recorded before
+    /// the grant was first seen.
     fn select_grant() -> SelectStatement {
         Query::select()
             .from(GRANTS_TABLE)
@@ -83,16 +93,31 @@ impl GrantRepository {
                 (GRANTS_TABLE, GrantIden::Capabilities),
                 (GRANTS_TABLE, GrantIden::IssuedAt),
                 (GRANTS_TABLE, GrantIden::ExpiresAt),
-                (GRANTS_TABLE, GrantIden::RevokedAt),
                 (GRANTS_TABLE, GrantIden::CreatedAt),
                 (GRANTS_TABLE, GrantIden::Kind),
                 (GRANTS_TABLE, GrantIden::ParentId),
             ])
+            .expr_as(
+                Func::coalesce([
+                    Expr::col((GRANTS_TABLE, GrantIden::RevokedAt)),
+                    Expr::col((GRANT_REVOCATIONS_TABLE, "revoked_at")),
+                ]),
+                GrantIden::RevokedAt,
+            )
             .column((USER_TABLE, UserIden::PublicKey))
             .left_join(
                 USER_TABLE,
                 Expr::col((GRANTS_TABLE, GrantIden::User))
                     .eq(Expr::col((USER_TABLE, UserIden::Id))),
+            )
+            .left_join(
+                GRANT_REVOCATIONS_TABLE,
+                Expr::col((GRANT_REVOCATIONS_TABLE, "user"))
+                    .eq(Expr::col((GRANTS_TABLE, GrantIden::User)))
+                    .and(
+                        Expr::col((GRANT_REVOCATIONS_TABLE, "grant_id"))
+                            .eq(Expr::col((GRANTS_TABLE, GrantIden::Id))),
+                    ),
             )
             .to_owned()
     }
@@ -150,22 +175,36 @@ impl GrantRepository {
         Ok(())
     }
 
-    /// Check if a grant has been revoked.
+    /// Check if a stored grant has been revoked.
     pub async fn is_revoked<'a>(
         grant_id: &GrantId,
         executor: &mut UnifiedExecutor<'a>,
     ) -> Result<bool, sqlx::Error> {
-        let statement = Query::select()
-            .from(GRANTS_TABLE)
-            .column(GrantIden::RevokedAt)
-            .and_where(Expr::col(GrantIden::Id).eq(grant_id.to_string()))
-            .to_owned();
+        Ok(Self::get_by_id(grant_id, executor)
+            .await?
+            .revoked_at
+            .is_some())
+    }
 
-        let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
+    /// Record that a user revoked a grant ID the homeserver hasn't seen.
+    ///
+    /// Keeps the first time if the ID is already recorded.
+    pub async fn record_revocation<'a>(
+        user_id: i32,
+        grant_id: &GrantId,
+        executor: &mut UnifiedExecutor<'a>,
+    ) -> Result<(), sqlx::Error> {
         let con = executor.get_con().await?;
-        let row: PgRow = sqlx::query_with(&query, values).fetch_one(con).await?;
-        let revoked_at: Option<i64> = row.try_get(GrantIden::RevokedAt.to_string().as_str())?;
-        Ok(revoked_at.is_some())
+        sqlx::query(
+            r#"INSERT INTO grant_revocations ("user", grant_id, revoked_at) VALUES ($1, $2, $3)
+               ON CONFLICT DO NOTHING"#,
+        )
+        .bind(user_id)
+        .bind(grant_id.as_str())
+        .bind(time::Timestamp::now().as_seconds())
+        .execute(con)
+        .await?;
+        Ok(())
     }
 
     /// List all active (non-revoked, non-expired) grants for a user.
@@ -177,6 +216,7 @@ impl GrantRepository {
         let statement = Self::select_grant()
             .and_where(Expr::col((GRANTS_TABLE, GrantIden::User)).eq(user_id))
             .and_where(Expr::col((GRANTS_TABLE, GrantIden::RevokedAt)).is_null())
+            .and_where(Expr::col((GRANT_REVOCATIONS_TABLE, "grant_id")).is_null())
             .and_where(Expr::col((GRANTS_TABLE, GrantIden::ExpiresAt)).gt(now))
             .to_owned();
 
@@ -206,6 +246,27 @@ impl GrantRepository {
         ids.iter()
             .map(|id| GrantId::parse(id).map_err(|e| sqlx::Error::Decode(e.into())))
             .collect()
+    }
+
+    /// Count a parent's active children: not revoked and not expired at `now`.
+    pub async fn count_active_children<'a>(
+        parent_id: &GrantId,
+        now: i64,
+        executor: &mut UnifiedExecutor<'a>,
+    ) -> Result<usize, sqlx::Error> {
+        let con = executor.get_con().await?;
+        let count: i64 = sqlx::query_scalar(
+            r#"SELECT count(*) FROM grants g
+               WHERE g.parent_id = $1 AND g.revoked_at IS NULL AND g.expires_at > $2
+               AND NOT EXISTS (
+                   SELECT 1 FROM grant_revocations r WHERE r."user" = g."user" AND r.grant_id = g.id
+               )"#,
+        )
+        .bind(parent_id.as_str())
+        .bind(now)
+        .fetch_one(con)
+        .await?;
+        Ok(count as usize)
     }
 
     /// Block an app from silently reconnecting under a parent.
@@ -296,11 +357,13 @@ impl GrantRepository {
     ) -> Result<ParentState, sqlx::Error> {
         let con = executor.get_con().await?;
         let (revoked_at, expires_at, app_blocked) = sqlx::query_as(
-            r#"SELECT revoked_at, expires_at, EXISTS (
+            r#"SELECT COALESCE(g.revoked_at, r.revoked_at), g.expires_at, EXISTS (
                 SELECT 1 FROM grant_app_blocks
                 WHERE "user" = $1 AND parent_id = $2 AND client_id = $3
             )
-            FROM grants WHERE id = $2"#,
+            FROM grants g
+            LEFT JOIN grant_revocations r ON r."user" = g."user" AND r.grant_id = g.id
+            WHERE g.id = $2"#,
         )
         .bind(user_id)
         .bind(parent_id.as_str())

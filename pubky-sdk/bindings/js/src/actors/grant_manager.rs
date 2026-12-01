@@ -36,6 +36,11 @@ impl GrantManager {
     /// Revoking a parent grant also revokes its children. Revoking a child
     /// also blocks that app under its parent until the parent app reconnects it.
     ///
+    /// An ID the homeserver hasn't seen yet, such as a parent that has never
+    /// signed in an app, is recorded as revoked and refused on first use. Only
+    /// that ID is affected: an unseen child's app isn't blocked. A mistyped ID
+    /// also succeeds.
+    ///
     /// Requires a root-capability session. Malformed ids throw
     /// `InvalidInput`.
     ///

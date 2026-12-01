@@ -143,18 +143,29 @@ impl GrantAuthService {
     ///
     /// Revoking a child this way is the user's decision to remove the app, so it
     /// also blocks the app under that parent until it is reconnected.
+    ///
+    /// An ID the homeserver hasn't seen is recorded as revoked for this user, so
+    /// a grant with that ID is refused when it's first used. Nothing else is
+    /// revoked or blocked, because the homeserver can't tell what the ID was for.
     pub async fn revoke_user_grant(
         &self,
         grant_id: &GrantId,
         auth: &AuthSession,
     ) -> Result<(), AuthServiceError> {
         let user_id = self.resolve_user_id(auth).await?;
-        let grant = self.get_grant(grant_id).await?;
-        if grant.user_id != user_id {
-            return Err(AuthServiceError::GrantOwnershipMismatch);
-        }
         let mut tx = self.sql_db.pool().begin().await?;
-        Self::revoke_in_tx(&grant, true, &mut tx).await?;
+        let stored = GrantRepository::get_by_id(grant_id, uexecutor!(tx)).await;
+        match stored {
+            Ok(grant) if grant.user_id == user_id => {
+                Self::revoke_in_tx(&grant, true, &mut tx).await?;
+            }
+            Ok(_) => return Err(AuthServiceError::GrantOwnershipMismatch),
+            Err(sqlx::Error::RowNotFound) => {
+                GrantRepository::record_revocation(user_id, grant_id, uexecutor!(tx)).await?;
+                AuthRevocation::notify_grant_in_transaction(grant_id, uexecutor!(tx)).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
         tx.commit().await?;
         Ok(())
     }

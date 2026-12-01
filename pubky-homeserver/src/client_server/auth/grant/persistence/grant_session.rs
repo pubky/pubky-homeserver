@@ -32,11 +32,16 @@ impl GrantSessionRepository {
         tx: &mut Transaction<'static, Postgres>,
     ) -> Result<(), SessionIssueError> {
         let grant_id = session.grant_id.to_string();
-        let grant =
-            sqlx::query("SELECT revoked_at, expires_at FROM grants WHERE id = $1 FOR UPDATE")
-                .bind(&grant_id)
-                .fetch_one(&mut **tx)
-                .await?;
+        // Also refuse a grant whose ID the user revoked before its first use.
+        let grant = sqlx::query(
+            r#"SELECT COALESCE(g.revoked_at, r.revoked_at) AS revoked_at, g.expires_at
+               FROM grants g
+               LEFT JOIN grant_revocations r ON r."user" = g."user" AND r.grant_id = g.id
+               WHERE g.id = $1 FOR UPDATE OF g"#,
+        )
+        .bind(&grant_id)
+        .fetch_one(&mut **tx)
+        .await?;
         if grant.try_get::<Option<i64>, _>("revoked_at")?.is_some() {
             return Err(SessionIssueError::Revoked);
         }

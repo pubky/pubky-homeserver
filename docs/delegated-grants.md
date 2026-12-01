@@ -151,6 +151,11 @@ the session before returning it. Invalid callbacks leave the request open.
   Its old callback is rejected. An accepted exchange must be resumed or cancelled.
 - Retry an interrupted exchange with `resumeRedirectAuthFlow(callbackUrl)`.
   It reuses the accepted child without asking the parent app for another approval.
+  A network error or a `5xx` keeps the request pending for a resume.
+- A final refusal, a `4xx` other than `408` and `429`, ends the request as
+  cancelled and revokes the child, so `startRedirectAuthFlow` can start a new one.
+  This covers a blocked app (`403`, see [Reconnect an app](#reconnect-an-app))
+  and a revoked or expired parent (`401`).
 - `cancelRedirectAuthFlow(callbackUrl)` deletes the request's secrets and revokes
   the child if an exchange may have reached the homeserver.
   Failed revocation keeps a logout-only session without blocking new sign-ins.
@@ -162,6 +167,7 @@ the session before returning it. Invalid callbacks leave the request open.
 Rust apps use `PubkyRedirectAuthFlow`: save the flow before navigation, then
 `accept()` the callback, save `signed_approval()`, and `exchange()` it. Resume a
 saved approval with `accept_signed_approval()`. Treat saved state as secret.
+After a final refusal from `exchange()`, discard the saved flow and start again.
 
 Child exchanges, refreshes, and proof-based sign-out include the public parent.
 `createCustomPop()` supports direct grants only.
@@ -298,11 +304,19 @@ The homeserver accepts a chain only when all of these are true:
 - `child.iss` equals `parent.iss`, and `child.parent_jti` equals `parent.jti`.
 - `parent.iat <= child.iat < child.exp <= parent.exp`.
 - `parent.exp - parent.iat` is at most 730 days (`63,072,000` seconds).
-- Neither grant has expired, and neither `iat` is more than three minutes ahead.
+- Neither grant has expired.
+- `parent.exp` is at most 730 days and one hour after the homeserver's current
+  time. `iat` comes from the signer's clock, so a grant issued ahead of the
+  homeserver's clock is accepted.
 - The parent stays within `/pub/:rwe` and `/priv/:rwe`, so it can't grant `/:rw`.
 - Each child scope and action is within the parent, compared by path rather than
   by string prefix.
+- Each grant names at least one capability, and its `caps` joined with commas is
+  at most 4,096 bytes.
 - Each `client_id` is a non-empty string of at most 253 UTF-8 bytes and excludes NUL (U+0000).
+
+Revocation skips the lifetime, clock and capability-list checks, so any chain
+the user signed can still be revoked.
 
 The `e` action only covers encryption keys. It gives no storage access. The
 parent app uses its catalog to decide which apps and permissions to allow.
@@ -335,9 +349,9 @@ outlives the child or the parent.
 
 | Status | Meaning |
 | --- | --- |
-| `400` | The format, grant type, parent reference or timestamps are invalid, or the parent lifetime exceeds 730 days |
+| `400` | The format, grant type, parent reference or timestamps are invalid, the parent lifetime exceeds 730 days, or a capability list is empty or longer than 4,096 bytes |
 | `401` | A signature or PoP is invalid, a nonce was replayed, or a grant has expired or been revoked |
-| `403` | The capabilities exceed the limit, the app is blocked and must be reconnected, or a grant ID is already stored for another user or with different claims |
+| `403` | The capabilities exceed the limit, the app is blocked and must be reconnected, the parent already has 64 active apps, or a grant ID is already stored for another user or with different claims |
 | `404` | The user doesn't exist on this homeserver |
 
 Grant signatures are checked before `typ`. If both are invalid, the response is
@@ -356,6 +370,9 @@ separate parents don't affect each other.
 - A revoked or replaced child never becomes active again.
 - A grant ID always refers to the same claims. Reusing an ID with any changed
   claim returns `403`. This also applies to direct grants.
+- A parent has at most 64 active apps: children that aren't revoked or expired.
+  A new app's first exchange returns `403` at the limit. Replacing an app's
+  child or refreshing it doesn't count, and signing an app out frees its place.
 
 ## Revoke grants
 
@@ -371,6 +388,14 @@ The operation you use states your intent, so the effects differ.
 Revoking a parent also stops children that were never exchanged. Other parents
 aren't affected. To sign in again after that, the user needs a new parent from
 Ring.
+
+`DELETE /auth/grant/session/{gid}` also accepts an ID the homeserver hasn't seen,
+such as a parent that hasn't signed in an app yet. The homeserver records the ID
+as revoked for that user and refuses the grant when it's first used, so Ring
+doesn't need to register parents. Revoking an unseen child ID revokes only that
+ID and blocks no app, because the homeserver doesn't know which app it belongs
+to. The response is `200`, so a mistyped ID also succeeds. Recorded IDs are kept,
+because the homeserver can't know when an unseen grant expires.
 
 Proof-based signout accepts expired grants and parents above the 730-day limit.
 It can be retried with a fresh nonce and also works before first use: an unseen
@@ -427,7 +452,11 @@ in Rust, and `kind` and `parentId` in JavaScript.
 
 The `m20261103_add_grant_delegation` migration runs automatically at startup. It
 marks existing grants as `direct` and doesn't rewrite them, so existing grants and
-sessions keep working.
+sessions keep working. The `m20261201_create_grant_revocations` migration adds the
+table of grant IDs revoked before first use. It doesn't change existing rows.
+
+`DELETE /auth/grant/session/{gid}` now returns `200` instead of `404` for an ID
+the homeserver hasn't seen.
 
 Parents with lifetimes above 730 days can no longer exchange or reconnect.
 Revoke them and obtain new parents from Ring. Existing bearers remain valid

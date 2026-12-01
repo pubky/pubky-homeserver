@@ -48,6 +48,9 @@ impl From<AuthServiceError> for HttpError {
             AuthServiceError::AppBlocked => {
                 HttpError::forbidden_with_message("App must be reconnected before it can sign in")
             }
+            AuthServiceError::TooManyActiveChildren => {
+                HttpError::forbidden_with_message(error.to_string())
+            }
             AuthServiceError::InvalidSignupGrant(message) => HttpError::bad_request(message),
             AuthServiceError::SessionNotFound => {
                 HttpError::unauthorized_with_message("Session not found")
@@ -76,6 +79,7 @@ mod tests {
     use super::*;
     use crate::client_server::auth::grant::crypto::pop_verifier;
     use axum::response::IntoResponse;
+    use pubky_common::auth::grant::DelegatedCapsError;
 
     fn assert_status(error: AuthServiceError, expected: StatusCode) {
         let resp = HttpError::from(error).into_response();
@@ -108,6 +112,16 @@ mod tests {
             AuthServiceError::InvalidGrant(grant_verifier::Error::CapabilitiesExceeded),
             StatusCode::FORBIDDEN,
         );
+        for error in [
+            grant_verifier::Error::InvalidCapabilities(DelegatedCapsError::Empty),
+            grant_verifier::Error::InvalidCapabilities(DelegatedCapsError::TooLong),
+            grant_verifier::Error::InvalidTimestamps,
+        ] {
+            assert_status(
+                AuthServiceError::InvalidGrant(error),
+                StatusCode::BAD_REQUEST,
+            );
+        }
     }
 
     #[test]
@@ -151,6 +165,10 @@ mod tests {
         assert_status(AuthServiceError::GrantRevoked, StatusCode::UNAUTHORIZED);
         assert_status(AuthServiceError::GrantExpired, StatusCode::UNAUTHORIZED);
         assert_status(AuthServiceError::AppBlocked, StatusCode::FORBIDDEN);
+        assert_status(
+            AuthServiceError::TooManyActiveChildren,
+            StatusCode::FORBIDDEN,
+        );
         assert_status(
             AuthServiceError::InvalidSignupGrant("bad signup grant".into()),
             StatusCode::BAD_REQUEST,

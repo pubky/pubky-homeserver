@@ -13,8 +13,8 @@
 use pubky_common::{
     auth::{
         grant::{
-            caps_within, parent_grant_ceiling, ChildGrantClaims, GrantClaims,
-            MAX_PARENT_GRANT_LIFETIME_SECS,
+            caps_within, check_delegated_caps, parent_grant_ceiling, ChildGrantClaims,
+            DelegatedCapsError, GrantClaims, MAX_PARENT_GRANT_LIFETIME_SECS,
         },
         jws::{CHILD_GRANT_JWS_TYP, GRANT_JWS_TYP, PARENT_GRANT_JWS_TYP},
     },
@@ -23,10 +23,11 @@ use pubky_common::{
 };
 use serde::de::DeserializeOwned;
 
-use super::{
-    jws_crypto::{self, JwsCompact},
-    pop_verifier::POP_MAX_AGE_SECS,
-};
+use super::jws_crypto::{self, JwsCompact};
+
+/// How far past `now + MAX_PARENT_GRANT_LIFETIME_SECS` a parent may expire, to
+/// allow for a signer whose clock runs ahead of the homeserver's.
+const PARENT_EXPIRY_CLOCK_SKEW_SECS: u64 = 3600;
 
 /// A verified parent and child.
 #[derive(Debug, Clone)]
@@ -74,11 +75,13 @@ pub fn verify_parent_for_revocation(compact: &JwsCompact) -> Result<GrantClaims,
     Ok(parent)
 }
 
-/// Verify a usable parent and child, enforcing the parent's maximum lifetime.
+/// Verify a usable parent and child, enforcing the parent's maximum lifetime
+/// and the capability list limits.
 pub fn verify_chain(parent: &JwsCompact, child: &JwsCompact) -> Result<GrantChain, Error> {
     let chain = verify_chain_for_revocation(parent, child)?;
     check_parent_usable(&chain.parent)?;
-    check_usable(&chain.child.grant)?;
+    check_expiry(&chain.child.grant)?;
+    check_delegated_caps(&chain.child.grant.caps)?;
     Ok(chain)
 }
 
@@ -144,19 +147,23 @@ fn check_expiry(raw: &GrantClaims) -> Result<(), Error> {
     Ok(())
 }
 
-/// Check that a delegated grant has not expired or been issued too far ahead.
-fn check_usable(raw: &GrantClaims) -> Result<(), Error> {
+/// Enforce the parent lifetime and capability limits only when authorizing
+/// use, not revocation.
+///
+/// `iat` comes from the signer's clock, so a parent issued ahead of the
+/// homeserver's clock is accepted. Its expiry is still bounded by the
+/// homeserver's clock: at most the maximum lifetime plus an hour of skew away.
+fn check_parent_usable(raw: &GrantClaims) -> Result<(), Error> {
     check_expiry(raw)?;
-    if raw.iat > time::Timestamp::now().as_seconds() as u64 + POP_MAX_AGE_SECS {
-        return Err(Error::IssuedInFuture);
-    }
+    check_parent_lifetime(raw, time::Timestamp::now().as_seconds() as u64)?;
+    check_delegated_caps(&raw.caps)?;
     Ok(())
 }
 
-/// Enforce the parent lifetime limit only when authorizing use, not revocation.
-fn check_parent_usable(raw: &GrantClaims) -> Result<(), Error> {
-    check_usable(raw)?;
-    if raw.exp.saturating_sub(raw.iat) > MAX_PARENT_GRANT_LIFETIME_SECS {
+/// Check the parent's lifetime, and its expiry against the homeserver's `now`.
+fn check_parent_lifetime(raw: &GrantClaims, now: u64) -> Result<(), Error> {
+    let latest_exp = now + MAX_PARENT_GRANT_LIFETIME_SECS + PARENT_EXPIRY_CLOCK_SKEW_SECS;
+    if raw.exp.saturating_sub(raw.iat) > MAX_PARENT_GRANT_LIFETIME_SECS || raw.exp > latest_exp {
         return Err(Error::InvalidTimestamps);
     }
     Ok(())
@@ -197,19 +204,22 @@ pub enum Error {
     #[error("invalid grant timestamps")]
     InvalidTimestamps,
 
-    /// The grant was issued further ahead than the clock-skew allowance.
-    #[error("grant was issued in the future")]
-    IssuedInFuture,
-
     /// A capability exceeds the parent, or the parent exceeds the ceiling.
     #[error("grant capabilities exceed the parent grant limit")]
     CapabilitiesExceeded,
+
+    /// A parent or child grant's capability list is empty or too long.
+    #[error(transparent)]
+    InvalidCapabilities(#[from] DelegatedCapsError),
 }
 
 #[cfg(test)]
 mod tests {
     use pubky_common::{
-        auth::jws::{sign_jws, ClientId, GrantId},
+        auth::{
+            grant::{DelegatedCapsError::*, MAX_GRANT_CAPABILITIES_LEN},
+            jws::{sign_jws, ClientId, GrantId},
+        },
         capabilities::Capability,
         crypto::Keypair,
     };
@@ -539,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn expiry_and_future_issuance_block_use_but_not_revocation() {
+    fn expiry_blocks_use_but_not_revocation() {
         let mut expired = ChainFixture::new();
         expired.parent.iat = 1000;
         expired.parent.exp = 2000;
@@ -555,11 +565,131 @@ mod tests {
         expired_child.child.grant.iat = now - 120;
         expired_child.child.grant.exp = now - 60;
         assert!(matches!(expired_child.verify(), Err(Error::Expired)));
+    }
 
-        let mut future = ChainFixture::new();
-        future.parent.iat += POP_MAX_AGE_SECS + 60;
-        future.child.grant.iat = future.parent.iat;
-        assert!(matches!(future.verify(), Err(Error::IssuedInFuture)));
+    #[test]
+    fn grants_issued_ahead_of_the_homeserver_clock_are_accepted() {
+        // A signer clock a day ahead: the parent and child both start then.
+        let mut chain = ChainFixture::new();
+        chain.parent.iat += 24 * 3600;
+        chain.parent.exp += 24 * 3600;
+        chain.child.grant.iat = chain.parent.iat;
+        chain.child.grant.exp = chain.parent.exp;
+        chain.verify().unwrap();
+    }
+
+    #[test]
+    fn parent_expiry_is_bounded_by_the_homeserver_clock() {
+        let now = 1_800_000_000;
+        let latest = now + MAX_PARENT_GRANT_LIFETIME_SECS + 3600;
+        let parent = |iat: u64, exp: u64| GrantClaims {
+            iat,
+            exp,
+            ..ChainFixture::new().parent
+        };
+        // A full-length parent from a clock up to an hour ahead.
+        check_parent_lifetime(&parent(now + 3600, latest), now).unwrap();
+        assert!(matches!(
+            check_parent_lifetime(&parent(now + 3601, latest + 1), now),
+            Err(Error::InvalidTimestamps)
+        ));
+        // A short parent from a clock far ahead.
+        assert!(matches!(
+            check_parent_lifetime(&parent(latest, latest + 1), now),
+            Err(Error::InvalidTimestamps)
+        ));
+
+        // The same bound through verification, with the real clock.
+        let mut chain = ChainFixture::new();
+        let now = Timestamp::now().as_seconds() as u64;
+        chain.parent.iat = now + 3600;
+        chain.parent.exp = now + 3600 + MAX_PARENT_GRANT_LIFETIME_SECS;
+        chain.child.grant.iat = chain.parent.iat;
+        chain.child.grant.exp = chain.parent.exp;
+        verify_parent(&chain.parent_jws()).unwrap();
+        chain.verify().unwrap();
+
+        chain.parent.iat += 60;
+        chain.parent.exp += 60;
+        chain.child.grant.iat = chain.parent.iat;
+        chain.child.grant.exp = chain.parent.exp;
+        assert!(matches!(
+            verify_parent(&chain.parent_jws()),
+            Err(Error::InvalidTimestamps)
+        ));
+        assert!(matches!(chain.verify(), Err(Error::InvalidTimestamps)));
+        verify_parent_for_revocation(&chain.parent_jws()).unwrap();
+        verify_chain_for_revocation(&chain.parent_jws(), &chain.child_jws()).unwrap();
+    }
+
+    /// A capability list whose comma-joined form is `len` bytes, within `/priv/chat/`.
+    fn caps_of_len(len: usize) -> Vec<Capability> {
+        // "/priv/chat/" + name + "/:r" is 14 bytes plus the name.
+        let cap = |name_len: usize| -> Capability {
+            format!("/priv/chat/{}/:r", "a".repeat(name_len))
+                .parse()
+                .unwrap()
+        };
+        let mut caps = Vec::new();
+        let mut remaining = len;
+        // Path segments are at most 255 bytes.
+        while remaining > 250 {
+            caps.push(cap(200));
+            remaining -= 214 + 1;
+        }
+        caps.push(cap(remaining - 14));
+        assert_eq!(Capabilities::from(caps.clone()).to_string().len(), len);
+        caps
+    }
+
+    #[test]
+    fn empty_or_oversized_capability_lists_block_use_but_not_revocation() {
+        let longest = caps_of_len(MAX_GRANT_CAPABILITIES_LEN);
+        let mut chain = ChainFixture::new();
+        chain.parent.caps = longest.clone();
+        chain.child.grant.caps = longest;
+        verify_parent(&chain.parent_jws()).unwrap();
+        chain.verify().unwrap();
+
+        let too_long = caps_of_len(MAX_GRANT_CAPABILITIES_LEN + 1);
+        let priv_all: Vec<Capability> = vec!["/priv/:rwe".parse().unwrap()];
+        // (parent caps, child caps, expected error); each child stays within its parent.
+        type Check = fn(&Error) -> bool;
+        let cases: [(Vec<Capability>, Vec<Capability>, Check); 4] = [
+            (vec![], vec![], |e| {
+                matches!(e, Error::InvalidCapabilities(Empty))
+            }),
+            (too_long.clone(), too_long[..1].to_vec(), |e| {
+                matches!(e, Error::InvalidCapabilities(TooLong))
+            }),
+            (priv_all.clone(), vec![], |e| {
+                matches!(e, Error::InvalidCapabilities(Empty))
+            }),
+            (priv_all, too_long, |e| {
+                matches!(e, Error::InvalidCapabilities(TooLong))
+            }),
+        ];
+        for (parent_caps, child_caps, is_expected) in cases {
+            let mut chain = ChainFixture::new();
+            chain.parent.caps = parent_caps;
+            chain.child.grant.caps = child_caps;
+            assert!(is_expected(&chain.verify().unwrap_err()));
+            verify_chain_for_revocation(&chain.parent_jws(), &chain.child_jws()).unwrap();
+        }
+
+        let mut chain = ChainFixture::new();
+        chain.parent.caps = vec![];
+        assert!(matches!(
+            verify_parent(&chain.parent_jws()),
+            Err(Error::InvalidCapabilities(Empty))
+        ));
+        verify_parent_for_revocation(&chain.parent_jws()).unwrap();
+
+        // Direct grants have no such limits.
+        let user = Keypair::random();
+        let mut direct = make_valid_raw_grant(&user, &Keypair::random());
+        direct.caps = vec![];
+        verify_grant(&sign_raw_grant(&user, &direct)).unwrap();
     }
 
     #[test]

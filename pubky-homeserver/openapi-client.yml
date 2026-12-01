@@ -244,7 +244,10 @@ paths:
       description: |-
         Exchanges a direct grant, or a parent grant and child grant, for a
         bearer that lasts at most one hour and never outlives the grants.
-        A parent's lifetime (`exp - iat`) must not exceed 730 days (63,072,000 seconds).
+        A parent's lifetime (`exp - iat`) must not exceed 730 days (63,072,000 seconds),
+        and it must expire at most 730 days and one hour after the homeserver's
+        current time. A parent or child must name at least one capability, and its
+        comma-joined capability list must not exceed 4,096 bytes.
 
         The child's `client_id` is the app's stable identifier (1 to 253 UTF-8 bytes, excluding U+0000).
         The homeserver uses this ID for replacement, blocking and reconnect under
@@ -252,7 +255,8 @@ paths:
 
         The first exchange of a new child revokes the app's previous child under
         that parent and deletes its sessions. Repeating an exchange only replaces
-        the bearer. A chain requires the `grant-delegation` feature. See
+        the bearer. A parent has at most 64 active apps. A chain requires the
+        `grant-delegation` feature. See
         [parent and child grants](https://github.com/pubky/pubky-homeserver/blob/main/docs/delegated-grants.md).
       operationId: createGrantSession
       requestBody:
@@ -282,14 +286,17 @@ paths:
                 "$ref": "#/components/schemas/GrantSessionResponse"
         '400':
           description: Invalid grant format, grant type, parent reference, timestamps,
-            or signup grant, or parent lifetime exceeds 730 days
+            or signup grant, a parent lifetime above 730 days or expiry more than 730
+            days and one hour away, or an empty capability list or one above 4,096
+            bytes
         '401':
           description: Invalid grant signature, expired grant, PoP verification failed,
             nonce replay, or grant revoked/expired. A replaced child is revoked.
         '403':
           description: Capabilities exceed the parent or the limit for parent grants, the
-            app is blocked under this parent and must be reconnected, or a grant ID is
-            already stored for another user or with different claims
+            app is blocked under this parent and must be reconnected, the parent already
+            has 64 active apps, or a grant ID is already stored for another user or with
+            different claims
         '404':
           description: User not found
     get:
@@ -360,7 +367,9 @@ paths:
         `DELETE /auth/grant/session/{gid}`. Authorized by the parent's key through
         a `pubky-reconnect` proof. A revoked child stays revoked. Requires the
         `grant-delegation` feature. The parent's lifetime (`exp - iat`) must not
-        exceed 730 days (63,072,000 seconds).
+        exceed 730 days (63,072,000 seconds), and it must expire at most 730 days and
+        one hour after the homeserver's current time. Its capability list must not be
+        empty or exceed 4,096 bytes.
       operationId: reconnectGrantApp
       requestBody:
         required: true
@@ -372,8 +381,9 @@ paths:
         '204':
           description: The app is not blocked under this parent
         '400':
-          description: Invalid parent format, grant type, or timestamps,
-            or parent lifetime exceeds 730 days
+          description: Invalid parent format, grant type, or timestamps, a parent
+            lifetime above 730 days or expiry more than 730 days and one hour away, or
+            an empty capability list or one above 4,096 bytes
         '401':
           description: Invalid signature or proof, nonce replay, or parent revoked/expired
         '403':
@@ -416,6 +426,11 @@ paths:
         Revoking a parent grant also revokes its children and rejects future
         child exchanges. Revoking a child revokes the app's current child and blocks
         the app under that parent until `POST /auth/grant/reconnect`.
+
+        An ID the homeserver hasn't seen is recorded as revoked for this user and
+        refused when it's first used. Only that ID is affected: an unseen child's
+        app isn't blocked, because the homeserver doesn't know which app it
+        belongs to. A mistyped ID also returns `200`.
       operationId: revokeGrant
       security:
       - bearerAuth: []
@@ -428,7 +443,7 @@ paths:
           type: string
       responses:
         '200':
-          description: Grant revoked
+          description: Grant revoked, or an unseen grant ID recorded as revoked
         '400':
           description: Invalid grant ID format
         '401':
@@ -436,8 +451,6 @@ paths:
         '403':
           description: Session lacks root capability or grant does not belong to authenticated
             user
-        '404':
-          description: Grant not found
   "/account":
     description: Only GET is supported. Unsupported methods return 405 with Allow set to GET.
     get:
