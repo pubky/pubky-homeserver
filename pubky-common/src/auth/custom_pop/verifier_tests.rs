@@ -1,6 +1,6 @@
 use super::*;
-use crate::{ClientId, GrantId, Keypair};
-use pubky_common::auth::jws::{finish_jws, jws_signing_input, sign_jws};
+use crate::auth::jws::{finish_jws, jws_signing_input, sign_jws, ClientId, GrantId};
+use crate::crypto::Keypair;
 use serde_json::json;
 
 const NOW: u64 = 1_800_000_000;
