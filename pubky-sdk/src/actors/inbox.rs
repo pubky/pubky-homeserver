@@ -141,7 +141,7 @@ impl Inbox {
             }
             .into());
         }
-        let mut url = self.endpoint("/inbox/v1/pings")?;
+        let mut url = self.endpoint("/inbox/pings")?;
         {
             let mut query = url.query_pairs_mut();
             if let Some(limit) = options.limit {
@@ -171,7 +171,7 @@ impl Inbox {
             .iter()
             .map(|ping| json!({ "sender": ping.sender, "slot": ping.slot, "revision": ping.revision }))
             .collect();
-        let url = self.endpoint("/inbox/v1/pings/ack")?;
+        let url = self.endpoint("/inbox/pings/ack")?;
         let response = self
             .send(Method::POST, url, Some(json!({ "pings": entries })))
             .await?;
@@ -251,7 +251,7 @@ impl InboxSender {
                 message: format!("couldn't sign the inbox session proof: {error}"),
             })?;
         let client = session.client().clone();
-        let url = homeserver_endpoint(homeserver, "/inbox/v1/session")?;
+        let url = homeserver_endpoint(homeserver, "/inbox/session")?;
         let request = client
             .cross_request_anonymous(Method::POST, url)
             .await?
@@ -307,7 +307,7 @@ impl InboxSender {
             body["ttl_seconds"] = json!(ttl.as_secs());
         }
         let response = self
-            .send_authenticated(Method::POST, "/inbox/v1/pings", Some(body))
+            .send_authenticated(Method::POST, "/inbox/pings", Some(body))
             .await?;
         read_json_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox send response").await
     }
@@ -319,7 +319,7 @@ impl InboxSender {
     /// - Transport errors.
     pub async fn sign_out(self) -> Result<()> {
         let response = self
-            .send_authenticated(Method::DELETE, "/inbox/v1/session", None)
+            .send_authenticated(Method::DELETE, "/inbox/session", None)
             .await?;
         read_response_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox sign-out").await?;
         Ok(())

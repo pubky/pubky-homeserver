@@ -131,7 +131,7 @@ impl Inbox {
         })
     }
 
-    /// The `/inbox/v1/...` routes. Recipients' grant sessions resolve through
+    /// The `/inbox/...` routes. Recipients' grant sessions resolve through
     /// `auth`. Waiting fetches end when `shutdown` is cancelled.
     ///
     /// Merge them outside the client server's middleware: senders' tokens

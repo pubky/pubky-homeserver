@@ -65,7 +65,7 @@ impl FromRef<PingRoutes> for PgPool {
     }
 }
 
-/// The `/inbox/v1/pings` routes. Waiting fetches end when `shutdown` is
+/// The `/inbox/pings` routes. Waiting fetches end when `shutdown` is
 /// cancelled.
 pub(crate) fn router(pings: Pings, auth: AuthState, shutdown: CancellationToken) -> Router {
     // Only the recipient's routes resolve grant sessions. The send route
@@ -78,13 +78,13 @@ pub(crate) fn router(pings: Pings, auth: AuthState, shutdown: CancellationToken)
     };
     Router::new()
         .route(
-            "/inbox/v1/pings",
+            "/inbox/pings",
             post(send_ping)
                 .layer(DefaultBodyLimit::max(SEND_BODY_MAX_BYTES))
                 .get(receive_pings.layer(grant_authentication.clone())),
         )
         .route(
-            "/inbox/v1/pings/ack",
+            "/inbox/pings/ack",
             post(
                 acknowledge_pings
                     .layer(grant_authentication)
@@ -105,7 +105,7 @@ fn recipient_session(session: Option<AuthSession>) -> Result<GrantSession, ApiEr
 
 // --- Send ---------------------------------------------------------------------
 
-/// The `POST /inbox/v1/pings` request body. There is no `sender` field: the
+/// The `POST /inbox/pings` request body. There is no `sender` field: the
 /// sender is always the session's identity, and unknown fields are rejected.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

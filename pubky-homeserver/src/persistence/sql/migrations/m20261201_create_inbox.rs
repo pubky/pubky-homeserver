@@ -13,7 +13,7 @@ pub struct M20261201CreateInboxMigration;
 
 const CREATE_INBOX_TABLES: [&str; 10] = [
     r#"
--- Sender sessions issued by POST /inbox/v1/session.
+-- Sender sessions issued by POST /inbox/session.
 -- Only a SHA-256 hash of each bearer token is stored.
 -- expires_at is the earlier of lifetime_expires_at and 30 days after the last
 -- use, so every check of expires_at also enforces the idle expiry.

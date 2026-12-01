@@ -25,12 +25,12 @@ use crate::client_server::inbox::{
     client_ip_hash::ClientIpHashes,
 };
 
-/// The `/inbox/v1/session` routes. They need no homeserver account: senders
+/// The `/inbox/session` routes. They need no homeserver account: senders
 /// can be users of any homeserver.
 pub(crate) fn router(sessions: SenderSessions) -> Router {
     Router::new()
         .route(
-            "/inbox/v1/session",
+            "/inbox/session",
             // The sign-in limit runs first, before the body is read.
             post(create_session)
                 .layer(DefaultBodyLimit::max(REQUEST_BODY_MAX_BYTES))
@@ -44,7 +44,7 @@ pub(crate) fn router(sessions: SenderSessions) -> Router {
         .with_state(sessions)
 }
 
-/// The `POST /inbox/v1/session` request body.
+/// The `POST /inbox/session` request body.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionCredentials {
@@ -80,7 +80,7 @@ async fn create_session(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-/// The `GET /inbox/v1/session` response.
+/// The `GET /inbox/session` response.
 #[derive(Serialize)]
 struct SessionStatusResponse {
     identity: String,

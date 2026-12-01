@@ -64,7 +64,7 @@ pub(crate) const GRANT_JWS_MAX_BYTES: usize = 64 * 1024;
 /// small, so this leaves ample room.
 pub(crate) const PROOF_JWS_MAX_BYTES: usize = 4 * 1024;
 
-/// Maximum HTTP body size of `POST /inbox/v1/session`.
+/// Maximum HTTP body size of `POST /inbox/session`.
 pub(crate) const REQUEST_BODY_MAX_BYTES: usize = 72 * 1024;
 
 /// Room for the JSON envelope around both credentials, `{"grant":"","pop":""}`,

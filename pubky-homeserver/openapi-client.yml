@@ -100,11 +100,11 @@ info:
     ## Inbox
 
     When `/info` lists `inbox`, the homeserver accepts pings for its users at
-    `/inbox/v1/...`. A ping is an opaque string of at most 512 bytes that tells
+    `/inbox/...`. A ping is an opaque string of at most 512 bytes that tells
     the recipient the sender has something new for them. See `docs/INBOX.md`.
 
     - **Senders** can be users of any homeserver. They exchange a custom grant
-      proof for a sender token at `POST /inbox/v1/session` and send with it.
+      proof for a sender token at `POST /inbox/session` and send with it.
     - **Recipients** fetch and acknowledge with their grant session from
       `POST /auth/grant/session`. Cookie sessions get `401`.
 
@@ -1354,7 +1354,7 @@ paths:
           description: The session lacks read capability for a requested private path.
         '404':
           description: A requested user was not found.
-  "/inbox/v1/session":
+  "/inbox/session":
     post:
       tags:
       - Inbox
@@ -1470,7 +1470,7 @@ paths:
           description: Session ended.
         '401':
           "$ref": "#/components/responses/InboxUnauthenticated"
-  "/inbox/v1/pings":
+  "/inbox/pings":
     post:
       tags:
       - Inbox
@@ -1633,7 +1633,7 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/InboxError"
-  "/inbox/v1/pings/ack":
+  "/inbox/pings/ack":
     post:
       tags:
       - Inbox
@@ -1686,7 +1686,7 @@ components:
     inboxSenderAuth:
       type: http
       scheme: bearer
-      description: Sender token from `POST /inbox/v1/session`. Only sends pings.
+      description: Sender token from `POST /inbox/session`. Only sends pings.
     cookieAuth:
       type: apiKey
       in: cookie

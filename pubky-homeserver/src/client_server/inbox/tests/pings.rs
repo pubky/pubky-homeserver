@@ -1,4 +1,4 @@
-//! `/inbox/v1/pings`: sending, receiving, and acknowledging.
+//! `/inbox/pings`: sending, receiving, and acknowledging.
 
 use std::{sync::Arc, time::Duration};
 
@@ -130,7 +130,7 @@ async fn each_route_requires_its_own_kind_of_session() {
     let ack = app
         .request(
             Method::POST,
-            "/inbox/v1/pings/ack",
+            "/inbox/pings/ack",
             Some(&sender_token),
             Some(&json!({ "pings": [] })),
         )
@@ -138,9 +138,7 @@ async fn each_route_requires_its_own_kind_of_session() {
     assert_eq!(ack.status, StatusCode::UNAUTHORIZED);
 
     // No credentials at all.
-    let anonymous = app
-        .request(Method::GET, "/inbox/v1/pings", None, None)
-        .await;
+    let anonymous = app.request(Method::GET, "/inbox/pings", None, None).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 }
 

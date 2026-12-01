@@ -86,7 +86,7 @@ Restart the homeserver after changing `config.toml`. See
 ## Inbox
 
 The homeserver keeps an [inbox](INBOX.md) for its users: other users send them
-small encrypted pings at `/inbox/v1/...`. It's on by default. To turn it off,
+small encrypted pings at `/inbox/...`. It's on by default. To turn it off,
 set `enabled = false` in the `[inbox]` section of `config.toml`; its tables
 stay, but its routes and background tasks don't run.
 

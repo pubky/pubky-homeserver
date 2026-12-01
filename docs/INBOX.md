@@ -115,7 +115,7 @@ recognize, so the inbox has room again.
 1. Look up the recipient's homeserver, for example with
    `pubky.getHomeserverOf(recipient)`.
 2. Sign in there as a sender. The SDK signs a proof with your grant and sends it
-   to `POST /inbox/v1/session` on that homeserver.
+   to `POST /inbox/session` on that homeserver.
 3. Keep the sender session for later sends to every user of that homeserver.
 
 ```js
@@ -153,7 +153,7 @@ Sign this JSON with your grant's `createCustomPop`, with no other fields:
 ```
 
 The audience has no `pubky` prefix, and the homeserver compares both values
-byte for byte. Send the resulting `grant` and `pop` to `POST /inbox/v1/session`
+byte for byte. Send the resulting `grant` and `pop` to `POST /inbox/session`
 and use the returned `access_token` as `Authorization: Bearer <token>`.
 
 Create the proof right before you send it: the homeserver rejects proofs that

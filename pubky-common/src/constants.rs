@@ -30,7 +30,7 @@ pub mod features {
     /// Homeserver serves each user's static websites from `/pub/website/`
     /// when the `Host` is `<user-key>` or `<label>.<user-key>`.
     pub const WEBSITES: &str = "websites";
-    /// Homeserver accepts pings for its users at `/inbox/v1/...`: senders
+    /// Homeserver accepts pings for its users at `/inbox/...`: senders
     /// sign in with a custom grant proof, recipients use their grant session.
     pub const INBOX: &str = "inbox";
 }

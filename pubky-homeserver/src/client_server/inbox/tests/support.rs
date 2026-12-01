@@ -155,14 +155,8 @@ impl TestApp {
     /// Exchanges the grant's credentials for a sender session from `client_ip`.
     pub async fn sign_in_sender_from(&self, sender: &TestSender, client_ip: &str) -> TestResponse {
         let body = sender.session_request(&self.homeserver());
-        self.request_from(
-            client_ip,
-            Method::POST,
-            "/inbox/v1/session",
-            None,
-            Some(&body),
-        )
-        .await
+        self.request_from(client_ip, Method::POST, "/inbox/session", None, Some(&body))
+            .await
     }
 
     /// Signs the sender in and returns its token.
@@ -228,7 +222,7 @@ impl TestApp {
         self.request_from(
             client_ip,
             Method::POST,
-            "/inbox/v1/pings",
+            "/inbox/pings",
             Some(token),
             Some(ping),
         )
@@ -239,7 +233,7 @@ impl TestApp {
     pub async fn fetch(&self, grant_token: &str, query: &str) -> TestResponse {
         self.request(
             Method::GET,
-            &format!("/inbox/v1/pings{query}"),
+            &format!("/inbox/pings{query}"),
             Some(grant_token),
             None,
         )
@@ -266,7 +260,7 @@ impl TestApp {
             .collect();
         self.request(
             Method::POST,
-            "/inbox/v1/pings/ack",
+            "/inbox/pings/ack",
             Some(grant_token),
             Some(&json!({ "pings": entries })),
         )

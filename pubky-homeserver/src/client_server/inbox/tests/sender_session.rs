@@ -1,4 +1,4 @@
-//! `/inbox/v1/session`: sender sign-in, session checks, and logout.
+//! `/inbox/session`: sender sign-in, session checks, and logout.
 
 use axum::http::{Method, StatusCode};
 use pubky_common::{
@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::support::{now_unix, session_data, TestApp, TestSender};
 
-const SESSION_PATH: &str = "/inbox/v1/session";
+const SESSION_PATH: &str = "/inbox/session";
 
 async fn assert_invalid_authentication(app: &TestApp, body: &serde_json::Value) {
     let response = app
