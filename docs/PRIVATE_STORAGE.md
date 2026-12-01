@@ -72,6 +72,11 @@ If a Bearer header is present, cookie authentication is not considered. The
 legacy tenant-cookie fallback applies only to private, single-user streams sent
 directly to a homeserver. The admin event stream can include private events.
 
+A stream that includes a private path closes when the credential that opened it
+is revoked or expires. The stream closes as a whole, including any public paths
+in it. To keep receiving events, reconnect with valid credentials and resume
+from the last cursor.
+
 ### Path filters
 
 | Input | Normalized filter |

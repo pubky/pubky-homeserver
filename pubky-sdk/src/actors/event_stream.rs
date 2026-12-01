@@ -333,6 +333,14 @@ impl EventStreamBuilder {
     ///
     /// **Note**: Cannot be combined with `reverse()`.
     ///
+    /// A stream that includes a private path ends when the homeserver revokes
+    /// the credential that opened it or that credential's bearer expires.
+    /// A bearer lasts at most an hour, and the SDK refreshing it for other
+    /// requests does not extend an open stream, so a long-lived private
+    /// subscription ends at least hourly. It ends like any other stream, with
+    /// no error. Subscribe again with a valid session, from the last cursor
+    /// received, to keep receiving events.
+    ///
     /// # Cleanup
     /// To stop the stream, simply drop it. The underlying HTTP connection will be closed.
     /// ```ignore

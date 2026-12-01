@@ -193,39 +193,49 @@ pub(super) fn stream_events(
         // Phase 2: live tail.
         if live {
             loop {
-                tokio::select! {
+                // Wait outside the `match`: the pending check borrows the
+                // guard, which the event arm needs again.
+                let received = tokio::select! {
                     biased;
                     check = guard.next_check() => {
                         if !check.await {
                             return;
                         }
+                        continue;
                     }
-                    received = rx.recv() => match received {
-                        Ok(event) => {
-                            // Early warning of a slow client.
-                            if rx.len() >= half_capacity {
-                                metrics.record_broadcast_half_full();
-                            }
-                            if !cursor.accepts_live(&event, &options.paths) {
-                                continue;
-                            }
-                            cursor.advance(&event);
-                            yield event;
-                            total_sent += 1;
-                            if options.limit.is_some_and(|max| total_sent >= max as usize) {
-                                return;
-                            }
+                    received = rx.recv() => received,
+                };
+                match received {
+                    Ok(event) => {
+                        // Early warning of a slow client.
+                        if rx.len() >= half_capacity {
+                            metrics.record_broadcast_half_full();
                         }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            metrics.record_broadcast_lagged();
-                            tracing::warn!(
-                                "Slow client detected: broadcast channel lagged by {} events. Closing connection.",
-                                skipped
-                            );
+                        if !cursor.accepts_live(&event, &options.paths) {
+                            continue;
+                        }
+                        // `next_check` waits on a timer set when the wait
+                        // began, so it can miss an expiry after the wall
+                        // clock steps forward. Check again before sending.
+                        if !guard.is_valid().await {
                             return;
                         }
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        cursor.advance(&event);
+                        yield event;
+                        total_sent += 1;
+                        if options.limit.is_some_and(|max| total_sent >= max as usize) {
+                            return;
+                        }
                     }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        metrics.record_broadcast_lagged();
+                        tracing::warn!(
+                            "Slow client detected: broadcast channel lagged by {} events. Closing connection.",
+                            skipped
+                        );
+                        return;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
@@ -234,13 +244,66 @@ pub(super) fn stream_events(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use futures_util::StreamExt;
     use pubky_common::crypto::Keypair;
+    use tokio::time::timeout;
 
     use super::*;
     use crate::{
-        persistence::sql::events::EventType,
+        observability::Metrics,
+        persistence::sql::{events::EventType, SqlDb},
         shared::webdav::{EntryPath, StoragePath},
     };
+
+    /// A guard that never signals, so only `is_valid` can close the stream.
+    struct SilentGuard(Arc<AtomicBool>);
+
+    impl StreamGuard for SilentGuard {
+        fn is_valid(&mut self) -> impl Future<Output = bool> + Send {
+            future::ready(self.0.load(Ordering::Relaxed))
+        }
+
+        fn next_check(&mut self) -> impl Future<Output = impl Future<Output = bool> + Send> + Send {
+            future::pending::<future::Ready<bool>>()
+        }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn live_event_is_not_sent_once_the_guard_is_invalid() {
+        let service = EventsService::new(SqlDb::test().await, Metrics::new().unwrap(), 100);
+        let valid = Arc::new(AtomicBool::new(true));
+        let mut stream = Box::pin(stream_events(
+            service.clone(),
+            StreamCursor::PerUser(HashMap::from([(1, None)])),
+            StreamOptions {
+                paths: public(),
+                mode: Mode::ForwardLive,
+                limit: None,
+            },
+            SilentGuard(valid.clone()),
+        ));
+
+        // Finish the empty replay, so the events below arrive live.
+        assert!(timeout(Duration::from_millis(100), stream.next())
+            .await
+            .is_err());
+
+        service.broadcast_event(event(1, 1, "/pub/a"));
+        assert_eq!(stream.next().await.map(|event| event.id), Some(1));
+
+        valid.store(false, Ordering::Relaxed);
+        service.broadcast_event(event(1, 2, "/pub/b"));
+        assert!(stream.next().await.is_none());
+    }
 
     fn event(user_id: i32, id: u64, path: &str) -> EventEntity {
         let user_pubkey = Keypair::random().public_key();
