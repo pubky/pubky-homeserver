@@ -231,12 +231,14 @@ sign_in_burst_per_ip = 50
 
 # Expiry of a ping whose sender sets no `ttl_seconds`, and the longest expiry a
 # sender can request. Both must be between 1 hour and 365 days. Longer expiries
-# keep ciphertext and metadata longer.
+# give recipients' apps more time to come back online, but keep ciphertext and
+# metadata longer, and let junk occupy inboxes and per-network allowances
+# longer.
 default_ttl_seconds = 604800 # 7 days
 max_ttl_seconds = 31536000 # 365 days
 
 # How many pings can be pending at once. A send that would exceed a limit is
-# rejected; replacing a pending ping in the same slot always works.
+# rejected; replacing a pending ping at the same path always works.
 #
 # Pings one user's inbox can hold, from all senders together.
 max_pending_per_recipient = 1000
@@ -249,7 +251,7 @@ max_pending_per_origin_ip = 2000
 # can take. The more other networks hold, the fewer: once they hold half, a
 # network can only grow to a quarter as many.
 max_pending_per_origin_ip_per_recipient = 50
-# Pings one sender can have pending to one recipient, in distinct slots.
+# Pings one sender can have pending to one recipient, at distinct paths.
 max_pending_per_pair = 5
 # Pings on the whole homeserver, about 1 KB each including indexes. Checked
 # against a count refreshed every 10 seconds, so it can be overshot slightly.
