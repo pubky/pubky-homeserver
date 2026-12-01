@@ -537,6 +537,39 @@ mod tests {
     }
 
     #[test]
+    fn sample_config_keeps_built_in_rate_limits() {
+        // Rate limits in an operator's file replace the built-in list, so the sample
+        // has to spell the built-in limits out next to its own.
+        let defaults = ConfigToml::default().drive.rate_limits;
+        for config in [
+            ConfigToml::from_str(SAMPLE_CONFIG).unwrap(),
+            ConfigToml::from_str_with_defaults(SAMPLE_CONFIG).unwrap(),
+        ] {
+            let limits = config.drive.rate_limits;
+            for default in &defaults {
+                assert!(
+                    limits.contains(default),
+                    "sample config dropped the built-in limit for {}",
+                    default.path.0
+                );
+            }
+            let paths: Vec<&str> = limits.iter().map(|limit| limit.path.0.as_str()).collect();
+            assert_eq!(paths, ["/signup_tokens/*", "/account", "/session"]);
+        }
+    }
+
+    #[test]
+    fn adding_a_rate_limit_replaces_the_built_in_limits() {
+        let raw = "[[drive.rate_limits]]\npath = \"/session\"\nmethod = \"POST\"\nquota = \"20r/m\"\nkey = \"ip\"";
+        let limits = ConfigToml::from_str_with_defaults(raw)
+            .unwrap()
+            .drive
+            .rate_limits;
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].path.0, "/session");
+    }
+
+    #[test]
     fn test_sample_config_commented_out() {
         // Sanity check that the sample config is valid even when the variables are commented out.
         // An empty or fully commented out .toml should still be equal to the default ConfigToml

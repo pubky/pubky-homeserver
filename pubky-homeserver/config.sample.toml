@@ -70,22 +70,26 @@ pubky_client_identity = { mode = "direct" }
 #   By default, burst is equal the quota rate.
 # `whitelist` is a list of IP addresses or user pubkeys that are exempt from the rate limit.
 #
+# Declaring any [[drive.rate_limits]] entry replaces the built-in list. The two
+# "Default:" entries below are the built-in limits, so they are listed here and
+# stay in force only while they stay in your file. Delete one to drop it.
+#
 # Default: Limit signup token lookups to 10 requests per minute per IP.
 # This mitigates brute-forcing invite codes.
-# [[drive.rate_limits]]
-# path = "/signup_tokens/*"
-# method = "GET"
-# quota = "10r/m"
-# key = "ip"
-#
+[[drive.rate_limits]]
+path = "/signup_tokens/*"
+method = "GET"
+quota = "10r/m"
+key = "ip"
+
 # Default: Limit account reads to 60 requests per minute per IP. Each one
 # costs a database lookup on top of authentication.
-# [[drive.rate_limits]]
-# path = "/account"
-# method = "GET"
-# quota = "60r/m"
-# key = "ip"
-#
+[[drive.rate_limits]]
+path = "/account"
+method = "GET"
+quota = "60r/m"
+key = "ip"
+
 # Limit login attempts to 20 requests per minute per IP.
 [[drive.rate_limits]]
 path = "/session"
