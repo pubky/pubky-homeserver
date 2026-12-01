@@ -169,10 +169,12 @@ Child exchanges, refreshes, and proof-based sign-out include the public parent.
 ### Sign out of an app
 
 `session.signout()` deletes the stored child approval and encryption keys before
-revoking the child. On the same browser origin, it cancels pending sign-ins for
-that app ID and parent app's authorization endpoint, including at a previous
-callback. Once a request has an approval, its signed parent grant must also
-match.
+revoking the child. On the same browser origin, it cancels accepted sign-ins
+with the same app ID and signed parent grant, even if the callback or the
+parent's authorization URL changed.
+For requests still awaiting approval, it matches the app ID and parent
+authorization URL. At the session's own callback, the parent URL can differ
+in its query, such as `?lang=en` and `?lang=es`.
 
 Sign-out attempts every pending revocation. If any fail, it returns the first
 error and keeps the failed logout records for retry. Call `signout()` again or

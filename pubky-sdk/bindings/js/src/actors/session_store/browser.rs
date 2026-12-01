@@ -150,6 +150,7 @@ export async function __pubkySessionStorePut(record, lease, requireExisting) {
     const stored = { ...record };
     if (previous?.sharedSession) stored.sharedSession = previous.sharedSession;
     if (previous?.parentAppUrl) stored.parentAppUrl = previous.parentAppUrl;
+    if (previous?.redirectCallbackUrl) stored.redirectCallbackUrl = previous.redirectCallbackUrl;
     await withSessionStores("readwrite", tx => {
       const held = requireSessionLease(lease, true);
       if (held.id !== record.id || held.homeserver !== record.homeserver) {
@@ -230,10 +231,15 @@ function cancelSessionRedirect(tx, record, revoke) {
   const request = tx.objectStore(PUBKY_REDIRECT_FLOWS_STORE_NAME).getAll();
   request.onsuccess = () => {
     for (const flow of request.result) {
-      if (flow.clientId !== record.clientId || flow.parentAppUrl !== record.parentAppUrl) continue;
-      if (flow.status !== "awaitingCallback" && flow.status !== "exchangePending") continue;
-      if (flow.status === "exchangePending" && flow.parentJws !== parent) continue;
-      cancelStoredRedirect(tx, flow, revoke);
+      if (flow.clientId !== record.clientId) continue;
+      if (flow.status === "exchangePending" && flow.parentJws === parent) {
+        cancelStoredRedirect(tx, flow, revoke);
+      } else if (flow.status === "awaitingCallback" && record.parentAppUrl) {
+        // At the session's own callback the parent endpoint can vary its query, e.g. by locale.
+        const sameCallback = flow.callbackUrl === record.redirectCallbackUrl &&
+          flow.parentAppUrl.split("?", 1)[0] === record.parentAppUrl.split("?", 1)[0];
+        if (sameCallback || flow.parentAppUrl === record.parentAppUrl) cancelStoredRedirect(tx, flow, revoke);
+      }
     }
   };
 }
@@ -422,7 +428,7 @@ export async function __pubkyRedirectCancelledSessions(clientId, parentJws) {
   // The logout record survives a new sign-in replacing the flow at the same callback.
   const records = await withStores(PUBKY_SESSIONS_STORE_NAME, "readonly", tx =>
     tx.objectStore(PUBKY_SESSIONS_STORE_NAME).getAll());
-  return records.filter(record => record.logoutPending && record.redirectCallbackUrl &&
+  return records.filter(record => record.logoutPending && !record.sharedSession && record.redirectCallbackUrl &&
     record.clientId === clientId && storedParentGrant(record) === parentJws)
     .map(record => [record.redirectCallbackUrl, record.id]);
 }
@@ -474,9 +480,9 @@ export async function __pubkyRedirectCommit(token, callbackUrl, expected, next, 
         if (!sameFlow(current.result, expected)) return;
         applied = true;
         flows.put(next);
-        const stored = { ...sessionRecord, parentAppUrl: current.result.parentAppUrl };
-        if (next.status === "cancelled") stored.redirectCallbackUrl = callbackUrl;
-        tx.objectStore(PUBKY_SESSIONS_STORE_NAME).put(stored);
+        tx.objectStore(PUBKY_SESSIONS_STORE_NAME).put({
+          ...sessionRecord, parentAppUrl: current.result.parentAppUrl, redirectCallbackUrl: callbackUrl,
+        });
       };
     });
   return applied;

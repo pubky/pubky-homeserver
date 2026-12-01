@@ -153,9 +153,9 @@ async function checkParentSignout(context, user, parentApp, chat, callback, othe
   });
 
   const receiver = await context.newPage();
-  async function interruptExchange(issuer, callbackUrl, fault = "loseExchange") {
+  async function interruptExchange(issuer, callbackUrl, fault = "loseExchange", parentAppUrl) {
     await call(issuer, "parentApp.registerChatCallback", callbackUrl);
-    const request = await call(chat, "app.start", CHAT_CAPS, { callbackUrl });
+    const request = await call(chat, "app.start", CHAT_CAPS, { callbackUrl, parentAppUrl });
     const [approval] = await call(issuer, "parentApp.issueTwice", request.authorizationUrl);
     await call(chat, "app.arm", fault);
     assert.equal((await complete(receiver, approval)).ok, false);
@@ -167,7 +167,8 @@ async function checkParentSignout(context, user, parentApp, chat, callback, othe
   // A verified approval can identify a different parent even at the same endpoint.
   const otherApproval = await interruptExchange(otherParent, `${callback}/other-approval`, "failPrepare");
   const older = await interruptExchange(parentApp, `${callback}/older`);
-  const newer = await interruptExchange(parentApp, `${callback}/newer`);
+  const newer = await interruptExchange(parentApp, `${callback}/newer`, "failCommit",
+    new URL("/authorize?lang=es", parentApp.url()).href);
   await call(parentApp, "parentApp.registerChatCallback", callback);
 
   // The session's own DELETE succeeds. Fail the first pending DELETE and still attempt the second.
@@ -180,6 +181,7 @@ async function checkParentSignout(context, user, parentApp, chat, callback, othe
     if (await call(chat, "app.rawSession", child.id)) failed.push(child);
   }
   assert.equal(failed.length, 1);
+  assert.equal((await call(chat, "app.rawFlow", newer.callbackUrl)).status, "cancelled");
   assert.equal((await call(chat, "app.pending", tenantCallback)).status, "awaitingCallback");
   await call(chat, "app.cancel", tenantCallback);
   assert.equal((await call(chat, "app.pending", otherCallback)).status, "awaitingCallback");
@@ -190,6 +192,7 @@ async function checkParentSignout(context, user, parentApp, chat, callback, othe
   await call(chat, "app.signOut");
   assert.equal(await call(chat, "app.rawSession", failed[0].id), undefined);
   await call(chat, "app.cancel", failed[0].callbackUrl);
+  assert.equal(await user.children("chat"), 0);
   const restored = await complete(receiver, otherApproval.callbackUrl);
   assert.equal(restored.ok, true);
   await call(receiver, "app.signOut");
@@ -347,7 +350,9 @@ async function scenario(browserType, origins) {
 
     // Signing out deletes the keys and approval at once. A failed revocation
     // keeps only what retrying needs, and stale handles can't bring them back.
-    const beforeLogout = await call(chat, "app.start", CHAT_CAPS);
+    const beforeLogout = await call(chat, "app.start", CHAT_CAPS, {
+      parentAppUrl: `${PARENT_ORIGIN}/authorize?lang=es`,
+    });
     const movedCallback = `${CHAT}/auth/new-callback`;
     await call(chat, "app.start", CHAT_CAPS, { callbackUrl: movedCallback });
     assert.equal((await call(chat, "app.pending", movedCallback)).status, "awaitingCallback");
@@ -446,7 +451,9 @@ async function scenario(browserType, origins) {
     const logoutTab = await open(context, `${CHAT}/`);
     await call(logoutTab, "app.restore", await call(chat, "app.save"));
     await call(chat, "app.arm", "holdExchange");
-    const racing = await call(chat, "app.start", CHAT_CAPS);
+    const racing = await call(chat, "app.start", CHAT_CAPS, {
+      parentAppUrl: `${PARENT_ORIGIN}/authorize?lang=es`,
+    });
     const completing = complete(chat, racing.authorizationUrl);
     completing.catch(() => {});
     await chat.waitForFunction(() => globalThis.harness?.app.exchangeHeld());
@@ -466,6 +473,8 @@ async function scenario(browserType, origins) {
     assert.equal((await completing).ok, false);
     await signingOut;
     assert.equal(await user.children("chat"), 0);
+    assert.equal(reason(await complete(chat, CHAT_CALLBACK)), "RedirectCallbackMissing");
+    await assert.rejects(call(chat, "app.resume"), error => error.pubky.data?.reason === "RedirectAuthFlowNotFound");
     await logoutTab.close();
 
     // Local removal also invalidates callbacks and their temporary keys.
@@ -519,7 +528,7 @@ try {
     }),
   };
   for (const [id, app] of [["chat", chat], ["shop", shop]]) {
-    app.attributes = { role: "app", "client-id": id, "parent-app-url": `${parentApp.url}/authorize?catalog=main` };
+    app.attributes = { role: "app", "client-id": id, "parent-app-url": `${parentApp.url}/authorize?lang=en` };
   }
 
   const names = (process.env.PUBKY_REDIRECT_BROWSERS ?? "chromium,firefox,webkit").split(",");
