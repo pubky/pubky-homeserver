@@ -10,7 +10,8 @@ use pubky_testnet::pubky::{
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
 
-/// Signs a new user up at `homeserver` and signs them in with a grant session.
+/// Signs a new user up at `homeserver` and signs them in with a root grant
+/// session.
 async fn sign_up(testnet: &EphemeralTestnet, homeserver: &PublicKey) -> PubkySession {
     let signer = testnet.sdk().unwrap().signer(Keypair::random());
     signer.signup(homeserver, None).await.unwrap();
@@ -18,6 +19,26 @@ async fn sign_up(testnet: &EphemeralTestnet, homeserver: &PublicKey) -> PubkySes
         .signin(ClientId::new("inbox.e2e").unwrap())
         .await
         .unwrap()
+}
+
+fn chat_ping(recipient: &PubkySession, payload: &str) -> OutgoingPing {
+    OutgoingPing {
+        recipient: recipient.public_key(),
+        path: "/pub/inbox.e2e/chat".into(),
+        payload: Some(payload.into()),
+        ttl: None,
+    }
+}
+
+/// The status and message of a homeserver's rejection.
+fn server_error(error: Error) -> (StatusCode, String) {
+    let Error::Request(RequestError::Server {
+        status, message, ..
+    }) = error
+    else {
+        panic!("expected a server error, got {error}");
+    };
+    (status, message)
 }
 
 #[tokio::test]
@@ -33,18 +54,6 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
     let sender = sign_up(&testnet, &sender_homeserver).await;
     let recipient = sign_up(&testnet, &recipient_homeserver).await;
 
-    // The sender finds the recipient's homeserver and signs in there.
-    let resolved = testnet
-        .sdk()
-        .unwrap()
-        .pkdns()
-        .get_homeserver_of(&recipient.public_key())
-        .await
-        .unwrap()
-        .expect("the recipient published their homeserver");
-    assert_eq!(resolved, recipient_homeserver);
-    let inbox_sender = InboxSender::sign_in(&sender, &resolved).await.unwrap();
-
     // The recipient waits for a ping while the sender sends one.
     let waiting = tokio::spawn({
         let inbox = recipient.inbox();
@@ -58,13 +67,10 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
         }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let accepted = inbox_sender
-        .send(&OutgoingPing {
-            recipient: recipient.public_key(),
-            slot: "chat".into(),
-            payload: "ciphertext".into(),
-            ttl: None,
-        })
+    // One call resolves the recipient's homeserver and signs in there.
+    let accepted = sender
+        .inbox()
+        .send(&chat_ping(&recipient, "ciphertext"))
         .await
         .unwrap();
     assert!(!accepted.expires_at.is_empty());
@@ -72,7 +78,8 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
     let pings = waiting.await.unwrap().unwrap();
     assert_eq!(pings.len(), 1);
     assert_eq!(pings[0].sender, sender.public_key().z32());
-    assert_eq!(pings[0].payload, "ciphertext");
+    assert_eq!(pings[0].path, "/pub/inbox.e2e/chat");
+    assert_eq!(pings[0].payload.as_deref(), Some("ciphertext"));
 
     recipient.inbox().acknowledge(&pings).await.unwrap();
     let remaining = recipient
@@ -81,8 +88,45 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
         .await
         .unwrap();
     assert!(remaining.is_empty());
+}
 
-    inbox_sender.sign_out().await.unwrap();
+#[tokio::test]
+#[pubky_testnet::test]
+async fn sending_signs_in_again_when_the_sender_session_ended() {
+    let mut testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let sender_homeserver = testnet.homeserver_app().public_key();
+    let recipient_homeserver = testnet
+        .create_random_homeserver()
+        .await
+        .unwrap()
+        .public_key();
+    let sender = sign_up(&testnet, &sender_homeserver).await;
+    let recipient = sign_up(&testnet, &recipient_homeserver).await;
+    sender
+        .inbox()
+        .send(&chat_ping(&recipient, "first"))
+        .await
+        .unwrap();
+
+    // An identity keeps 10 sender sessions per homeserver, so 10 more sign-ins
+    // end the one the first send cached.
+    for _ in 0..10 {
+        InboxSender::sign_in(&sender, &recipient_homeserver)
+            .await
+            .unwrap();
+    }
+    sender
+        .inbox()
+        .send(&chat_ping(&recipient, "second"))
+        .await
+        .unwrap();
+
+    let pings = recipient
+        .inbox()
+        .fetch(FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(pings[0].payload.as_deref(), Some("second"));
 }
 
 #[tokio::test]
@@ -103,21 +147,11 @@ async fn a_homeserver_only_accepts_pings_for_its_own_users() {
         .await
         .unwrap();
     let error = wrong_homeserver
-        .send(&OutgoingPing {
-            recipient: recipient.public_key(),
-            slot: "chat".into(),
-            payload: "x".into(),
-            ttl: None,
-        })
+        .send(&chat_ping(&recipient, "x"))
         .await
         .unwrap_err();
 
-    let Error::Request(RequestError::Server {
-        status, message, ..
-    }) = error
-    else {
-        panic!("expected a server error, got {error}");
-    };
+    let (status, message) = server_error(error);
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(message.contains("inbox_not_found"), "{message}");
 }

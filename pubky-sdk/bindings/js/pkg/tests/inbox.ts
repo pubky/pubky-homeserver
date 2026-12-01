@@ -15,29 +15,36 @@ test("inbox: a sender pings a recipient who fetches and acknowledges it", async 
   const sender = await signUp(sdk);
   const recipient = await signUp(sdk);
 
-  const homeserver = await sdk.getHomeserverOf(recipient.info.publicKey);
-  t.ok(homeserver, "the recipient's homeserver resolves");
-  const inboxSender = await InboxSender.signIn(sender, homeserver!);
-  const restored = InboxSender.restore(sdk.client, inboxSender.homeserver, inboxSender.token);
-
-  const accepted = await restored.send({
+  const accepted = await sender.inbox.send({
     recipient: recipient.info.publicKey.z32(),
-    slot: "chat",
+    path: "/pub/inbox.test/chat",
     payload: "ciphertext",
   });
   t.ok(accepted.expiresAt, "the homeserver reports the expiry");
+  await sender.inbox.send({ recipient: recipient.info.publicKey.z32(), path: "/pub/inbox.test/news" });
 
   const pings: ReceivedPing[] = await recipient.inbox.fetch({ waitSeconds: 5 });
-  t.equal(pings.length, 1);
+  t.deepEqual(pings.map(ping => ping.path), ["/pub/inbox.test/chat", "/pub/inbox.test/news"]);
   t.equal(pings[0].sender, sender.info.publicKey.z32());
   t.equal(pings[0].payload, "ciphertext");
+  t.equal(pings[1].payload, null, "a ping can have no payload");
 
   await recipient.inbox.acknowledge(pings);
   t.deepEqual(await recipient.inbox.fetch(), [], "acknowledged pings are gone");
+  t.end();
+});
 
-  await inboxSender.signOut();
+test("inbox: a restored sender session sends until it's signed out", async t => {
+  const sdk = Pubky.testnet();
+  const recipient = await signUp(sdk);
+  const sender = await InboxSender.signIn(await signUp(sdk), HOMESERVER);
+  const restored = InboxSender.restore(sdk.client, sender.homeserver, sender.token);
+  const ping = { recipient: recipient.info.publicKey.z32(), path: "/pub/inbox.test/chat" };
+
+  await restored.send(ping);
+  await sender.signOut();
   try {
-    await restored.send({ recipient: recipient.info.publicKey.z32(), slot: "chat", payload: "x" });
+    await restored.send(ping);
     t.fail("a signed-out sender session can't send");
   } catch (error) {
     assertPubkyError(t, error);
@@ -51,7 +58,7 @@ test("inbox: a recipient without an account on the homeserver has no inbox", asy
   const sender = await InboxSender.signIn(await signUp(sdk), HOMESERVER);
 
   try {
-    await sender.send({ recipient: Keypair.random().publicKey.z32(), slot: "chat", payload: "x" });
+    await sender.send({ recipient: Keypair.random().publicKey.z32(), path: "/pub/inbox.test/chat" });
     t.fail("sending to a stranger must fail");
   } catch (error) {
     assertPubkyError(t, error);

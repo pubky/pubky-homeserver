@@ -17,23 +17,24 @@ use crate::wrappers::keys::PublicKey;
 pub struct ReceivedPing {
     /// The sender's public key in z-base-32.
     pub sender: String,
-    /// The slot the sender chose. A newer ping in the same slot replaces this one.
-    pub slot: String,
+    /// The path the sender chose. A newer ping from the same sender at the
+    /// same path replaces this one.
+    pub path: String,
     /// The version of the ping in its slot. Acknowledge with it.
     pub revision: String,
     /// When the homeserver accepted the ping, as RFC 3339.
     pub received_at: String,
     /// When the ping stops being pending, as RFC 3339.
     pub expires_at: String,
-    /// The payload exactly as the sender submitted it.
-    pub payload: String,
+    /// The payload exactly as the sender submitted it, or `null` without one.
+    pub payload: Option<String>,
 }
 
 impl From<pubky::ReceivedPing> for ReceivedPing {
     fn from(ping: pubky::ReceivedPing) -> Self {
         Self {
             sender: ping.sender,
-            slot: ping.slot,
+            path: ping.path,
             revision: ping.revision,
             received_at: ping.received_at,
             expires_at: ping.expires_at,
@@ -46,7 +47,7 @@ impl From<ReceivedPing> for pubky::ReceivedPing {
     fn from(ping: ReceivedPing) -> Self {
         Self {
             sender: ping.sender,
-            slot: ping.slot,
+            path: ping.path,
             revision: ping.revision,
             received_at: ping.received_at,
             expires_at: ping.expires_at,
@@ -79,10 +80,13 @@ pub struct FetchOptions {
 pub struct OutgoingPing {
     /// The recipient's public key in z-base-32.
     pub recipient: String,
-    /// 1 to 64 characters from `A`–`Z`, `a`–`z`, `0`–`9`, `-`, and `_`.
-    pub slot: String,
-    /// 1 to 512 UTF-8 bytes, without NUL characters. Encrypt and encode it first.
-    pub payload: String,
+    /// A file path under `/pub/` or `/priv/`, such as
+    /// `/pub/example.com/inbox/chat`. Your grant needs write capability on it.
+    pub path: String,
+    /// 1 to 512 UTF-8 bytes, without NUL characters. Encrypt and encode it
+    /// first. Omit it to send a ping whose path alone says what's new.
+    #[tsify(optional)]
+    pub payload: Option<String>,
     /// Seconds the ping stays pending. Defaults to the homeserver's default and
     /// is capped at its maximum.
     #[tsify(optional)]
@@ -99,10 +103,11 @@ pub struct AcceptedPing {
     pub expires_at: String,
 }
 
-/// Your inbox on your homeserver, through your grant session.
+/// Your inbox through your grant session: receive the pings your capabilities
+/// cover, and send pings to other users.
 ///
-/// Run one receive loop per account: fetch, store the pings durably,
-/// acknowledge them, then process them.
+/// Run one receive loop per app: fetch, store the pings durably, acknowledge
+/// them, then process them.
 #[wasm_bindgen]
 pub struct Inbox(pub(crate) pubky::Inbox);
 
@@ -119,7 +124,18 @@ impl Session {
 
 #[wasm_bindgen]
 impl Inbox {
-    /// Pending pings, oldest first. With `waitSeconds`, waits up to that long
+    /// Sends a ping to its recipient: finds the recipient's homeserver, signs
+    /// in there as a sender unless this session already did, and sends.
+    /// Retrying with the same path is safe.
+    pub async fn send(&self, ping: Ts<OutgoingPing>) -> JsResult<Ts<AcceptedPing>> {
+        let accepted = self.0.send(&outgoing_ping(&ping)?).await?;
+        serialize_ts(&AcceptedPing {
+            accepted_at: accepted.accepted_at,
+            expires_at: accepted.expires_at,
+        })
+    }
+
+    /// Pending pings this session may read, oldest first. With `waitSeconds`, waits up to that long
     /// for a ping when none is pending.
     pub async fn fetch(&self, options: Option<Ts<FetchOptions>>) -> JsResult<Ts<ReceivedPings>> {
         let options = options
@@ -142,7 +158,8 @@ impl Inbox {
     }
 
     /// Removes the pings in the revision you received. A ping its sender
-    /// replaced since stays pending. Acknowledge only pings you have stored.
+    /// replaced since stays pending. Needs write capability on each ping's
+    /// path; others are ignored. Acknowledge only pings you have stored.
     pub async fn acknowledge(&self, pings: Ts<ReceivedPings>) -> JsResult<()> {
         let ReceivedPings(pings) = deserialize_ts(&pings)?;
         let pings: Vec<pubky::ReceivedPing> = pings.into_iter().map(Into::into).collect();
@@ -153,8 +170,9 @@ impl Inbox {
 
 /// A sender session at one homeserver: it sends pings to that homeserver's users.
 ///
-/// Sign in once per recipient homeserver and keep the session. Persist it with
-/// `token` and `InboxSender.restore`. When a send fails with `401`, sign in again.
+/// `session.inbox.send` manages these for you. Use this class to control
+/// sign-ins, for example to persist sessions with `token` and
+/// `InboxSender.restore`. When a send fails with `401`, sign in again.
 #[wasm_bindgen]
 pub struct InboxSender(pubky::InboxSender);
 
@@ -191,23 +209,10 @@ impl InboxSender {
         PublicKey(self.0.homeserver().clone())
     }
 
-    /// Creates the ping in its slot, or replaces the pending ping there.
-    /// Retrying with the same slot is safe.
+    /// Creates the ping at its path, or replaces the pending ping there.
+    /// Retrying with the same path is safe.
     pub async fn send(&self, ping: Ts<OutgoingPing>) -> JsResult<Ts<AcceptedPing>> {
-        let ping: OutgoingPing = deserialize_ts(&ping)?;
-        let recipient = pubky::PublicKey::try_from_z32(&ping.recipient)
-            .map_err(|error| PubkyError::new(PubkyErrorName::InvalidInput, error))?;
-        let accepted = self
-            .0
-            .send(&pubky::OutgoingPing {
-                recipient,
-                slot: ping.slot,
-                payload: ping.payload,
-                ttl: ping
-                    .ttl_seconds
-                    .map(|seconds| Duration::from_secs(u64::from(seconds))),
-            })
-            .await?;
+        let accepted = self.0.send(&outgoing_ping(&ping)?).await?;
         serialize_ts(&AcceptedPing {
             accepted_at: accepted.accepted_at,
             expires_at: accepted.expires_at,
@@ -220,4 +225,19 @@ impl InboxSender {
         self.0.clone().sign_out().await?;
         Ok(())
     }
+}
+
+/// Converts a JS ping into the SDK's.
+fn outgoing_ping(ping: &Ts<OutgoingPing>) -> JsResult<pubky::OutgoingPing> {
+    let ping: OutgoingPing = deserialize_ts(ping)?;
+    let recipient = pubky::PublicKey::try_from_z32(&ping.recipient)
+        .map_err(|error| PubkyError::new(PubkyErrorName::InvalidInput, error))?;
+    Ok(pubky::OutgoingPing {
+        recipient,
+        path: ping.path,
+        payload: ping.payload,
+        ttl: ping
+            .ttl_seconds
+            .map(|seconds| Duration::from_secs(u64::from(seconds))),
+    })
 }
