@@ -13,6 +13,9 @@ pub(crate) enum SendError {
     /// The sends from the client IP the send comes from are too frequent.
     #[error("the sender's client IP sends too often")]
     OriginRateLimited(RateLimited),
+    /// The sender's capabilities don't allow writing to the ping's path.
+    #[error("the sender may not send pings to this path")]
+    PathNotPermitted,
     /// The recipient isn't a user of this homeserver, or is disabled.
     #[error("this homeserver has no inbox for the recipient")]
     NoInbox,
@@ -39,9 +42,9 @@ impl From<SendRateRejection> for SendError {
 /// Why a fetch returned no pings.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ReceiveError {
-    /// The identity has the maximum number of waiting long polls, and none
-    /// can be ended yet.
-    #[error("too many long polls are waiting for the same identity")]
+    /// The grant or the recipient has the maximum number of waiting long
+    /// polls, and none can be ended yet.
+    #[error("too many long polls are waiting for the same grant or recipient")]
     TooManyLongPolls(TooManyLongPolls),
     #[error(transparent)]
     Storage(#[from] sqlx::Error),

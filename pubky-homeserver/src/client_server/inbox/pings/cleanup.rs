@@ -90,12 +90,12 @@ mod tests {
         let db = &db;
         sqlx::query(
             "INSERT INTO inbox_pings
-                 (sender_pubky, recipient_pubky, slot, revision, payload, received_at, expires_at,
+                 (sender_pubky, recipient_pubky, path, revision, payload, received_at, expires_at,
                   origin_network_hash, origin_site_hash)
              VALUES
-                 ('a', 'b', 's1', gen_random_uuid(), 'x', now(), now() - interval '1 second',
+                 ('a', 'b', '/pub/a/s1', gen_random_uuid(), 'x', now(), now() - interval '1 second',
                   decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex')),
-                 ('a', 'b', 's2', gen_random_uuid(), 'x', now(), now() + interval '1 hour',
+                 ('a', 'b', '/pub/a/s2', gen_random_uuid(), 'x', now(), now() + interval '1 hour',
                   decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'))",
         )
         .execute(db)
@@ -105,11 +105,11 @@ mod tests {
 
         clean_up(db, &metrics.inbox).await;
 
-        let slots: Vec<String> = sqlx::query_scalar("SELECT slot FROM inbox_pings")
+        let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM inbox_pings")
             .fetch_all(db)
             .await
             .unwrap();
-        assert_eq!(slots, ["s2"]);
+        assert_eq!(paths, ["/pub/a/s2"]);
         assert_eq!(metrics.sample("inbox_pings_expired_total"), 1.0);
     }
 

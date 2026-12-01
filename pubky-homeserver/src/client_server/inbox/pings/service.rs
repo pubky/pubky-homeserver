@@ -3,7 +3,11 @@
 
 use std::time::Duration;
 
-use pubky_common::crypto::PublicKey;
+use pubky_common::{
+    auth::jws::GrantId,
+    capabilities::{Action, Capabilities},
+    crypto::PublicKey,
+};
 use sqlx::{PgConnection, PgPool};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -14,15 +18,17 @@ use super::{
     limits::RECHECK_INTERVAL,
     long_polls::LongPoll,
     ping_repository,
-    types::{AcceptedPing, PendingPing, PingSubmission},
+    types::{AcceptedPing, Acknowledgment, PathScope, PendingPing, PingSubmission},
     Pings,
 };
 use crate::client_server::inbox::metrics::{InboxMetrics, SendOutcome};
 
-/// Creates the ping in its slot, or replaces the pending ping there, and
+/// Creates the ping at its path, or replaces the pending ping there, and
 /// notifies the recipient's waiting fetches.
 ///
-/// The recipient must be an enabled user of this homeserver. Creating a ping
+/// The sender's capabilities must allow writing to the ping's path, as for a
+/// file there, so one app can't put pings into another app's namespace. The
+/// recipient must be an enabled user of this homeserver. Creating a ping
 /// must fit the capacity limits. Replacing one doesn't count against them, so
 /// it succeeds even when the recipient's inbox is full.
 ///
@@ -41,8 +47,13 @@ use crate::client_server::inbox::metrics::{InboxMetrics, SendOutcome};
 /// An accepted send is counted in the metrics as created or replaced.
 pub(crate) async fn send_ping(
     pings: &Pings,
+    sender_capabilities: &Capabilities,
     ping: &PingSubmission,
 ) -> Result<AcceptedPing, SendError> {
+    if !sender_capabilities.permits(ping.path.as_storage_path(), Action::Write) {
+        return Err(SendError::PathNotPermitted);
+    }
+
     pings
         .send_rate_limit
         .try_take(&ping.sender, &ping.sender_origin, std::time::Instant::now())?;
@@ -57,11 +68,11 @@ pub(crate) async fn send_ping(
         .await?;
 
     // A retry is rare, and it ends: the send holds its turns, so no send of
-    // this replica fills the slot again in between.
+    // this replica fills the path again in between.
     let (accepted, outcome) = loop {
         match try_to_store_ping(&pings.db, &pings.capacity, &pings.metrics, ping).await? {
             StoreAttempt::Stored { accepted, outcome } => break (accepted, outcome),
-            StoreAttempt::SlotEmptiedMeanwhile => continue,
+            StoreAttempt::PathEmptiedMeanwhile => continue,
         }
     };
 
@@ -89,11 +100,11 @@ enum StoreAttempt {
         accepted: AcceptedPing,
         outcome: SendOutcome,
     },
-    /// The slot's pending ping went away after the attempt checked the slot,
+    /// The path's pending ping went away after the attempt checked the path,
     /// for example because the recipient acknowledged it. A replacement
     /// skips the capacity checks, so the attempt was rolled back, and the
     /// send must be checked again as a new ping.
-    SlotEmptiedMeanwhile,
+    PathEmptiedMeanwhile,
 }
 
 /// Stores the send in one transaction, as described at [`send_ping`].
@@ -107,7 +118,7 @@ async fn try_to_store_ping(
     ping_repository::lock_capacity(&mut transaction, ping).await?;
 
     let replaces_pending_ping =
-        ping_repository::slot_has_pending_ping(&mut transaction, ping).await?;
+        ping_repository::path_has_pending_ping(&mut transaction, ping).await?;
     if !replaces_pending_ping {
         let counts = ping_repository::count_pending_pings(&mut transaction, ping).await?;
         if let Err(limit) = capacity.check_room_for_new_ping(&counts) {
@@ -120,7 +131,7 @@ async fn try_to_store_ping(
 
     let stored = ping_repository::create_or_replace_ping(&mut transaction, ping).await?;
     if replaces_pending_ping && stored.inserted_row {
-        return Ok(StoreAttempt::SlotEmptiedMeanwhile);
+        return Ok(StoreAttempt::PathEmptiedMeanwhile);
     }
     ping_repository::notify_recipient(&mut transaction, &ping.recipient).await?;
     transaction.commit().await?;
@@ -160,22 +171,25 @@ async fn measure_full_inbox(
     }
 }
 
-/// Returns up to `limit` pending pings for `recipient`, waiting up to `wait`
-/// for one to arrive if there are none.
+/// Returns up to `limit` pending pings for `recipient` within `scope`, waiting
+/// up to `wait` for one to arrive if there are none.
 ///
 /// While waiting, the fetch wakes on a notification for the recipient, and
 /// rechecks the database every [`RECHECK_INTERVAL`] in case a notification was
 /// lost. It ends early, with whatever is pending, when `shutdown` is
-/// cancelled, or when a newer long poll of the same identity ends it. It
-/// fails instead of waiting if the identity has too many waiting polls that
-/// can't be ended yet; see [`LongPolls`](super::long_polls::LongPolls). No
-/// database connection is held while waiting.
+/// cancelled, or when a newer long poll of the same grant ends it. It fails
+/// instead of waiting if the grant or the recipient has too many waiting polls
+/// that can't be ended; see [`LongPolls`](super::long_polls::LongPolls). No
+/// database connection is held while waiting. A ping outside `scope` wakes the
+/// fetch too, which then finds nothing new and waits again.
 ///
 /// The caller must check the recipient's session again before it returns the
 /// pings, because the session can end while the fetch waits.
 pub(crate) async fn receive_pings(
     pings: &Pings,
     recipient: &PublicKey,
+    grant: &GrantId,
+    scope: &PathScope,
     limit: u32,
     wait: Duration,
     shutdown: &CancellationToken,
@@ -189,7 +203,8 @@ pub(crate) async fn receive_pings(
     let mut long_poll: Option<LongPoll> = None;
 
     loop {
-        let pending = ping_repository::fetch_pending_pings(&pings.db, recipient, limit).await?;
+        let pending =
+            ping_repository::fetch_pending_pings(&pings.db, recipient, scope, limit).await?;
         let wait_is_over = Instant::now() >= deadline
             || shutdown.is_cancelled()
             || long_poll.as_ref().is_some_and(LongPoll::is_ended);
@@ -200,7 +215,7 @@ pub(crate) async fn receive_pings(
         if long_poll.is_none() {
             let started = pings
                 .long_polls
-                .start_waiting(recipient, std::time::Instant::now())
+                .start_waiting(recipient, grant, std::time::Instant::now())
                 .map_err(ReceiveError::TooManyLongPolls)?;
             long_poll = Some(started);
         }
@@ -213,4 +228,31 @@ pub(crate) async fn receive_pings(
             () = long_poll.ended() => {}
         }
     }
+}
+
+/// Removes the acknowledged pings of `recipient` whose current revision
+/// matches, if `capabilities` allow writing to their paths, as deleting a file
+/// there would. Entries outside that scope are ignored like unknown ones, so a
+/// read-only app can't drop pings another app still has to process.
+///
+/// Every entry is counted in the metrics as removed or ignored.
+pub(crate) async fn acknowledge_pings(
+    pings: &Pings,
+    recipient: &PublicKey,
+    capabilities: &Capabilities,
+    acknowledgments: &[Acknowledgment],
+) -> Result<(), sqlx::Error> {
+    let permitted: Vec<&Acknowledgment> = acknowledgments
+        .iter()
+        .filter(|ack| capabilities.permits(ack.path.as_storage_path(), Action::Write))
+        .collect();
+    let removed = if permitted.is_empty() {
+        0
+    } else {
+        ping_repository::delete_acknowledged_pings(&pings.db, recipient, &permitted).await?
+    };
+    pings
+        .metrics
+        .record_acknowledgment(acknowledgments.len() as u64, removed);
+    Ok(())
 }

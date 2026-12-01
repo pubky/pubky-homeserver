@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::{
     capacity::PendingCounts,
     notifier::PING_CHANNEL,
-    types::{AcceptedPing, Acknowledgment, PendingPing, PingSubmission},
+    types::{AcceptedPing, Acknowledgment, PathScope, PendingPing, PingPayload, PingSubmission},
 };
 use crate::client_server::inbox::advisory_lock::AdvisoryLock;
 
@@ -30,22 +30,22 @@ pub(crate) async fn lock_capacity(
         .await
 }
 
-/// Whether the submission's slot holds an unexpired ping that it would
-/// replace. An expired ping in the slot doesn't count.
-pub(crate) async fn slot_has_pending_ping(
+/// Whether the submission's path holds an unexpired ping that it would
+/// replace. An expired ping at the path doesn't count.
+pub(crate) async fn path_has_pending_ping(
     transaction: &mut PgConnection,
     ping: &PingSubmission,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1 FROM inbox_pings
-             WHERE sender_pubky = $1 AND recipient_pubky = $2 AND slot = $3
+             WHERE sender_pubky = $1 AND recipient_pubky = $2 AND path = $3
                AND expires_at > now()
          )",
     )
     .bind(ping.sender.z32())
     .bind(ping.recipient.z32())
-    .bind(ping.slot.as_str())
+    .bind(ping.path.as_str())
     .fetch_one(transaction)
     .await
 }
@@ -141,20 +141,20 @@ pub(crate) async fn inbox_origin_spread(
     .await
 }
 
-/// Creates the ping in its `(sender, recipient, slot)`, or replaces the ping
+/// Creates the ping at its `(sender, recipient, path)`, or replaces the ping
 /// there.
 ///
 /// Both cases assign a new random revision, set the acceptance time to
 /// database now, set the expiry `ttl_seconds` later, and move the ping to the
-/// back of the recipient's receive order. An expired ping in the slot is
-/// simply replaced. The unique constraint on the slot resolves concurrent
+/// back of the recipient's receive order. An expired ping at the path is
+/// simply replaced. The unique constraint on the path resolves concurrent
 /// submissions.
 ///
 /// A new ping is charged to the sender's origin, the client IP the send comes
 /// from. A replacement keeps the origin of the ping it replaces, because it
 /// passed no capacity check: if it moved the charge, sending new pings from
 /// one address and replacing them from another would free the first
-/// address's allowance without end. An expired ping in the slot counts as
+/// address's allowance without end. An expired ping at the path counts as
 /// gone, so the send was checked as a new ping and is charged to its origin.
 pub(crate) async fn create_or_replace_ping(
     transaction: &mut PgConnection,
@@ -162,11 +162,11 @@ pub(crate) async fn create_or_replace_ping(
 ) -> Result<StoredPing, sqlx::Error> {
     let (accepted_at, expires_at, inserted_row): (OffsetDateTime, OffsetDateTime, bool) =
         sqlx::query_as(
-            "INSERT INTO inbox_pings (sender_pubky, recipient_pubky, slot, revision,
+            "INSERT INTO inbox_pings (sender_pubky, recipient_pubky, path, revision,
                             payload, received_at, expires_at,
                             origin_network_hash, origin_site_hash)
          VALUES ($1, $2, $3, $4, $5, now(), now() + make_interval(secs => $6), $7, $8)
-         ON CONFLICT ON CONSTRAINT inbox_pings_slot_unique DO UPDATE SET
+         ON CONFLICT ON CONSTRAINT inbox_pings_path_unique DO UPDATE SET
              revision = EXCLUDED.revision,
              payload = EXCLUDED.payload,
              received_at = EXCLUDED.received_at,
@@ -182,9 +182,9 @@ pub(crate) async fn create_or_replace_ping(
         )
         .bind(ping.sender.z32())
         .bind(ping.recipient.z32())
-        .bind(ping.slot.as_str())
+        .bind(ping.path.as_str())
         .bind(Uuid::new_v4())
-        .bind(ping.payload.as_str())
+        .bind(ping.payload.as_ref().map(PingPayload::as_str))
         .bind(f64::from(ping.ttl_seconds))
         .bind(ping.sender_origin.network.as_bytes().as_slice())
         .bind(ping.sender_origin.site.as_bytes().as_slice())
@@ -203,7 +203,7 @@ pub(crate) async fn create_or_replace_ping(
 /// What [`create_or_replace_ping`] did.
 pub(crate) struct StoredPing {
     pub accepted: AcceptedPing,
-    /// Whether the slot had no row, expired or pending, so the ping got a new
+    /// Whether the path had no row, expired or pending, so the ping got a new
     /// one.
     pub inserted_row: bool,
 }
@@ -222,21 +222,29 @@ pub(crate) async fn notify_recipient(
     Ok(())
 }
 
-/// Returns up to `limit` unexpired pings for `recipient`, oldest first.
-/// Expired pings are excluded even if cleanup hasn't deleted them yet.
+/// Returns up to `limit` unexpired pings for `recipient` whose paths lie in
+/// `scope`, oldest first. Expired pings are excluded even if cleanup hasn't
+/// deleted them yet.
 pub(crate) async fn fetch_pending_pings(
     db: &PgPool,
     recipient: &PublicKey,
+    scope: &PathScope,
     limit: u32,
 ) -> Result<Vec<PendingPing>, sqlx::Error> {
+    if scope.is_empty() {
+        return Ok(Vec::new());
+    }
     sqlx::query_as(
-        "SELECT sender_pubky, slot, revision, received_at, expires_at, payload
+        "SELECT sender_pubky, path, revision, received_at, expires_at, payload
          FROM inbox_pings
          WHERE recipient_pubky = $1 AND expires_at > now()
+           AND (path LIKE ANY($2) OR path = ANY($3))
          ORDER BY received_at, row_id
-         LIMIT $2",
+         LIMIT $4",
     )
     .bind(recipient.z32())
+    .bind(&scope.directory_patterns)
+    .bind(&scope.files)
     .bind(i64::from(limit))
     .fetch_all(db)
     .await
@@ -251,27 +259,27 @@ pub(crate) async fn fetch_pending_pings(
 pub(crate) async fn delete_acknowledged_pings(
     db: &PgPool,
     recipient: &PublicKey,
-    acknowledgments: &[Acknowledgment],
+    acknowledgments: &[&Acknowledgment],
 ) -> Result<u64, sqlx::Error> {
     let senders: Vec<String> = acknowledgments.iter().map(|ack| ack.sender.z32()).collect();
-    let slots: Vec<&str> = acknowledgments
+    let paths: Vec<&str> = acknowledgments
         .iter()
-        .map(|ack| ack.slot.as_str())
+        .map(|ack| ack.path.as_str())
         .collect();
     let revisions: Vec<Uuid> = acknowledgments.iter().map(|ack| ack.revision).collect();
 
     let deleted = sqlx::query(
         "DELETE FROM inbox_pings
          USING unnest($2::text[], $3::text[], $4::uuid[])
-             AS acknowledged(sender_pubky, slot, revision)
+             AS acknowledged(sender_pubky, path, revision)
          WHERE inbox_pings.recipient_pubky = $1
            AND inbox_pings.sender_pubky = acknowledged.sender_pubky
-           AND inbox_pings.slot = acknowledged.slot
+           AND inbox_pings.path = acknowledged.path
            AND inbox_pings.revision = acknowledged.revision",
     )
     .bind(recipient.z32())
     .bind(senders)
-    .bind(slots)
+    .bind(paths)
     .bind(revisions)
     .execute(db)
     .await?;
@@ -283,10 +291,7 @@ mod tests {
     use pubky_common::crypto::Keypair;
 
     use super::*;
-    use crate::client_server::inbox::{
-        client_ip_hash::IpHashPepper,
-        pings::types::{PingPayload, PingSlot},
-    };
+    use crate::client_server::inbox::{client_ip_hash::IpHashPepper, pings::types::PingPath};
 
     fn random_identity() -> PublicKey {
         Keypair::random().public_key()
@@ -297,8 +302,8 @@ mod tests {
             sender: random_identity(),
             sender_origin: IpHashPepper::new([7; 32]).hash_client_ip(client_ip.parse().unwrap()),
             recipient: recipient.clone(),
-            slot: PingSlot::parse("s1").unwrap(),
-            payload: PingPayload::new("x".to_owned()).unwrap(),
+            path: PingPath::parse("/pub/test.app/s1").unwrap(),
+            payload: Some(PingPayload::new("x".to_owned()).unwrap()),
             ttl_seconds: 3600,
         };
         let mut connection = db.acquire().await.unwrap();

@@ -10,14 +10,14 @@ use std::time::Duration;
 /// lengths.
 pub(crate) const PAYLOAD_MAX_BYTES: usize = 512;
 
-/// Maximum length of a slot, in Base64url characters.
-pub(crate) const SLOT_MAX_CHARS: usize = 64;
+/// Maximum length of a ping path, in UTF-8 bytes.
+pub(crate) const PATH_MAX_BYTES: usize = 255;
 
 /// Maximum HTTP body size of `POST /v1/pings`.
-pub(crate) const SEND_BODY_MAX_BYTES: usize = 4 * 1024;
+pub(crate) const SEND_BODY_MAX_BYTES: usize = 8 * 1024;
 
 /// Maximum HTTP body size of `POST /v1/pings/ack`.
-pub(crate) const ACK_BODY_MAX_BYTES: usize = 32 * 1024;
+pub(crate) const ACK_BODY_MAX_BYTES: usize = 64 * 1024;
 
 /// Maximum number of entries in one acknowledgment batch.
 pub(crate) const ACK_BATCH_MAX_ENTRIES: usize = 100;
@@ -32,13 +32,18 @@ pub(crate) const MAX_WAIT_SECONDS: u32 = 25;
 /// was lost.
 pub(crate) const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Long polls one identity can have waiting at once. A newer one ends the
-/// oldest. The inbox supports one receiving client per account, which needs
-/// one; the rest leaves room for a client that loses track of its requests.
-pub(crate) const MAX_LONG_POLLS_PER_IDENTITY: usize = 4;
+/// Long polls one grant, that is one app, can have waiting at once. A newer
+/// one ends the oldest. An app runs one receive loop, which needs one; the
+/// rest leaves room for a client that loses track of its requests.
+pub(crate) const MAX_LONG_POLLS_PER_GRANT: usize = 4;
+
+/// Long polls one recipient can have waiting at once, across all their apps.
+/// Bounds the load one account causes. Beyond it, a new poll is rejected: it
+/// never ends another app's poll.
+pub(crate) const MAX_LONG_POLLS_PER_RECIPIENT: usize = 16;
 
 /// How long a long poll waits before a newer one can end it. Until then, a
-/// poll beyond [`MAX_LONG_POLLS_PER_IDENTITY`] is rejected. As long as the
+/// poll beyond [`MAX_LONG_POLLS_PER_GRANT`] is rejected. As long as the
 /// recheck interval, so taking over a place costs about as much as keeping a
 /// poll waiting.
 pub(crate) const MIN_WAIT_BEFORE_ENDING: Duration = RECHECK_INTERVAL;
@@ -83,15 +88,15 @@ const fn json_escaped_max_bytes(utf8_bytes: usize) -> usize {
 
 const _: () = assert!(
     SEND_BODY_MAX_BYTES
-        >= json_escaped_max_bytes(PAYLOAD_MAX_BYTES + SLOT_MAX_CHARS + PUBKY_ID_CHARS)
+        >= json_escaped_max_bytes(PAYLOAD_MAX_BYTES + PATH_MAX_BYTES + PUBKY_ID_CHARS)
             + JSON_OVERHEAD_BYTES,
-    "the send body limit must fit the longest slot, a recipient, and the largest payload, \
+    "the send body limit must fit the longest path, a recipient, and the largest payload, \
      all fully escaped"
 );
 
 const _: () = assert!(
     ACK_BODY_MAX_BYTES
         >= ACK_BATCH_MAX_ENTRIES
-            * (PUBKY_ID_CHARS + SLOT_MAX_CHARS + REVISION_CHARS + JSON_OVERHEAD_BYTES),
+            * (PUBKY_ID_CHARS + PATH_MAX_BYTES + REVISION_CHARS + JSON_OVERHEAD_BYTES),
     "the acknowledgment body limit must fit a full batch"
 );

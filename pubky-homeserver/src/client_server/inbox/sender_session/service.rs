@@ -7,8 +7,9 @@
 
 use std::time::Duration;
 
-use pubky_common::auth::custom_pop::{
-    verify_custom_grant_pop, CustomPop, CustomPopVerificationError,
+use pubky_common::{
+    auth::custom_pop::{verify_custom_grant_pop, CustomPop, CustomPopVerificationError},
+    capabilities::Capabilities,
 };
 use time::OffsetDateTime;
 
@@ -20,7 +21,7 @@ use super::{
     },
     proof_data::is_inbox_session_proof_for,
     replay_repository::{self, ProofConsumption},
-    session_repository::{self, IssuedSession},
+    session_repository::{self, IssuedSession, SessionGrant},
     SenderSessions,
 };
 use crate::client_server::inbox::client_ip_hash::ClientIpHashes;
@@ -86,11 +87,15 @@ pub(crate) async fn exchange_credentials(
     }
     sessions.capacity.record_consumed_proof();
 
+    let session_grant = SessionGrant {
+        identity: identity.clone(),
+        capabilities: Capabilities::from(grant.caps.clone()),
+        expires_at: grant_expires_at,
+    };
     let session = session_repository::create_session(
         &sessions.db,
-        identity,
+        &session_grant,
         client_ip_hashes,
-        grant_expires_at,
         SESSION_LIFETIME_SECONDS,
     )
     .await

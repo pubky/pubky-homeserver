@@ -4,7 +4,7 @@ use axum::{
     extract::{FromRef, FromRequestParts},
     http::{header::AUTHORIZATION, request::Parts, HeaderMap},
 };
-use pubky_common::crypto::PublicKey;
+use pubky_common::{capabilities::Capabilities, crypto::PublicKey};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
@@ -27,6 +27,9 @@ use crate::client_server::inbox::api::ApiError;
 /// the sender session state.
 pub(crate) struct AuthenticatedSender {
     pub identity: PublicKey,
+    /// The capabilities of the grant the session was exchanged for. A send
+    /// needs write capability on the ping's path.
+    pub capabilities: Capabilities,
     /// The latest the session can end: a year after it was created, or when
     /// its grant expires. It ends earlier if it's unused for 30 days.
     pub lifetime_expires_at: OffsetDateTime,
@@ -46,6 +49,7 @@ where
         let session = find_active_session(&PgPool::from_ref(state), &token_hash).await?;
         Ok(Self {
             identity: session.identity,
+            capabilities: session.capabilities,
             lifetime_expires_at: session.lifetime_expires_at,
             token_hash,
         })

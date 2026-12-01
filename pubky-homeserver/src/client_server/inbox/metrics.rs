@@ -1,7 +1,7 @@
 //! The inbox's metrics, registered with the homeserver's Prometheus registry.
 //!
 //! No label value comes from a client: labels are fixed strings, so metrics
-//! can't reveal identities, slots, or addresses, and clients can't create
+//! can't reveal identities, paths, or addresses, and clients can't create
 //! unbounded series.
 
 use opentelemetry::{
@@ -33,9 +33,9 @@ const FULL_INBOX_COUNT_BUCKETS: [f64; 11] = [
 /// What became of an accepted send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SendOutcome {
-    /// The slot had no pending ping, so the send created one.
+    /// The path had no pending ping, so the send created one.
     Created,
-    /// The send replaced the pending ping in its slot.
+    /// The send replaced the pending ping at its path.
     Replaced,
 }
 

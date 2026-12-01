@@ -33,6 +33,9 @@ CREATE TABLE inbox_sender_sessions (
     lifetime_expires_at TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
     grant_expires_at TIMESTAMPTZ NOT NULL,
+    -- The grant's capabilities, as a capability list. A send needs write
+    -- capability on the ping's path.
+    capabilities TEXT NOT NULL,
     CONSTRAINT inbox_sender_sessions_lifetime_within_grant
         CHECK (lifetime_expires_at <= grant_expires_at),
     CONSTRAINT inbox_sender_sessions_expire_within_lifetime
@@ -60,15 +63,17 @@ CREATE TABLE inbox_replay_records (
 CREATE INDEX inbox_replay_records_expires_at_idx ON inbox_replay_records (expires_at)
 "#,
     r#"
--- Pending pings. Each (sender, recipient, slot) holds at most one ping; a
--- newer submission for the slot replaces it in place.
+-- Pending pings. Each (sender, recipient, path) holds at most one ping; a
+-- newer submission for the path replaces it in place. The path is a storage
+-- path that scopes the ping by capability; no file exists there.
 CREATE TABLE inbox_pings (
     row_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     sender_pubky TEXT NOT NULL,
     recipient_pubky TEXT NOT NULL,
-    slot TEXT NOT NULL,
+    path TEXT COLLATE "C" NOT NULL,
     revision UUID NOT NULL,
-    payload TEXT NOT NULL,
+    -- NULL for a ping without payload.
+    payload TEXT,
     received_at TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
     -- The hashed client network and site the ping was sent from, which a
@@ -79,7 +84,7 @@ CREATE TABLE inbox_pings (
     origin_site_hash BYTEA NOT NULL
         CONSTRAINT inbox_pings_origin_site_hash_length
         CHECK (octet_length(origin_site_hash) = 32),
-    CONSTRAINT inbox_pings_slot_unique UNIQUE (sender_pubky, recipient_pubky, slot)
+    CONSTRAINT inbox_pings_path_unique UNIQUE (sender_pubky, recipient_pubky, path)
 )
 "#,
     r#"

@@ -233,7 +233,7 @@ sign_in_burst_per_ip = 50
 # sender can request. Both must be between 1 hour and 365 days. Longer expiries
 # keep ciphertext and metadata longer.
 default_ttl_seconds = 604800 # 7 days
-max_ttl_seconds = 2592000 # 30 days
+max_ttl_seconds = 31536000 # 365 days
 
 # How many pings can be pending at once. A send that would exceed a limit is
 # rejected; replacing a pending ping in the same slot always works.

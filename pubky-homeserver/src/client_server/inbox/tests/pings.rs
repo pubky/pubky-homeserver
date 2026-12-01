@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::http::{Method, StatusCode};
-use pubky_common::crypto::Keypair;
+use pubky_common::{capabilities::Capability, crypto::Keypair};
 use serde_json::{json, Value};
 
 use super::support::{ping, TestApp, TestRecipient, TestSender};
@@ -38,7 +38,7 @@ async fn a_sent_ping_is_fetched_by_its_recipient_and_acknowledged() {
     let pending = app.pending(&recipient).await;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["sender"], sender.identity());
-    assert_eq!(pending[0]["slot"], "s1");
+    assert_eq!(pending[0]["path"], "/pub/test.app/s1");
     assert_eq!(pending[0]["payload"], "hello");
     assert_eq!(app.pending(&recipient).await.len(), 1, "reads don't remove");
 
@@ -57,7 +57,7 @@ async fn a_recipient_without_an_account_here_has_no_inbox() {
     let response = app
         .send_ping(
             &sender_token,
-            &json!({ "slot": "s1", "recipient": stranger, "payload": "x" }),
+            &json!({ "path": "/pub/test.app/s1", "recipient": stranger, "payload": "x" }),
         )
         .await;
 
@@ -194,7 +194,7 @@ async fn users_cannot_fetch_or_acknowledge_other_users_pings() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn a_ping_in_a_pending_slot_replaces_it_and_an_outdated_acknowledgment_keeps_it() {
+async fn a_ping_at_a_pending_path_replaces_it_and_an_outdated_acknowledgment_keeps_it() {
     let app = TestApp::new().await;
     let (sender_token, recipient) = sender_and_recipient(&app).await;
     send_ok(&app, &sender_token, &ping(&recipient, "s1", "first")).await;
@@ -213,19 +213,19 @@ async fn a_ping_in_a_pending_slot_replaces_it_and_an_outdated_acknowledgment_kee
 async fn pings_are_returned_oldest_first_up_to_the_limit() {
     let app = TestApp::new().await;
     let (sender_token, recipient) = sender_and_recipient(&app).await;
-    for slot in ["a", "b", "c"] {
-        send_ok(&app, &sender_token, &ping(&recipient, slot, slot)).await;
+    for name in ["a", "b", "c"] {
+        send_ok(&app, &sender_token, &ping(&recipient, name, name)).await;
     }
 
     let response = app.fetch(&recipient.grant_token, "?limit=2").await;
 
-    let slots: Vec<&str> = response.body["pings"]
+    let paths: Vec<&str> = response.body["pings"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|ping| ping["slot"].as_str().unwrap())
+        .map(|ping| ping["path"].as_str().unwrap())
         .collect();
-    assert_eq!(slots, ["a", "b"]);
+    assert_eq!(paths, ["/pub/test.app/a", "/pub/test.app/b"]);
 }
 
 #[tokio::test]
@@ -235,9 +235,9 @@ async fn invalid_sends_and_fetches_are_rejected() {
     let (sender_token, recipient) = sender_and_recipient(&app).await;
     let cases = [
         (
-            ping(&recipient, "a b", "x"),
+            ping(&recipient, "dir/", "x"),
             StatusCode::BAD_REQUEST,
-            "invalid_slot",
+            "invalid_path",
         ),
         (
             ping(&recipient, "s1", ""),
@@ -250,12 +250,12 @@ async fn invalid_sends_and_fetches_are_rejected() {
             "payload_too_large",
         ),
         (
-            json!({ "slot": "s1", "recipient": "alice", "payload": "x" }),
+            json!({ "path": "/pub/test.app/s1", "recipient": "alice", "payload": "x" }),
             StatusCode::BAD_REQUEST,
             "invalid_recipient",
         ),
         (
-            json!({ "slot": "s1", "recipient": recipient.identity(), "payload": "x", "ttl_seconds": 0 }),
+            json!({ "path": "/pub/test.app/s1", "recipient": recipient.identity(), "payload": "x", "ttl_seconds": 0 }),
             StatusCode::BAD_REQUEST,
             "invalid_ttl",
         ),
@@ -282,7 +282,7 @@ async fn a_requested_ttl_is_capped_at_the_maximum() {
     let accepted = send_ok(
         &app,
         &sender_token,
-        &json!({ "slot": "s1", "recipient": recipient.identity(), "payload": "x", "ttl_seconds": i64::MAX }),
+        &json!({ "path": "/pub/test.app/s1", "recipient": recipient.identity(), "payload": "x", "ttl_seconds": i64::MAX }),
     )
     .await;
 
@@ -298,7 +298,7 @@ async fn a_requested_ttl_is_capped_at_the_maximum() {
     .unwrap();
     let ttl = (expires_at - accepted_at).whole_seconds();
     assert!(
-        (30 * 24 * 3600 - 1..=30 * 24 * 3600).contains(&ttl),
+        (365 * 24 * 3600 - 1..=365 * 24 * 3600).contains(&ttl),
         "{ttl}"
     );
 }
@@ -342,9 +342,9 @@ async fn pings_count_against_the_network_they_are_sent_from() {
     let recipient = app.sign_up_recipient().await;
     let sender = app.sender_token(&TestSender::new()).await;
     let other_sender = app.sender_token(&TestSender::new()).await;
-    for slot in ["a", "b", "c", "d", "e"] {
+    for name in ["a", "b", "c", "d", "e"] {
         let response = app
-            .send_ping_from("198.51.100.7", &sender, &ping(&recipient, slot, "x"))
+            .send_ping_from("198.51.100.7", &sender, &ping(&recipient, name, "x"))
             .await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);
     }
@@ -385,7 +385,7 @@ async fn an_identity_can_send_only_so_fast_replacements_included() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn expired_pings_are_hidden_and_their_slot_counts_as_free() {
+async fn expired_pings_are_hidden_and_their_path_counts_as_free() {
     let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_per_pair = 1).await;
     let (sender_token, recipient) = sender_and_recipient(&app).await;
     send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
@@ -550,4 +550,157 @@ async fn the_metrics_report_pending_pings_and_their_limit() {
     assert_eq!(sample("inbox_pending_pings"), "1");
     assert_eq!(sample("inbox_pending_pings_limit"), "1234");
     assert_eq!(sample("inbox_pings_sent_total"), "1");
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_ping_can_have_no_payload() {
+    let app = TestApp::new().await;
+    let (sender_token, recipient) = sender_and_recipient(&app).await;
+
+    send_ok(
+        &app,
+        &sender_token,
+        &json!({ "path": "/pub/test.app/new-post", "recipient": recipient.identity() }),
+    )
+    .await;
+
+    let pending = app.pending(&recipient).await;
+    assert_eq!(pending[0]["payload"], Value::Null);
+    let empty = app
+        .send_ping(
+            &sender_token,
+            &json!({ "path": "/pub/test.app/x", "recipient": recipient.identity(), "payload": "" }),
+        )
+        .await;
+    assert_eq!(empty.error_code(), "invalid_payload", "empty is not absent");
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_sender_can_only_send_to_paths_its_grant_may_write() {
+    let app = TestApp::new().await;
+    let recipient = app.sign_up_recipient().await;
+    let sender = TestSender::with_capabilities(vec![
+        Capability::read_write("/pub/test.app/").unwrap(),
+        Capability::read("/pub/other.app/").unwrap(),
+    ]);
+    let token = app.sender_token(&sender).await;
+
+    send_ok(&app, &token, &ping(&recipient, "inbox/chat", "x")).await;
+    for path in ["/pub/other.app/chat", "/priv/test.app/chat"] {
+        let rejected = app
+            .send_ping(
+                &token,
+                &json!({ "path": path, "recipient": recipient.identity(), "payload": "x" }),
+            )
+            .await;
+        assert_eq!(rejected.status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(rejected.error_code(), "path_not_permitted", "{path}");
+    }
+    assert_eq!(app.count_rows("inbox_pings").await, 1);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn an_app_fetches_only_the_pings_its_grant_may_read() {
+    let app = TestApp::new().await;
+    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    for path in [
+        "/pub/test.app/a",
+        "/pub/other.app/b",
+        "/priv/test.app/c",
+        "/pub/test.app_evil/d",
+    ] {
+        send_ok(
+            &app,
+            &sender_token,
+            &json!({ "path": path, "recipient": recipient.identity() }),
+        )
+        .await;
+    }
+    let scoped = app
+        .grant_session_with(
+            &recipient.root,
+            vec![
+                Capability::read("/pub/test.app/").unwrap(),
+                Capability::read("/priv/test.app/c").unwrap(),
+                Capability::write("/pub/other.app/").unwrap(),
+            ],
+        )
+        .await;
+
+    let fetched = app.fetch(&scoped, "").await;
+
+    let paths: Vec<&str> = fetched.body["pings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ping| ping["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["/pub/test.app/a", "/priv/test.app/c"]);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn an_app_can_only_acknowledge_pings_its_grant_may_write() {
+    let app = TestApp::new().await;
+    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender_token, &ping(&recipient, "a", "x")).await;
+    let pending = app.pending(&recipient).await;
+    let read_only = app
+        .grant_session_with(
+            &recipient.root,
+            vec![Capability::read("/pub/test.app/").unwrap()],
+        )
+        .await;
+    let read_write = app
+        .grant_session_with(
+            &recipient.root,
+            vec![Capability::read_write("/pub/test.app/").unwrap()],
+        )
+        .await;
+
+    let ignored = app.acknowledge(&read_only, &pending).await;
+    assert_eq!(ignored.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        app.pending(&recipient).await.len(),
+        1,
+        "read-only can't drop it"
+    );
+
+    app.acknowledge(&read_write, &pending).await;
+    assert!(app.pending(&recipient).await.is_empty());
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn long_polls_are_limited_per_app() {
+    let app = Arc::new(TestApp::new().await);
+    let recipient = Arc::new(app.sign_up_recipient().await);
+    let other_app = app.grant_session(&recipient.root).await;
+    let polls: Vec<_> = (0..4)
+        .map(|_| {
+            let app = Arc::clone(&app);
+            let recipient = Arc::clone(&recipient);
+            tokio::spawn(async move { app.fetch(&recipient.grant_token, "?wait=20").await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let other = tokio::spawn({
+        let app = Arc::clone(&app);
+        async move { app.fetch(&other_app, "?wait=1").await }
+    });
+
+    let other = other.await.unwrap();
+    assert_eq!(
+        other.status,
+        StatusCode::OK,
+        "another app has its own limit"
+    );
+    app.shutdown.cancel();
+    for poll in polls {
+        poll.await.unwrap();
+    }
 }

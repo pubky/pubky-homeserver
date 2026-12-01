@@ -183,14 +183,21 @@ impl TestApp {
         TestRecipient { root, grant_token }
     }
 
-    /// Creates a grant session for an existing user and returns its bearer.
+    /// Creates a root grant session for an existing user and returns its bearer.
     pub async fn grant_session(&self, root: &Keypair) -> String {
+        self.grant_session_with(root, vec![Capability::root()])
+            .await
+    }
+
+    /// Creates a grant session with `caps` for an existing user, as an app
+    /// with those capabilities would, and returns its bearer.
+    pub async fn grant_session_with(&self, root: &Keypair, caps: Vec<Capability>) -> String {
         let client = Keypair::random();
         let now = now_unix();
         let grant = GrantClaims {
             iss: root.public_key(),
             client_id: ClientId::new("inbox.test").unwrap(),
-            caps: vec![Capability::root()],
+            caps,
             cnf: client.public_key(),
             jti: GrantId::generate(),
             iat: now - 60,
@@ -253,7 +260,7 @@ impl TestApp {
             .map(|ping| {
                 json!({
                     "sender": ping["sender"],
-                    "slot": ping["slot"],
+                    "path": ping["path"],
                     "revision": ping["revision"],
                 })
             })
@@ -297,20 +304,29 @@ pub(super) struct TestSender {
 }
 
 impl TestSender {
-    /// A grant issued a minute ago that expires in an hour.
+    /// A root grant issued a minute ago that expires in an hour.
     pub fn new() -> Self {
+        Self::with_capabilities(vec![Capability::root()])
+    }
+
+    /// A grant with `caps` issued a minute ago that expires in an hour.
+    pub fn with_capabilities(caps: Vec<Capability>) -> Self {
         let now = now_unix();
-        Self::valid_between(now - 60, now + 3600)
+        Self::sign(caps, now - 60, now + 3600)
     }
 
     pub fn valid_between(issued_at: u64, expires_at: u64) -> Self {
+        Self::sign(vec![Capability::root()], issued_at, expires_at)
+    }
+
+    fn sign(caps: Vec<Capability>, issued_at: u64, expires_at: u64) -> Self {
         let root = Keypair::random();
         let client = Keypair::random();
         let id = GrantId::generate();
         let claims = GrantClaims {
             iss: root.public_key(),
             client_id: ClientId::new("sender.test").unwrap(),
-            caps: vec![],
+            caps,
             cnf: client.public_key(),
             jti: id.clone(),
             iat: issued_at,
@@ -356,7 +372,14 @@ pub(super) fn session_data(homeserver: &PublicKey) -> Value {
     json!({ "type": "pubky-inbox-session-v1", "audience": homeserver.z32() })
 }
 
-/// A ping to `recipient` in `slot`.
-pub(super) fn ping(recipient: &TestRecipient, slot: &str, payload: &str) -> Value {
-    json!({ "slot": slot, "recipient": recipient.identity(), "payload": payload })
+/// The app directory the tests' pings belong to.
+pub(super) const APP_DIRECTORY: &str = "/pub/test.app/";
+
+/// A ping to `recipient` at `name` in [`APP_DIRECTORY`].
+pub(super) fn ping(recipient: &TestRecipient, name: &str, payload: &str) -> Value {
+    json!({
+        "path": format!("{APP_DIRECTORY}{name}"),
+        "recipient": recipient.identity(),
+        "payload": payload,
+    })
 }

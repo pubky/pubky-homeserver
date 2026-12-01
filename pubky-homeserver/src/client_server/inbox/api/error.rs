@@ -71,11 +71,19 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn invalid_slot() -> Self {
+    pub(crate) const fn invalid_path() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
-            "invalid_slot",
-            "The slot must be 1 to 64 characters from the Base64url alphabet.",
+            "invalid_path",
+            "The path must be a canonical file path under /pub/ or /priv/ of at most 255 bytes.",
+        )
+    }
+
+    pub(crate) const fn path_not_permitted() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "path_not_permitted",
+            "The session's capabilities don't allow writing to this path.",
         )
     }
 
@@ -83,7 +91,7 @@ impl ApiError {
         Self::new(
             StatusCode::BAD_REQUEST,
             "invalid_payload",
-            "The payload must be a non-empty string without NUL characters.",
+            "The payload, if present, must be a non-empty string without NUL characters.",
         )
     }
 

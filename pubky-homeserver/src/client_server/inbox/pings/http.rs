@@ -14,7 +14,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use pubky_common::crypto::PublicKey;
+use pubky_common::{capabilities::Action, crypto::PublicKey};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -27,11 +27,11 @@ use super::{
         ACK_BATCH_MAX_ENTRIES, ACK_BODY_MAX_BYTES, FETCH_LIMIT_MAX, MAX_WAIT_SECONDS,
         SEND_BODY_MAX_BYTES, SEND_QUEUE_RETRY_AFTER,
     },
-    ping_repository,
     send_queue::NoSendTurn,
     service,
     types::{
-        Acknowledgment, InvalidPingPayload, PendingPing, PingPayload, PingSlot, PingSubmission,
+        Acknowledgment, InvalidPingPayload, PathScope, PendingPing, PingPath, PingPayload,
+        PingSubmission,
     },
     Pings,
 };
@@ -110,17 +110,19 @@ fn recipient_session(session: Option<AuthSession>) -> Result<GrantSession, ApiEr
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendPingRequest {
-    slot: String,
+    /// Where the ping belongs in the recipient's namespace.
+    path: String,
     recipient: String,
-    /// Opaque string in an encoding the application chooses.
-    payload: String,
+    /// Opaque string in an encoding the application chooses. Optional: the
+    /// path alone can say what's new.
+    payload: Option<String>,
     /// Seconds until the ping expires. Defaults to the configured default TTL
     /// and is capped at the configured maximum.
     ttl_seconds: Option<i64>,
 }
 
 /// Identical for creation and replacement, so the sender can't tell whether
-/// the recipient acknowledged an earlier ping in the same slot.
+/// the recipient acknowledged an earlier ping at the same path.
 #[derive(Serialize)]
 struct SendPingResponse {
     accepted_at: String,
@@ -134,13 +136,20 @@ async fn send_ping(
     ApiJson(request): ApiJson<SendPingRequest>,
 ) -> Result<Json<SendPingResponse>, ApiError> {
     let pings = &routes.pings;
-    let slot = PingSlot::parse(&request.slot).map_err(|_| ApiError::invalid_slot())?;
+    let path = PingPath::parse(&request.path).map_err(|_| ApiError::invalid_path())?;
     let recipient =
         PublicKey::try_from_z32(&request.recipient).map_err(|_| ApiError::invalid_recipient())?;
-    let payload = PingPayload::new(request.payload).map_err(|error| match error {
-        InvalidPingPayload::Empty | InvalidPingPayload::ContainsNul => ApiError::invalid_payload(),
-        InvalidPingPayload::TooLarge => ApiError::payload_too_large(),
-    })?;
+    let payload =
+        request
+            .payload
+            .map(PingPayload::new)
+            .transpose()
+            .map_err(|error| match error {
+                InvalidPingPayload::Empty | InvalidPingPayload::ContainsNul => {
+                    ApiError::invalid_payload()
+                }
+                InvalidPingPayload::TooLarge => ApiError::payload_too_large(),
+            })?;
     let ttl_seconds = pings
         .ttl_policy
         .resolve(request.ttl_seconds)
@@ -152,15 +161,16 @@ async fn send_ping(
         // switches networks escapes a full one at once.
         sender_origin: pings.ip_hash_pepper.hash_client_ip(client_ip),
         recipient,
-        slot,
+        path,
         payload,
         ttl_seconds,
     };
-    let accepted = service::send_ping(pings, &ping)
+    let accepted = service::send_ping(pings, &sender.capabilities, &ping)
         .await
         .map_err(|error| match error {
             SendError::IdentityRateLimited(limited) => ApiError::rate_limited(limited.retry_after),
             SendError::OriginRateLimited(limited) => ApiError::ip_rate_limited(limited.retry_after),
+            SendError::PathNotPermitted => ApiError::path_not_permitted(),
             SendError::NoInbox => ApiError::inbox_not_found(),
             SendError::CapacityExceeded(limit) => capacity_error_response(limit),
             SendError::NoTurn(NoSendTurn::QueueFull) => {
@@ -213,19 +223,19 @@ struct ReceiveResponse {
 #[derive(Serialize)]
 struct PingResponse {
     sender: String,
-    slot: String,
+    path: String,
     revision: String,
     received_at: String,
     expires_at: String,
-    /// The payload exactly as the sender submitted it.
-    payload: String,
+    /// The payload exactly as the sender submitted it, or `null` without one.
+    payload: Option<String>,
 }
 
 impl From<PendingPing> for PingResponse {
     fn from(ping: PendingPing) -> Self {
         Self {
             sender: ping.sender,
-            slot: ping.slot,
+            path: ping.path,
             revision: ping.revision.to_string(),
             received_at: format_timestamp(ping.received_at),
             expires_at: format_timestamp(ping.expires_at),
@@ -234,7 +244,8 @@ impl From<PendingPing> for PingResponse {
     }
 }
 
-/// Disabled users can still fetch their pings.
+/// Returns only pings whose paths the session may read. Disabled users can
+/// still fetch their pings.
 async fn receive_pings(
     State(routes): State<PingRoutes>,
     session: Option<AuthSession>,
@@ -250,6 +261,8 @@ async fn receive_pings(
     let pending = service::receive_pings(
         &routes.pings,
         &session.user_key,
+        &session.grant_id,
+        &PathScope::of(&session.capabilities, Action::Read),
         limit,
         Duration::from_secs(wait_seconds.into()),
         &routes.shutdown,
@@ -289,13 +302,14 @@ struct AcknowledgeRequest {
 #[serde(deny_unknown_fields)]
 struct AcknowledgmentRequest {
     sender: String,
-    slot: String,
+    path: String,
     revision: String,
 }
 
-/// Always `204`: entries that match no pending ping are ignored without
-/// revealing whether they exist. Disabled users can acknowledge too: like
-/// deleting their files, it only removes data.
+/// Always `204`: entries that match no pending ping, or whose path the
+/// session may not write, are ignored without revealing whether they exist.
+/// Disabled users can acknowledge too: like deleting their files, it only
+/// removes data.
 async fn acknowledge_pings(
     State(routes): State<PingRoutes>,
     session: Option<AuthSession>,
@@ -311,23 +325,20 @@ async fn acknowledge_pings(
         .map(parse_acknowledgment)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let removed = ping_repository::delete_acknowledged_pings(
-        &routes.pings.db,
+    service::acknowledge_pings(
+        &routes.pings,
         &session.user_key,
+        &session.capabilities,
         &acknowledgments,
     )
     .await?;
-    routes
-        .pings
-        .metrics
-        .record_acknowledgment(acknowledgments.len() as u64, removed);
     Ok(StatusCode::NO_CONTENT)
 }
 
 fn parse_acknowledgment(entry: &AcknowledgmentRequest) -> Result<Acknowledgment, ApiError> {
     Ok(Acknowledgment {
         sender: PublicKey::try_from_z32(&entry.sender).map_err(|_| ApiError::invalid_request())?,
-        slot: PingSlot::parse(&entry.slot).map_err(|_| ApiError::invalid_slot())?,
+        path: PingPath::parse(&entry.path).map_err(|_| ApiError::invalid_path())?,
         revision: Uuid::parse_str(&entry.revision).map_err(|_| ApiError::invalid_request())?,
     })
 }

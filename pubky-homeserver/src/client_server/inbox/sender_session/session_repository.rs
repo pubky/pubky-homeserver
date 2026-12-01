@@ -1,6 +1,6 @@
 //! Sender session storage.
 
-use pubky_common::crypto::PublicKey;
+use pubky_common::{capabilities::Capabilities, crypto::PublicKey};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
@@ -31,13 +31,24 @@ pub(crate) enum SessionLookup {
     Unknown,
 }
 
-/// The identity behind an active session, and the latest the session can end.
+/// The identity behind an active session, what it may send to, and the latest
+/// the session can end.
 pub(crate) struct ActiveSession {
     pub identity: PublicKey,
+    pub capabilities: Capabilities,
     pub lifetime_expires_at: OffsetDateTime,
 }
 
-/// Creates a session for `identity`, created from the client IP with
+/// What a sender session takes from the verified grant it was exchanged for.
+pub(crate) struct SessionGrant {
+    /// The grant's issuer, who sends with the session.
+    pub identity: PublicKey,
+    /// The grant's capabilities. They decide which paths the session sends to.
+    pub capabilities: Capabilities,
+    pub expires_at: OffsetDateTime,
+}
+
+/// Creates a session for the grant's identity, created from the client IP with
 /// `client_ip_hashes`, which are stored for spam analysis. It lasts until
 /// `min(database now + lifetime, grant expiry)`, unless it's unused for
 /// [`SESSION_IDLE_TIMEOUT_SECONDS`] first. Deletes the identity's oldest
@@ -48,12 +59,11 @@ pub(crate) struct ActiveSession {
 /// created or deleted.
 pub(crate) async fn create_session(
     db: &PgPool,
-    identity: &PublicKey,
+    grant: &SessionGrant,
     client_ip_hashes: &ClientIpHashes,
-    grant_expires_at: OffsetDateTime,
     session_lifetime_seconds: u32,
 ) -> Result<IssuedSession, SessionCreationError> {
-    let identity = identity.z32();
+    let identity = grant.identity.z32();
     let token = SessionToken::generate();
     let mut transaction = db.begin().await?;
     // Concurrent creations for one identity would otherwise each keep the
@@ -68,11 +78,12 @@ pub(crate) async fn create_session(
          )
          INSERT INTO inbox_sender_sessions (identity, token_hash, client_ip_hash,
                                             client_ip_site_hash, created_at,
-                                            lifetime_expires_at, expires_at, grant_expires_at)
+                                            lifetime_expires_at, expires_at, grant_expires_at,
+                                            capabilities)
          SELECT $1, $2, $3, $7, now(),
                 lifetime.expires_at,
                 least(lifetime.expires_at, now() + make_interval(secs => $6)),
-                $5
+                $5, $8
          FROM lifetime
          WHERE now() < $5
          RETURNING lifetime_expires_at",
@@ -81,9 +92,10 @@ pub(crate) async fn create_session(
     .bind(token.hash().as_bytes())
     .bind(client_ip_hashes.network.as_bytes().as_slice())
     .bind(f64::from(session_lifetime_seconds))
-    .bind(grant_expires_at)
+    .bind(grant.expires_at)
     .bind(f64::from(SESSION_IDLE_TIMEOUT_SECONDS))
     .bind(client_ip_hashes.site.as_bytes().as_slice())
+    .bind(grant.capabilities.to_string())
     .fetch_optional(&mut *transaction)
     .await?;
     let lifetime_expires_at = lifetime_expires_at.ok_or(SessionCreationError::GrantExpired)?;
@@ -132,7 +144,7 @@ pub(crate) async fn find_session_and_extend_idle_expiry(
                AND expires_at < least(lifetime_expires_at, now() + make_interval(secs => $2))
                                 - make_interval(secs => $3)
          )
-         SELECT identity, lifetime_expires_at, expires_at > now() AS is_active
+         SELECT identity, capabilities, lifetime_expires_at, expires_at > now() AS is_active
          FROM inbox_sender_sessions WHERE token_hash = $1",
     )
     .bind(token_hash.as_bytes())
@@ -149,8 +161,13 @@ pub(crate) async fn find_session_and_extend_idle_expiry(
     }
     let identity = PublicKey::try_from_z32(&row.identity)
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let capabilities: Capabilities = row
+        .capabilities
+        .parse()
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
     Ok(SessionLookup::Active(Box::new(ActiveSession {
         identity,
+        capabilities,
         lifetime_expires_at: row.lifetime_expires_at,
     })))
 }
@@ -159,6 +176,7 @@ pub(crate) async fn find_session_and_extend_idle_expiry(
 #[derive(sqlx::FromRow)]
 struct SessionRow {
     identity: String,
+    capabilities: String,
     lifetime_expires_at: OffsetDateTime,
     is_active: bool,
 }
@@ -190,6 +208,14 @@ mod tests {
         Keypair::random().public_key()
     }
 
+    fn grant(identity: &PublicKey, expires_at: OffsetDateTime) -> SessionGrant {
+        SessionGrant {
+            identity: identity.clone(),
+            capabilities: Capabilities::default(),
+            expires_at,
+        }
+    }
+
     fn client_ip_hashes() -> ClientIpHashes {
         IpHashPepper::new([7; 32]).hash_client_ip("203.0.113.7".parse().unwrap())
     }
@@ -209,9 +235,8 @@ mod tests {
 
         let session = create_session(
             &db,
-            &random_identity(),
+            &grant(&random_identity(), grant_expires_at),
             &client_ip_hashes(),
-            grant_expires_at,
             86_400,
         )
         .await
@@ -231,9 +256,8 @@ mod tests {
         let grant_expires_at = OffsetDateTime::now_utc() + Duration::days(400);
         let session = create_session(
             db,
-            &random_identity(),
+            &grant(&random_identity(), grant_expires_at),
             &client_ip_hashes(),
-            grant_expires_at,
             YEAR_SECONDS,
         )
         .await
@@ -377,9 +401,8 @@ mod tests {
                 tokio::spawn(async move {
                     create_session(
                         &db,
-                        &identity,
+                        &grant(&identity, grant_expires_at),
                         &client_ip_hashes(),
-                        grant_expires_at,
                         86_400,
                     )
                     .await
@@ -404,9 +427,8 @@ mod tests {
 
         let result = create_session(
             &db,
-            &random_identity(),
+            &grant(&random_identity(), grant_expires_at),
             &client_ip_hashes(),
-            grant_expires_at,
             86_400,
         )
         .await;

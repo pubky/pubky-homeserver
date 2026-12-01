@@ -1,7 +1,7 @@
 //! How many pings can be pending at once.
 //!
 //! Only creating a ping counts against the limits. Replacing the pending ping
-//! in a slot doesn't, so it succeeds even when an inbox is full.
+//! at a path doesn't, so it succeeds even when an inbox is full.
 //!
 //! The limits count the pending rows themselves, not separate counters.
 //! Acknowledgment, expiry, and cleanup therefore free capacity without any

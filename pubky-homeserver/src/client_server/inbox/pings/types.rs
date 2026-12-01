@@ -1,48 +1,100 @@
 //! Validated ping values and stored ping records.
 
+use pubky_common::{
+    capabilities::{Action, Capabilities},
+    crypto::PublicKey,
+    StoragePath,
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::limits::{PAYLOAD_MAX_BYTES, SLOT_MAX_CHARS};
-use pubky_common::crypto::PublicKey;
+use super::limits::{PATH_MAX_BYTES, PAYLOAD_MAX_BYTES};
+use crate::{
+    client_server::inbox::client_ip_hash::ClientIpHashes,
+    constants::{PRIVATE_ROOT, PUBLIC_ROOT},
+    persistence::sql::like_pattern::starts_with_pattern,
+};
 
-use crate::client_server::inbox::client_ip_hash::ClientIpHashes;
-
-/// A client-chosen slot: 1 to 64 characters from the unpadded Base64url
-/// alphabet. Each `(sender, recipient, slot)` holds at most one pending ping,
-/// so a newer ping in the same slot replaces it. Slots are opaque and compared
-/// exactly.
+/// Where a ping belongs in the recipient's storage namespace: a canonical file
+/// path under `/pub/` or `/priv/` of at most [`PATH_MAX_BYTES`] bytes, for
+/// example `/pub/example.com/inbox/chat`.
+///
+/// No file exists at the path. It only scopes the ping: sending needs write
+/// capability on it, fetching read capability, and acknowledging write
+/// capability, as for a file at that path. Each `(sender, recipient, path)`
+/// holds at most one pending ping, so a newer ping at the same path replaces
+/// it. Only canonical paths are accepted, so equal paths are equal strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PingSlot(String);
+pub(crate) struct PingPath(StoragePath);
 
 #[derive(Debug, thiserror::Error)]
-#[error("invalid slot")]
-pub(crate) struct InvalidPingSlot;
+#[error("invalid ping path")]
+pub(crate) struct InvalidPingPath;
 
-impl PingSlot {
-    pub(crate) fn parse(value: &str) -> Result<Self, InvalidPingSlot> {
-        let has_valid_length = (1..=SLOT_MAX_CHARS).contains(&value.len());
-        let has_valid_alphabet = value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-        if !has_valid_length || !has_valid_alphabet {
-            return Err(InvalidPingSlot);
+impl PingPath {
+    pub(crate) fn parse(value: &str) -> Result<Self, InvalidPingPath> {
+        let path = StoragePath::new(value).map_err(|_| InvalidPingPath)?;
+        let is_under_a_storage_root =
+            value.starts_with(PUBLIC_ROOT) || value.starts_with(PRIVATE_ROOT);
+        if !is_under_a_storage_root || !path.is_file() || value.len() > PATH_MAX_BYTES {
+            return Err(InvalidPingPath);
         }
-        Ok(Self(value.to_owned()))
+        Ok(Self(path))
     }
 
     pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub(crate) fn as_storage_path(&self) -> &StoragePath {
         &self.0
     }
 }
 
+/// The paths a session's capabilities cover for one action, in the form the
+/// database filters pings by. It covers what
+/// [`Capabilities::permits`] covers: a directory scope covers every path
+/// inside it, and a file scope only itself.
+#[derive(Debug, Default)]
+pub(crate) struct PathScope {
+    /// `LIKE` patterns of the directory scopes, with `\`, `_`, and `%`
+    /// escaped so they match literally.
+    pub directory_patterns: Vec<String>,
+    /// The file scopes, matched exactly.
+    pub files: Vec<String>,
+}
+
+impl PathScope {
+    pub(crate) fn of(capabilities: &Capabilities, action: Action) -> Self {
+        let mut scope = Self::default();
+        for capability in capabilities.iter() {
+            if !capability.actions().contains(&action) {
+                continue;
+            }
+            let path = capability.scope().as_str();
+            if capability.scope().is_directory() {
+                scope.directory_patterns.push(starts_with_pattern(path));
+            } else {
+                scope.files.push(path.to_owned());
+            }
+        }
+        scope
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.directory_patterns.is_empty() && self.files.is_empty()
+    }
+}
+
 /// An opaque string of 1 to [`PAYLOAD_MAX_BYTES`] UTF-8 bytes, stored and
-/// delivered unchanged. The application chooses its encoding; the service never
-/// interprets it.
+/// delivered unchanged. The application chooses its encoding; the homeserver
+/// never interprets it. A ping can also have no payload; the path alone then
+/// says what's new.
 pub(crate) struct PingPayload(String);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InvalidPingPayload {
+    /// An empty payload would be ambiguous with no payload.
     #[error("payload is empty")]
     Empty,
     /// Postgres text can't store the NUL character.
@@ -78,8 +130,8 @@ pub(crate) struct PingSubmission {
     /// limits; a replacement keeps the origin of the ping it replaces.
     pub sender_origin: ClientIpHashes,
     pub recipient: PublicKey,
-    pub slot: PingSlot,
-    pub payload: PingPayload,
+    pub path: PingPath,
+    pub payload: Option<PingPayload>,
     pub ttl_seconds: u32,
 }
 
@@ -94,17 +146,17 @@ pub(crate) struct AcceptedPing {
 pub(crate) struct PendingPing {
     #[sqlx(rename = "sender_pubky")]
     pub sender: String,
-    pub slot: String,
+    pub path: String,
     pub revision: Uuid,
     pub received_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
-    pub payload: String,
+    pub payload: Option<String>,
 }
 
 /// Identifies one version of a ping the recipient has taken responsibility for.
 pub(crate) struct Acknowledgment {
     pub sender: PublicKey,
-    pub slot: PingSlot,
+    pub path: PingPath,
     pub revision: Uuid,
 }
 
@@ -113,17 +165,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slot_accepts_base64url_up_to_64_characters() {
-        assert!(PingSlot::parse("a").is_ok());
-        assert!(PingSlot::parse("Az09-_").is_ok());
-        assert!(PingSlot::parse(&"k".repeat(64)).is_ok());
+    fn a_path_is_a_canonical_file_path_under_pub_or_priv() {
+        for path in [
+            "/pub/example.com/inbox/chat",
+            "/priv/example.com/x",
+            "/pub/é/a b",
+        ] {
+            assert!(PingPath::parse(path).is_ok(), "{path:?}");
+        }
+        let longest = format!("/pub/{}", "k".repeat(PATH_MAX_BYTES - 5));
+        assert!(PingPath::parse(&longest).is_ok());
     }
 
     #[test]
-    fn slot_rejects_empty_long_or_foreign_characters() {
-        for slot in ["", &"k".repeat(65), "a=", "a+b", "a/b", "a b", "é"] {
-            assert!(PingSlot::parse(slot).is_err(), "{slot:?}");
+    fn other_paths_are_rejected() {
+        let too_long = format!("/pub/{}", "k".repeat(PATH_MAX_BYTES - 4));
+        for path in [
+            "",
+            "pub/example.com/x",
+            "/pub/example.com/",
+            "/pub//example.com/x",
+            "/pub/./x",
+            "/pub/a/../x",
+            "/other/x",
+            "/",
+            &too_long,
+        ] {
+            assert!(PingPath::parse(path).is_err(), "{path:?}");
         }
+    }
+
+    #[test]
+    fn a_scope_covers_what_the_capabilities_permit() {
+        let capabilities: Capabilities = "/pub/a_b%/:rw,/priv/file:r,/pub/w/:w".parse().unwrap();
+
+        let read = PathScope::of(&capabilities, Action::Read);
+        assert_eq!(read.directory_patterns, ["/pub/a\\_b\\%/%"]);
+        assert_eq!(read.files, ["/priv/file"]);
+        let write = PathScope::of(&capabilities, Action::Write);
+        assert_eq!(write.directory_patterns, ["/pub/a\\_b\\%/%", "/pub/w/%"]);
+        assert!(write.files.is_empty());
+        assert!(PathScope::of(&Capabilities::default(), Action::Read).is_empty());
     }
 
     #[test]

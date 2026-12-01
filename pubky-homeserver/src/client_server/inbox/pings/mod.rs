@@ -3,12 +3,13 @@
 //!
 //! # Send
 //!
-//! A send first takes a token from the send rates per identity and per origin
-//! IP, then checks that the recipient is an enabled user here, then waits for
+//! A send first checks that the sender's capabilities allow writing to the
+//! ping's path, then takes a token from the send rates per identity and per
+//! origin IP, then checks that the recipient is an enabled user here, then waits for
 //! its turn in memory: one send at a time per sender and per recipient, and at
 //! most half the connection pool for all sends together. Then one transaction
 //! takes the sender's and the recipient's advisory locks, counts the pending
-//! pings the limits apply to, creates or replaces the ping in its slot, and
+//! pings the limits apply to, creates or replaces the ping at its path, and
 //! notifies the recipient. PostgreSQL delivers the notification only on
 //! commit, so a woken fetch always finds the ping.
 //!
@@ -16,7 +17,11 @@
 //!
 //! - **The sender comes only from the sender session.** Request bodies reject
 //!   unknown fields, including `sender`.
-//! - **The database resolves concurrent sends to one slot.** The unique
+//! - **A ping's path scopes it like a file at that path.** Sending needs write
+//!   capability on it, fetching read capability, and acknowledging write
+//!   capability, so one app can neither read, inject, nor drop another app's
+//!   pings. Acknowledgments outside the scope are ignored like unknown ones.
+//! - **The database resolves concurrent sends to one path.** The unique
 //!   constraint and `ON CONFLICT` leave exactly one pending ping.
 //! - **Creation and replacement look the same to the sender**, so it can't
 //!   tell whether the recipient acknowledged an earlier ping.
@@ -24,7 +29,7 @@
 //!   and the wait still wakes the request.
 //! - **Notifications are only hints.** A woken fetch reads the database, and a
 //!   recheck every few seconds covers lost notifications. Notifications carry
-//!   the recipient's identity, never ciphertext or slots.
+//!   the recipient's identity, never ciphertext or paths.
 //! - **No connection is held while waiting.**
 //! - **A session is checked again before pings are returned**, so a session
 //!   signed out or revoked during a wait gets `401` and no pings.
