@@ -8,6 +8,8 @@
  * @returns {Promise<string>} The signup token.
  */
 import type { PubkyError } from "../index.js";
+import type { RequestListener } from "node:http";
+import type { AddressInfo } from "node:net";
 import type { Test } from "tape";
 
 export type PubkyErrorInstance = Error & PubkyError;
@@ -75,6 +77,22 @@ export function assertPubkyError(
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export const IS_BROWSER = typeof window !== "undefined";
+
+/**
+ * Serve `handler` on a random local port until the test ends, and return its base URL.
+ * Node only: skip tests that use it when `IS_BROWSER`.
+ */
+export async function serve(t: Test, handler: RequestListener): Promise<string> {
+  const server = process.getBuiltinModule("node:http").createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  t.teardown(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return `http://localhost:${(server.address() as AddressInfo).port}`;
 }
 
 export function mockStreamingResponse(

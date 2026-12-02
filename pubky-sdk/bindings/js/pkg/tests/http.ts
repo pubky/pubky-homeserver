@@ -1,7 +1,7 @@
 import test from "tape";
 import { Client, Keypair } from "../index.js";
 import type { PubkyError } from "../index.js";
-import { hasNetwork } from "./utils.js";
+import { hasNetwork, IS_BROWSER, serve } from "./utils.js";
 
 function isLikelyNetworkFetchError(error: unknown): error is Error & PubkyError {
   if (error instanceof TypeError && /fetch failed/i.test(error.message)) {
@@ -339,5 +339,41 @@ test("fetch respects credential overrides", async (t) => {
     globalThis.fetch = originalFetch;
   }
 
+  t.end();
+});
+
+// fetch-cookie adds cookies to, and resends on redirects, whatever headers it finds in
+// `init`, so the caller's headers must reach it on a `Request`.
+test("Client.fetch keeps the caller's headers cookie-free", { skip: IS_BROWSER }, async (t) => {
+  let sentCookie: string | undefined;
+  const server = await serve(t, (request, response) => {
+    sentCookie = request.headers.cookie;
+    // Scope the cookie so the shared jar does not send it to other tests' localhost servers.
+    response.setHeader("set-cookie", "session=secret; Path=/cookies");
+    response.end();
+  });
+
+  const client = Client.testnet();
+  const headers = new Headers({ "x-caller": "value" });
+  // The first call stores the cookie; the second would add it to the shared headers.
+  for (let i = 0; i < 2; i++) await client.fetch(`${server}/cookies`, { headers });
+  t.ok(sentCookie?.includes("session=secret"), "the server receives its own cookie");
+  t.notOk(headers.has("cookie"), "the caller's headers stay cookie-free");
+  t.end();
+});
+
+test("Client.fetch does not forward authorization on a redirect", { skip: IS_BROWSER }, async (t) => {
+  const received: (string | undefined)[] = [];
+  const other = await serve(t, (request, response) => {
+    received.push(request.headers.authorization);
+    response.end();
+  });
+  const server = await serve(t, (_request, response) => {
+    response.writeHead(307, { location: other });
+    response.end();
+  });
+
+  await Client.testnet().fetch(server, { headers: { authorization: "Bearer secret" } });
+  t.deepEqual(received, [undefined], "the redirect target does not receive it");
   t.end();
 });

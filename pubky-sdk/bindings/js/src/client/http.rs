@@ -4,7 +4,9 @@ use js_sys::{JsString, Object, Promise, Reflect};
 use url::Url;
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Headers, RequestCredentials, RequestInit, Response, ServiceWorkerGlobalScope};
+use web_sys::{
+    Headers, Request, RequestCredentials, RequestInit, Response, ServiceWorkerGlobalScope,
+};
 
 use super::constructor::Client;
 use crate::js_error::{JsResult, PubkyError, PubkyErrorName};
@@ -101,8 +103,12 @@ impl Client {
             req_init.set_credentials(RequestCredentials::Include);
         }
 
-        // 5) Dispatch using the proper global (SW or Window)
-        let promise = js_fetch(url.as_str(), &req_init);
+        // 5) Build the Request *after* headers/credentials are set
+        let js_req = Request::new_with_str_and_init(url.as_str(), &req_init)
+            .map_err(|_| JsValue::from_str("invalid RequestInit"))?;
+
+        // 6) Dispatch using the proper global (SW or Window)
+        let promise = js_fetch(&js_req);
         let value = JsFuture::from(promise).await.map_err(map_fetch_error)?;
         value.dyn_into::<Response>().map_err(PubkyError::from)
     }
@@ -139,24 +145,29 @@ extern "C" {
     pub type RequestInitArg;
 
     #[wasm_bindgen(js_name = fetch)]
-    fn fetch_with_str_and_init(input: &str, init: &RequestInit) -> Promise;
+    fn fetch_with_request_and_init(input: &web_sys::Request, init: &RequestInit) -> Promise;
 }
 
-/// Fetch `url` with `init` through the proper global (SW or Window).
+pub(crate) fn js_fetch(req: &web_sys::Request) -> Promise {
+    js_fetch_with_init(req, &RequestInit::new())
+}
+
+/// Like [`js_fetch`], with `init` applied on top of `req`.
 ///
-/// This takes a URL and init rather than a `Request` on purpose: Node holds the signals
-/// behind a `Request` weakly once `fetch` resolves, so a deadline signal on one can be
-/// collected and never fire while the body is read.
-pub(crate) fn js_fetch(url: &str, init: &RequestInit) -> Promise {
+/// Pass a deadline signal here rather than on `req`: Node holds the signals behind a
+/// `Request` weakly once `fetch` resolves, so the deadline could be collected and never
+/// fire while the body is read. Keep headers and body on `req`: in Node, `fetch-cookie`
+/// adds cookies to the headers in `init` and resends `init` when it follows a redirect.
+pub(crate) fn js_fetch_with_init(req: &web_sys::Request, init: &RequestInit) -> Promise {
     let global = js_sys::global();
     if let Ok(true) = js_sys::Reflect::has(&global, &JsValue::from_str("ServiceWorkerGlobalScope"))
     {
         global
             .unchecked_into::<ServiceWorkerGlobalScope>()
-            .fetch_with_str_and_init(url, init)
+            .fetch_with_request_and_init(req, init)
     } else {
         // Browser
-        fetch_with_str_and_init(url, init)
+        fetch_with_request_and_init(req, init)
     }
 }
 

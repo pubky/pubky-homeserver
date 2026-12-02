@@ -3,10 +3,12 @@ import { Client, Keypair, Pubky, PublicKey, type Path, type StorageLock } from "
 import {
   type Assert,
   type IsExact,
+  IS_BROWSER,
   assertPubkyError,
   createSignupToken,
   getStatusCode,
   mockStreamingResponse,
+  serve,
 } from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
@@ -324,6 +326,44 @@ for (const limit of [0, 16]) {
     } finally {
       response.restore();
     }
+    t.end();
+  });
+}
+
+for (const requestTimeout of [undefined, 30_000]) {
+  test(`putBlob does not forward its bearer on a redirect: requestTimeout ${requestTimeout}`, { skip: IS_BROWSER }, async (t) => {
+    const received: (string | undefined)[] = [];
+    const other = await serve(t, (request, response) => {
+      received.push(request.headers.authorization);
+      response.end();
+    });
+    let uploadAuthorization: string | undefined;
+    const server = await serve(t, (request, response) => {
+      uploadAuthorization = request.headers.authorization;
+      response.writeHead(307, { location: other });
+      response.end();
+    });
+
+    const client = new Client({ requestTimeout, pkarr: { relays: ["http://localhost:15411/"] } });
+    const signer = Pubky.withClient(client).signer(Keypair.random());
+    await signer.signup(HOMESERVER, await createSignupToken());
+    const session = await signer.signin("blob-redirect.test");
+
+    // Send the upload to the redirecting server, in the same shape the SDK called fetch.
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const method = input instanceof Request ? input.method : init?.method;
+      if (method !== "PUT") return originalFetch(input, init);
+      return originalFetch(
+        input instanceof Request ? new Request(server, { method, headers: input.headers }) : server,
+        init,
+      );
+    };
+    t.teardown(() => { globalThis.fetch = originalFetch; });
+    await session.storage.putBlob(PATH, new Blob(["contents"]));
+
+    t.ok(uploadAuthorization?.startsWith("Bearer "), "the upload carries the bearer");
+    t.deepEqual(received, [undefined], "the redirect target does not receive it");
     t.end();
   });
 }
