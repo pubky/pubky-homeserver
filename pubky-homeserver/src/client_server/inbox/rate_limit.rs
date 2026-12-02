@@ -31,6 +31,11 @@ use super::client_ip_hash::{ClientIpHash, ClientIpHashes, SITE_ALLOWANCE_MULTIPL
 /// bucket, so dropping it changes no decision; it only frees memory.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often full buckets are dropped at most when a new key finds the
+/// limiter at `max_keys`, so a flood of new keys can't make every request
+/// scan all buckets.
+const PRUNE_WHEN_FULL_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How many requests a key can make: `burst` at once, then one per
 /// `refill_interval`.
 #[derive(Clone, Copy, Debug)]
@@ -65,19 +70,32 @@ pub(crate) struct KeyedRateLimiter<K> {
 struct Inner<K> {
     policy: RateLimitPolicy,
     max_keys: usize,
+    buckets: Mutex<Buckets<K>>,
+}
+
+struct Buckets<K> {
     /// When each key's bucket is full again. Keys whose bucket is full are
     /// usually absent.
-    full_at: Mutex<HashMap<K, Instant>>,
+    full_at: HashMap<K, Instant>,
+    /// When a new key last found the limiter at `max_keys` and the full
+    /// buckets were dropped for it.
+    pruned_when_full_at: Option<Instant>,
 }
 
 impl<K: Eq + Hash + Clone + Send + 'static> KeyedRateLimiter<K> {
     /// Creates the limiter and drops full buckets every minute until
     /// `shutdown` is cancelled.
     ///
-    /// When `max_keys` buckets are tracked, requests from new keys are
-    /// rejected until buckets fill up again. Evicting a bucket instead would
-    /// let an attacker who floods the limiter with keys reset other keys'
-    /// limits.
+    /// When `max_keys` buckets that aren't full are tracked, requests from
+    /// new keys are rejected until buckets fill up again. Evicting such a
+    /// bucket instead would let an attacker who floods the limiter with keys
+    /// reset other keys' limits.
+    ///
+    /// A new key that finds the limiter at `max_keys` first drops the full
+    /// buckets, so at the limit a key takes up a place only while its bucket
+    /// refills: after one request, for one `refill_interval`. Where keys are
+    /// identities, an attacker gets them for free, and the shorter a key
+    /// holds its place, the more addresses it takes to fill the limiter.
     pub(crate) fn start(
         policy: RateLimitPolicy,
         max_keys: usize,
@@ -93,7 +111,10 @@ impl<K: Eq + Hash + Clone + Send + 'static> KeyedRateLimiter<K> {
             inner: Arc::new(Inner {
                 policy,
                 max_keys,
-                full_at: Mutex::new(HashMap::new()),
+                buckets: Mutex::new(Buckets {
+                    full_at: HashMap::new(),
+                    pruned_when_full_at: None,
+                }),
             }),
         }
     }
@@ -101,17 +122,23 @@ impl<K: Eq + Hash + Clone + Send + 'static> KeyedRateLimiter<K> {
     /// Takes a token from `key`'s bucket at `now`, or reports when the next
     /// one arrives.
     pub(crate) fn try_take(&self, key: &K, now: Instant) -> Result<(), RateLimited> {
-        let mut full_at = self.lock_buckets();
-        let full_at_after_taking = self.full_at_after_taking(&full_at, key, now)?;
-        full_at.insert(key.clone(), full_at_after_taking);
+        let mut buckets = self.lock_buckets();
+        let is_new_key_at_the_limit =
+            buckets.full_at.len() >= self.inner.max_keys && !buckets.full_at.contains_key(key);
+        if is_new_key_at_the_limit {
+            buckets.drop_full_buckets_if_due(now);
+        }
+        let full_at_after_taking = self.full_at_after_taking(&buckets.full_at, key, now)?;
+        buckets.full_at.insert(key.clone(), full_at_after_taking);
         Ok(())
     }
 
     /// Reports whether `key`'s bucket has a token at `now`, without taking it
     /// or creating a bucket.
     pub(crate) fn check(&self, key: &K, now: Instant) -> Result<(), RateLimited> {
-        let full_at = self.lock_buckets();
-        self.full_at_after_taking(&full_at, key, now).map(|_| ())
+        let buckets = self.lock_buckets();
+        self.full_at_after_taking(&buckets.full_at, key, now)
+            .map(|_| ())
     }
 
     /// When `key`'s bucket would be full again after taking a token at `now`,
@@ -153,7 +180,7 @@ impl<K: Eq + Hash + Clone + Send + 'static> KeyedRateLimiter<K> {
 
     /// Drops the buckets that are full at `now`.
     fn prune(&self, now: Instant) {
-        self.lock_buckets().retain(|_, full_at| *full_at > now);
+        self.lock_buckets().drop_full_buckets(now);
     }
 
     async fn prune_periodically(self, shutdown: CancellationToken) {
@@ -166,13 +193,31 @@ impl<K: Eq + Hash + Clone + Send + 'static> KeyedRateLimiter<K> {
         }
     }
 
-    fn lock_buckets(&self) -> MutexGuard<'_, HashMap<K, Instant>> {
+    fn lock_buckets(&self) -> MutexGuard<'_, Buckets<K>> {
         // A panic while holding the lock can't leave a bucket half-updated,
         // because each update is a single insert.
         self.inner
-            .full_at
+            .buckets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl<K: Eq + Hash> Buckets<K> {
+    fn drop_full_buckets(&mut self, now: Instant) {
+        self.full_at.retain(|_, full_at| *full_at > now);
+    }
+
+    /// Drops the full buckets, unless that was done for another new key
+    /// less than [`PRUNE_WHEN_FULL_INTERVAL`] ago.
+    fn drop_full_buckets_if_due(&mut self, now: Instant) {
+        let is_due = self.pruned_when_full_at.is_none_or(|pruned_at| {
+            now.saturating_duration_since(pruned_at) >= PRUNE_WHEN_FULL_INTERVAL
+        });
+        if is_due {
+            self.drop_full_buckets(now);
+            self.pruned_when_full_at = Some(now);
+        }
     }
 }
 
@@ -216,6 +261,17 @@ impl PerIpRateLimiter {
         // share.
         self.networks.try_take(&client_ip.network, now)?;
         self.sites.try_take(&client_ip.site, now)
+    }
+
+    /// Reports whether the client's network and site both have a token at
+    /// `now`, without taking one.
+    pub(crate) fn check(
+        &self,
+        client_ip: &ClientIpHashes,
+        now: Instant,
+    ) -> Result<(), RateLimited> {
+        self.sites.check(&client_ip.site, now)?;
+        self.networks.check(&client_ip.network, now)
     }
 }
 
@@ -330,5 +386,29 @@ mod tests {
 
         limiter.prune(start + REFILL);
         assert_eq!(limiter.try_take(&"b", start + REFILL), Ok(()));
+    }
+
+    #[test]
+    fn at_the_key_limit_a_new_key_takes_the_place_of_a_refilled_bucket() {
+        let limiter = limiter(2, 1);
+        let start = Instant::now();
+        limiter.try_take(&"a", start).unwrap();
+
+        // No periodic pruning ran: the new key drops a's full bucket itself.
+        assert_eq!(limiter.try_take(&"b", start + REFILL), Ok(()));
+    }
+
+    #[test]
+    fn at_the_key_limit_new_keys_drop_full_buckets_at_most_once_per_interval() {
+        let limiter = limiter(2, 1);
+        let start = Instant::now();
+        limiter.try_take(&"a", start).unwrap();
+        let before_a_is_full = start + REFILL - Duration::from_millis(1);
+        assert!(limiter.try_take(&"b", before_a_is_full).is_err());
+
+        // a's bucket is full now, but the buckets were just scanned for b.
+        assert!(limiter.try_take(&"b", start + REFILL).is_err());
+        let next_scan = before_a_is_full + PRUNE_WHEN_FULL_INTERVAL;
+        assert_eq!(limiter.try_take(&"b", next_scan), Ok(()));
     }
 }

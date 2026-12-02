@@ -225,11 +225,6 @@ enabled = true
 # proxy, configure drive.icann_client_identity, or every sender shares the
 # proxy's allowance.
 
-# Sender sign-ins one client network can make per day, and at once. Every
-# attempt counts, failed ones included.
-sign_ins_per_ip_per_day = 500
-sign_in_burst_per_ip = 50
-
 # Expiry of a ping whose sender sets no `ttl_seconds`, and the longest expiry a
 # sender can request. Both must be between 1 hour and 365 days. Longer expiries
 # give recipients' apps more time to come back online, but keep payloads and

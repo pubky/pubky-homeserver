@@ -13,10 +13,28 @@ pub(crate) const PAYLOAD_MAX_BYTES: usize = 512;
 /// Maximum length of a ping path, in UTF-8 bytes.
 pub(crate) const PATH_MAX_BYTES: usize = 255;
 
-/// Maximum HTTP body size of `POST /v1/pings`.
-pub(crate) const SEND_BODY_MAX_BYTES: usize = 8 * 1024;
+/// A ping proof is rejected once `now >= iat + MAX_PROOF_AGE_SECONDS`. Bounds
+/// how long a captured request can be sent again; see
+/// [`ping_proof`](super::ping_proof).
+pub(crate) const MAX_PROOF_AGE_SECONDS: u64 = 120;
 
-/// Maximum HTTP body size of `POST /v1/pings/ack`.
+/// How far a grant's or proof's `iat` may lie ahead of the host clock. Passed
+/// to the proof verifier; it never extends a grant's expiry.
+pub(crate) const MAX_FUTURE_CLOCK_SKEW_SECONDS: u64 = 30;
+
+/// Maximum length of the compact grant JWS of a send. A grant grows with its
+/// capabilities; a typical one is under 1 KiB.
+pub(crate) const GRANT_JWS_MAX_BYTES: usize = 16 * 1024;
+
+/// Maximum length of the compact ping proof JWS of a send.
+pub(crate) const PROOF_JWS_MAX_BYTES: usize = 8 * 1024;
+
+/// Maximum HTTP body size of `POST /inbox/pings`: both credentials and the
+/// JSON envelope around them, `{"grant":"","pop":""}`.
+pub(crate) const SEND_BODY_MAX_BYTES: usize =
+    GRANT_JWS_MAX_BYTES + PROOF_JWS_MAX_BYTES + JSON_OVERHEAD_BYTES;
+
+/// Maximum HTTP body size of `POST /inbox/pings/ack`.
 pub(crate) const ACK_BODY_MAX_BYTES: usize = 64 * 1024;
 
 /// Maximum number of entries in one acknowledgment batch.
@@ -89,11 +107,23 @@ const fn json_escaped_max_bytes(utf8_bytes: usize) -> usize {
     utf8_bytes * 6
 }
 
+/// Length of the Base64 encoding of `bytes` bytes without padding.
+const fn base64_len(bytes: usize) -> usize {
+    (bytes * 4).div_ceil(3)
+}
+
+/// Room for a proof's JWS header and signature, and for the claims and the
+/// proof data around the ping: grant ID, time, nonce, type, and audience.
+const PROOF_OVERHEAD_BYTES: usize = 512;
+
 const _: () = assert!(
-    SEND_BODY_MAX_BYTES
-        >= json_escaped_max_bytes(PAYLOAD_MAX_BYTES + PATH_MAX_BYTES + PUBKY_ID_CHARS)
-            + JSON_OVERHEAD_BYTES,
-    "the send body limit must fit the longest path, a recipient, and the largest payload, \
+    PROOF_JWS_MAX_BYTES
+        >= base64_len(
+            json_escaped_max_bytes(PAYLOAD_MAX_BYTES + PATH_MAX_BYTES + PUBKY_ID_CHARS)
+                + JSON_OVERHEAD_BYTES
+                + PROOF_OVERHEAD_BYTES
+        ),
+    "the proof limit must fit the longest path, a recipient, and the largest payload, \
      all fully escaped"
 );
 

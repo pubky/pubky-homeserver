@@ -22,10 +22,6 @@ const MAX_TTL_SECONDS: u32 = 365 * 24 * 60 * 60;
 pub struct InboxToml {
     /// Serve the inbox routes and run its background tasks.
     pub enabled: bool,
-    /// Sender sign-ins one client network can make per day.
-    pub sign_ins_per_ip_per_day: u32,
-    /// Sender sign-ins one client network can make at once.
-    pub sign_in_burst_per_ip: u32,
     /// Expiry of a ping whose sender doesn't set `ttl_seconds`.
     pub default_ttl_seconds: u32,
     /// Longest expiry a sender can request; longer requests are capped.
@@ -77,20 +73,6 @@ impl InboxToml {
     /// # Errors
     /// Returns [`InvalidInboxToml`] naming the first violated rule.
     pub fn validate(&self) -> Result<(), InvalidInboxToml> {
-        require(
-            self.sign_ins_per_ip_per_day >= 1,
-            "sign_ins_per_ip_per_day must be at least 1",
-        )?;
-        require(
-            self.sign_in_burst_per_ip >= 1,
-            "sign_in_burst_per_ip must be at least 1",
-        )?;
-        // A larger burst would hand out more than a day's sign-ins at once.
-        require(
-            self.sign_in_burst_per_ip <= self.sign_ins_per_ip_per_day,
-            "sign_in_burst_per_ip must not exceed sign_ins_per_ip_per_day",
-        )?;
-
         let ttl_range = MIN_TTL_SECONDS..=MAX_TTL_SECONDS;
         require(
             ttl_range.contains(&self.default_ttl_seconds),

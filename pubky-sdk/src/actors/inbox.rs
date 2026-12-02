@@ -17,13 +17,9 @@
 //! - **Receive** with your own session: [`PubkySession::inbox`] returns an
 //!   [`Inbox`] that opens and closes inboxes, and fetches and acknowledges the
 //!   pings your capabilities cover.
-//! - **Send** with [`Inbox::send`]. It finds the recipient's homeserver, signs
-//!   in there as a sender with a proof from your grant, and sends. You don't
-//!   need an account there. Sender sessions are kept in memory, one per
-//!   homeserver, and renewed when they end.
-//!
-//! [`InboxSender`] is the lower-level sender session, for apps that manage
-//! sign-ins themselves.
+//! - **Send** with [`Inbox::send`]. It finds the recipient's homeserver and
+//!   sends the ping there, signed with your grant. You don't need an account
+//!   or a session there.
 //!
 //! This module is a thin client of the HTTP API. Retries and an outgoing queue
 //! are up to your application; see `docs/INBOX.md`.
@@ -33,23 +29,22 @@
 //! holds the JSON error body, whose `error.code`, for example `inbox_full`,
 //! says what to do next; `retry_after` carries the `Retry-After` delay.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::time::Duration;
 
 use pubky_common::crypto::PublicKey;
-use reqwest::{Method, Response, StatusCode, Url};
+use reqwest::{Method, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Mutex;
 
 use crate::{
-    Pkdns, PubkyHttpClient, PubkySession, Result,
+    Pkdns, PubkySession, Result,
     client::user_endpoint_url,
-    errors::{Error, RequestError},
+    errors::RequestError,
     util::{read_json_body, read_response_body},
 };
 
-/// The proof data an inbox sender session signs.
-const SESSION_PROOF_TYPE: &str = "pubky-inbox-session-v1";
+/// The `type` of the data a ping's proof signs.
+const PING_PROOF_TYPE: &str = "pubky-inbox-ping-v1";
 /// Generous bounds on the inbox's JSON responses: a fetch returns at most 100
 /// pings of at most 512 bytes each, plus their metadata.
 const MAX_FETCH_RESPONSE_BYTES: usize = 256 * 1024;
@@ -187,23 +182,12 @@ fn marker_path(inbox: &str) -> Result<String> {
 /// Your inbox through your grant session: receive the pings your
 /// capabilities cover, and send pings to other users.
 ///
-/// Run one receive loop per app: fetch, store the pings durably, acknowledge
-/// them, then process them. Reading doesn't remove pings, and acknowledging
-/// removes them for every device.
+/// Run one receive loop per app: fetch, handle the pings, then acknowledge
+/// them. Reading doesn't remove pings, and acknowledging removes them for
+/// every device.
 #[derive(Clone, Debug)]
 pub struct Inbox {
     session: PubkySession,
-}
-
-/// A session's sender sessions, one per recipient homeserver, kept in memory
-/// for as long as the session. Cloning shares them.
-#[derive(Clone, Default)]
-pub(crate) struct InboxSenders(Arc<Mutex<HashMap<PublicKey, InboxSender>>>);
-
-impl std::fmt::Debug for InboxSenders {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InboxSenders").finish_non_exhaustive()
-    }
 }
 
 impl PubkySession {
@@ -255,59 +239,59 @@ impl Inbox {
         Ok(())
     }
 
-    /// Sends `ping` to its recipient: resolves the recipient's homeserver,
-    /// signs in there as a sender unless this session already did, and sends.
-    /// If the sender session has ended, signs in again once and retries.
+    /// Sends `ping` to its recipient: resolves the recipient's homeserver and
+    /// sends the ping there, signed with this session's grant. The signature
+    /// is what authenticates you to that homeserver, so you need no account or
+    /// session there.
     ///
-    /// Creating and replacing a ping look the same, so retrying is safe.
+    /// Creates the ping in its inbox, or replaces your pending ping there.
+    /// Both look the same, so retrying is safe.
+    ///
+    /// The homeserver accepts a signed ping for 120 seconds, so your clock
+    /// must be roughly right.
     ///
     /// # Errors
     /// - [`RequestError::Validation`] if the recipient has no published
-    ///   homeserver, the session isn't grant-backed, or the grant can't sign
-    ///   the sign-in proof, for example a child grant.
+    ///   homeserver, `inbox` doesn't end in `/`, the session isn't
+    ///   grant-backed, or the grant can't sign the ping, for example a child
+    ///   grant.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
+    ///   `401 invalid_authentication` for an expired grant or a wrong clock,
     ///   `403 path_not_permitted` when your grant can't write to the inbox,
-    ///   `404 inbox_not_found` if the recipient has no such inbox, or `429 inbox_full`.
+    ///   `404 inbox_not_found` if the recipient has no such inbox, or
+    ///   `429 inbox_full`.
     /// - Pkarr and transport errors.
     pub async fn send(&self, ping: &OutgoingPing) -> Result<AcceptedPing> {
-        let homeserver = Pkdns::with_client(self.session.client().clone())
+        let client = self.session.client();
+        let homeserver = Pkdns::with_client(client.clone())
             .require_homeserver_of(&ping.recipient)
             .await?;
-        let sender = self.sender_at(&homeserver).await?;
-        match sender.send(ping).await {
-            Err(error) if is_unauthorized(&error) => {
-                let renewed = self.renew_sender(&sender).await?;
-                renewed.send(ping).await
-            }
-            result => result,
-        }
-    }
+        let grant = self
+            .session
+            .as_grant()
+            .ok_or_else(|| RequestError::Validation {
+                message: "sending a ping needs a grant session".into(),
+            })?;
+        let proof = grant
+            .create_custom_pop(json!({
+                "type": PING_PROOF_TYPE,
+                "audience": homeserver.z32(),
+                "ping": signed_ping(ping)?,
+            }))
+            .await
+            .map_err(|error| RequestError::Validation {
+                message: format!("couldn't sign the ping: {error}"),
+            })?;
 
-    /// The cached sender session at `homeserver`, or a new one.
-    async fn sender_at(&self, homeserver: &PublicKey) -> Result<InboxSender> {
-        // Signing in under the lock keeps concurrent sends from each creating
-        // a session; an identity keeps at most 10 per homeserver.
-        let mut senders = self.session.inbox_senders.0.lock().await;
-        if let Some(sender) = senders.get(homeserver) {
-            return Ok(sender.clone());
-        }
-        let sender = InboxSender::sign_in(&self.session, homeserver).await?;
-        senders.insert(homeserver.clone(), sender.clone());
-        Ok(sender)
-    }
-
-    /// Replaces `ended`, a sender session the homeserver rejected, unless a
-    /// concurrent send already replaced it.
-    async fn renew_sender(&self, ended: &InboxSender) -> Result<InboxSender> {
-        let mut senders = self.session.inbox_senders.0.lock().await;
-        if let Some(current) = senders.get(&ended.homeserver)
-            && current.token != ended.token
-        {
-            return Ok(current.clone());
-        }
-        let sender = InboxSender::sign_in(&self.session, &ended.homeserver).await?;
-        senders.insert(ended.homeserver.clone(), sender.clone());
-        Ok(sender)
+        // The ping goes to the recipient's homeserver itself, not to a user's
+        // `_pubky` name, and carries no session: the proof authenticates it.
+        let url = Url::parse(&format!("https://{}/inbox/pings", homeserver.z32()))?;
+        let request = client
+            .cross_request_anonymous(Method::POST, url)
+            .await?
+            .json(&json!({ "grant": proof.grant, "pop": proof.pop }));
+        let response = client.check_http_status(request.send().await?).await?;
+        read_json_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox send response").await
     }
 
     /// Returns the pending pings this session may read, oldest first. With
@@ -359,8 +343,8 @@ impl Inbox {
     /// Removes `pings` from the inbox, but only in the revision you received:
     /// a ping its sender replaced since stays pending. Needs write capability
     /// on each inbox's `.inbox` file; pings outside it, unknown, and repeated
-    /// entries are ignored. Acknowledge at most 100 at once, and only pings you have
-    /// stored.
+    /// entries are ignored. Acknowledge at most 100 at once, and only pings
+    /// you no longer need the homeserver to keep.
     ///
     /// # Errors
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
@@ -405,166 +389,19 @@ impl Inbox {
     }
 }
 
-/// A sender session at one homeserver: it sends pings to that homeserver's
-/// users, in inboxes the grant it was signed in with may write to.
-///
-/// [`Inbox::send`] manages these for you. Use this type directly to control
-/// sign-ins, for example to persist sessions with [`Self::token`] and
-/// [`Self::restore`]. A session lasts up to a year, as long as its grant, and
-/// ends after 30 days without use. When a send returns `401`, sign in again.
-#[derive(Clone)]
-pub struct InboxSender {
-    client: PubkyHttpClient,
-    homeserver: PublicKey,
-    token: String,
-}
-
-impl std::fmt::Debug for InboxSender {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InboxSender")
-            .field("homeserver", &self.homeserver)
-            .finish_non_exhaustive()
+/// `ping` as the homeserver expects it in the data of the ping's proof.
+fn signed_ping(ping: &OutgoingPing) -> Result<serde_json::Value> {
+    let mut signed = json!({
+        "recipient": ping.recipient.z32(),
+        "path": marker_path(&ping.inbox)?,
+    });
+    if let Some(payload) = &ping.payload {
+        signed["payload"] = json!(payload);
     }
-}
-
-#[derive(Deserialize)]
-struct SessionResponse {
-    access_token: String,
-}
-
-impl InboxSender {
-    /// Signs `session`'s user in as a sender at `homeserver`, which must be the
-    /// recipients' homeserver. Find it with
-    /// [`Pkdns::get_homeserver_of`](crate::Pkdns::get_homeserver_of).
-    ///
-    /// Signs a fresh proof each time; the homeserver accepts each proof once.
-    ///
-    /// # Errors
-    /// - [`RequestError::Validation`] if `session` isn't grant-backed.
-    /// - [`CustomPopError`](crate::custom_pop::CustomPopError) failures, as
-    ///   [`RequestError::Validation`], for example for an expired grant or a
-    ///   child grant, which can't sign custom proofs yet.
-    /// - [`RequestError::Server`] for the homeserver's rejections, for example
-    ///   `401 invalid_authentication` or `429 rate_limited`.
-    pub async fn sign_in(session: &PubkySession, homeserver: &PublicKey) -> Result<Self> {
-        let grant = session.as_grant().ok_or_else(|| RequestError::Validation {
-            message: "signing in to an inbox needs a grant session".into(),
-        })?;
-        let proof = grant
-            .create_custom_pop(json!({ "type": SESSION_PROOF_TYPE, "audience": homeserver.z32() }))
-            .await
-            .map_err(|error| RequestError::Validation {
-                message: format!("couldn't sign the inbox session proof: {error}"),
-            })?;
-        let client = session.client().clone();
-        let url = homeserver_endpoint(homeserver, "/inbox/session")?;
-        let request = client
-            .cross_request_anonymous(Method::POST, url)
-            .await?
-            .json(&json!({ "grant": proof.grant, "pop": proof.pop }));
-        let response = client.check_http_status(request.send().await?).await?;
-        let body: SessionResponse =
-            read_json_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox session response").await?;
-        Ok(Self {
-            client,
-            homeserver: homeserver.clone(),
-            token: body.access_token,
-        })
+    if let Some(ttl) = ping.ttl {
+        signed["ttl_seconds"] = json!(ttl.as_secs());
     }
-
-    /// A sender session from a token that [`Self::token`] returned earlier.
-    #[must_use]
-    pub fn restore(client: PubkyHttpClient, homeserver: PublicKey, token: String) -> Self {
-        Self {
-            client,
-            homeserver,
-            token,
-        }
-    }
-
-    /// The homeserver this session sends to.
-    #[must_use]
-    pub const fn homeserver(&self) -> &PublicKey {
-        &self.homeserver
-    }
-
-    /// The bearer token, for persisting the session. Store it as you would a
-    /// password: anyone who holds it can send as this user.
-    #[must_use]
-    pub fn token(&self) -> &str {
-        &self.token
-    }
-
-    /// Creates the ping in its inbox, or replaces your pending ping there.
-    /// Retrying is safe.
-    ///
-    /// # Errors
-    /// - [`RequestError::Server`] for the homeserver's rejections, for example
-    ///   `403 path_not_permitted`,
-    ///   `404 inbox_not_found` if the recipient has no such inbox here,
-    ///   `429 inbox_full`, or `401` when the session ended.
-    /// - Transport errors.
-    pub async fn send(&self, ping: &OutgoingPing) -> Result<AcceptedPing> {
-        let mut body = json!({
-            "recipient": ping.recipient.z32(),
-            "path": marker_path(&ping.inbox)?,
-        });
-        if let Some(payload) = &ping.payload {
-            body["payload"] = json!(payload);
-        }
-        if let Some(ttl) = ping.ttl {
-            body["ttl_seconds"] = json!(ttl.as_secs());
-        }
-        let response = self
-            .send_authenticated(Method::POST, "/inbox/pings", Some(body))
-            .await?;
-        read_json_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox send response").await
-    }
-
-    /// Ends this sender session on the homeserver.
-    ///
-    /// # Errors
-    /// - [`RequestError::Server`], for example `401` if the session already ended.
-    /// - Transport errors.
-    pub async fn sign_out(self) -> Result<()> {
-        let response = self
-            .send_authenticated(Method::DELETE, "/inbox/session", None)
-            .await?;
-        read_response_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox sign-out").await?;
-        Ok(())
-    }
-
-    async fn send_authenticated(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<serde_json::Value>,
-    ) -> Result<Response> {
-        let url = homeserver_endpoint(&self.homeserver, path)?;
-        let mut request = self
-            .client
-            .cross_request_anonymous(method, url)
-            .await?
-            .bearer_auth(&self.token);
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        self.client.check_http_status(request.send().await?).await
-    }
-}
-
-/// Whether the homeserver rejected the request's authentication.
-fn is_unauthorized(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Request(RequestError::Server { status, .. }) if *status == StatusCode::UNAUTHORIZED
-    )
-}
-
-/// The URL of `path` on `homeserver` itself, rather than on a user's
-/// `_pubky` name: a sender talks to the recipient's homeserver.
-fn homeserver_endpoint(homeserver: &PublicKey, path: &str) -> Result<Url> {
-    Ok(Url::parse(&format!("https://{}{path}", homeserver.z32()))?)
+    Ok(signed)
 }
 
 #[cfg(test)]

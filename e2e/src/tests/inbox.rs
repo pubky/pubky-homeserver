@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use pubky_testnet::pubky::errors::{Error, RequestError};
 use pubky_testnet::pubky::{
-    ClientId, FetchOptions, InboxSender, Keypair, OutgoingPing, PubkySession, StatusCode,
+    ClientId, FetchOptions, Keypair, OutgoingPing, PubkySession, StatusCode,
 };
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
@@ -72,7 +72,7 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
         }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    // One call resolves the recipient's homeserver and signs in there.
+    // One call resolves the recipient's homeserver and sends the signed ping.
     let accepted = sender
         .inbox()
         .send(&chat_ping(&recipient, "ciphertext"))
@@ -97,7 +97,7 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
 
 #[tokio::test]
 #[pubky_testnet::test]
-async fn sending_signs_in_again_when_the_sender_session_ended() {
+async fn a_recipient_without_that_inbox_gets_no_ping() {
     let mut testnet = EphemeralTestnet::builder().build().await.unwrap();
     let sender_homeserver = testnet.homeserver_app().public_key();
     let recipient_homeserver = testnet
@@ -107,52 +107,13 @@ async fn sending_signs_in_again_when_the_sender_session_ended() {
         .public_key();
     let sender = sign_up(&testnet, &sender_homeserver).await;
     let recipient = sign_up(&testnet, &recipient_homeserver).await;
-    sender
+
+    let error = sender
         .inbox()
-        .send(&chat_ping(&recipient, "first"))
-        .await
-        .unwrap();
-
-    // An identity keeps 10 sender sessions per homeserver, so 10 more sign-ins
-    // end the one the first send cached.
-    for _ in 0..10 {
-        InboxSender::sign_in(&sender, &recipient_homeserver)
-            .await
-            .unwrap();
-    }
-    sender
-        .inbox()
-        .send(&chat_ping(&recipient, "second"))
-        .await
-        .unwrap();
-
-    let pings = recipient
-        .inbox()
-        .fetch(FetchOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(pings[0].payload.as_deref(), Some("second"));
-}
-
-#[tokio::test]
-#[pubky_testnet::test]
-async fn a_homeserver_only_accepts_pings_for_its_own_users() {
-    let mut testnet = EphemeralTestnet::builder().build().await.unwrap();
-    let first_homeserver = testnet.homeserver_app().public_key();
-    let second_homeserver = testnet
-        .create_random_homeserver()
-        .await
-        .unwrap()
-        .public_key();
-    let sender = sign_up(&testnet, &first_homeserver).await;
-    let recipient = sign_up(&testnet, &second_homeserver).await;
-
-    // The sender signs in at its own homeserver, which doesn't host the recipient.
-    let wrong_homeserver = InboxSender::sign_in(&sender, &first_homeserver)
-        .await
-        .unwrap();
-    let error = wrong_homeserver
-        .send(&chat_ping(&recipient, "x"))
+        .send(&OutgoingPing {
+            inbox: "/pub/inbox.e2e/unopened/".into(),
+            ..chat_ping(&recipient, "x")
+        })
         .await
         .unwrap_err();
 

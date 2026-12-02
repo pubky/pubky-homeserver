@@ -5,8 +5,8 @@
 # Every rule selects job="homeserver". If your scrape job has another name,
 # replace it in every expression.
 #
-# The pending-ping and replay-record gauges are estimates of database-wide
-# counts, the same on every replica, so the rules take their maximum.
+# The pending-ping gauges are estimates of a database-wide count, the same on
+# every replica, so the rule takes their maximum.
 
 groups:
   - name: inbox
@@ -26,20 +26,6 @@ groups:
             503 service_capacity_exceeded. Raise the limit if the disk has
             room, or tighten the limits per IP if an attack fills it; see
             docs/inbox-spam-resistance.md.
-
-      - alert: InboxReplayRecordsNearLimit
-        expr: >-
-          max by (job) (inbox_replay_records{job="homeserver"})
-            / max by (job) (inbox_replay_records_limit{job="homeserver"})
-          > 0.8
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Inbox replay records are over 80 % of their limit"
-          description: >-
-            At the limit, sender sign-ins fail with 429 auth_capacity_exceeded.
-            It takes thousands of sign-ins per second to get there.
 
       - alert: InboxFullInboxesFillingFast
         expr: >-

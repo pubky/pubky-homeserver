@@ -120,15 +120,18 @@ impl ApproximateCapacity {
 mod tests {
     use super::*;
 
-    const COUNT_UNEXPIRED_REPLAY_RECORDS: &str =
-        "SELECT count(*) FROM inbox_replay_records WHERE expires_at > now()";
+    const COUNT_UNEXPIRED_PINGS: &str = "SELECT count(*) FROM inbox_pings WHERE expires_at > now()";
 
-    async fn insert_replay_record(db: &PgPool, nonce: &str, expires_in_seconds: i32) {
+    async fn insert_ping(db: &PgPool, sender: &str, expires_in_seconds: i32) {
         sqlx::query(
-            "INSERT INTO inbox_replay_records (grant_id, nonce, expires_at)
-             VALUES ('grant', $1, now() + make_interval(secs => $2))",
+            "INSERT INTO inbox_pings (sender_pubky, recipient_pubky, path, revision,
+                                      received_at, expires_at,
+                                      origin_network_hash, origin_site_hash)
+             VALUES ($1, 'recipient', '/pub/test.app/.inbox', gen_random_uuid(),
+                     now(), now() + make_interval(secs => $2),
+                     decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'))",
         )
-        .bind(nonce)
+        .bind(sender)
         .bind(f64::from(expires_in_seconds))
         .execute(db)
         .await
@@ -136,22 +139,17 @@ mod tests {
     }
 
     async fn start(db: &PgPool, limit: u64) -> ApproximateCapacity {
-        ApproximateCapacity::start(
-            db,
-            COUNT_UNEXPIRED_REPLAY_RECORDS,
-            limit,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap()
+        ApproximateCapacity::start(db, COUNT_UNEXPIRED_PINGS, limit, CancellationToken::new())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
     #[pubky_test_utils::test]
     async fn counts_only_unexpired_rows() {
         let (_context, db) = crate::client_server::inbox::test_database().await;
-        insert_replay_record(&db, "unexpired", 60).await;
-        insert_replay_record(&db, "expired", -60).await;
+        insert_ping(&db, "unexpired", 60).await;
+        insert_ping(&db, "expired", -60).await;
 
         let capacity = start(&db, 2).await;
 

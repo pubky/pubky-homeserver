@@ -9,15 +9,15 @@ use serde_json::{json, Value};
 use super::support::{inbox_path, ping, TestApp, TestRecipient, TestSender};
 use crate::client_server::inbox::pings::limits::MAX_LONG_POLLS_PER_GRANT;
 
-/// Signs in a new sender and a new recipient.
-async fn sender_and_recipient(app: &TestApp) -> (String, TestRecipient) {
-    let sender_token = app.sender_token(&TestSender::new()).await;
+/// A new sender, and a new recipient signed in with an open inbox.
+async fn sender_and_recipient(app: &TestApp) -> (TestSender, TestRecipient) {
+    let sender = TestSender::new();
     let recipient = app.sign_up_recipient().await;
-    (sender_token, recipient)
+    (sender, recipient)
 }
 
-async fn send_ok(app: &TestApp, token: &str, ping: &Value) -> Value {
-    let response = app.send_ping(token, ping).await;
+async fn send_ok(app: &TestApp, sender: &TestSender, ping: &Value) -> Value {
+    let response = app.send_ping(sender, ping).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
     response.body
 }
@@ -27,10 +27,9 @@ async fn send_ok(app: &TestApp, token: &str, ping: &Value) -> Value {
 async fn a_sent_ping_is_fetched_by_its_recipient_and_acknowledged() {
     let app = TestApp::new().await;
     let sender = TestSender::new();
-    let sender_token = app.sender_token(&sender).await;
     let recipient = app.sign_up_recipient().await;
 
-    let accepted = send_ok(&app, &sender_token, &ping(&recipient, "s1", "hello")).await;
+    let accepted = send_ok(&app, &sender, &ping(&recipient, "s1", "hello")).await;
     assert!(accepted["accepted_at"].is_string());
     assert!(accepted["expires_at"].is_string());
 
@@ -52,12 +51,12 @@ async fn a_sent_ping_is_fetched_by_its_recipient_and_acknowledged() {
 #[pubky_test_utils::test]
 async fn a_recipient_without_an_account_here_has_no_inbox() {
     let app = TestApp::new().await;
-    let sender_token = app.sender_token(&TestSender::new()).await;
+    let sender = TestSender::new();
     let stranger = Keypair::random().public_key().z32();
 
     let response = app
         .send_ping(
-            &sender_token,
+            &sender,
             &json!({ "path": inbox_path("s1"), "recipient": stranger, "payload": "x" }),
         )
         .await;
@@ -71,15 +70,15 @@ async fn a_recipient_without_an_account_here_has_no_inbox() {
 #[pubky_test_utils::test]
 async fn a_disabled_recipient_gets_no_new_pings_but_can_fetch_and_acknowledge() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "before")).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "before")).await;
     app.context
         .user_service
         .admin_disable(&recipient.root.public_key())
         .await
         .unwrap();
 
-    let other_sender = app.sender_token(&TestSender::new()).await;
+    let other_sender = TestSender::new();
     let rejected = app
         .send_ping(&other_sender, &ping(&recipient, "s1", "after"))
         .await;
@@ -108,32 +107,38 @@ async fn a_disabled_sender_can_still_send() {
         .admin_disable(&sender.root.public_key())
         .await
         .unwrap();
-    let sender_token = app.sender_token(&sender).await;
     let recipient = app.sign_up_recipient().await;
 
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 }
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn each_route_requires_its_own_kind_of_session() {
+async fn receiving_needs_a_grant_session_and_sending_a_proof() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
 
-    // A grant session can't send, and a sender session can't receive.
+    // A grant session's bearer doesn't send: a send needs a signed ping.
     let send = app
-        .send_ping(&recipient.grant_token, &ping(&recipient, "s1", "x"))
+        .request(
+            Method::POST,
+            "/inbox/pings",
+            Some(&recipient.grant_token),
+            Some(&ping(&recipient, "s1", "x")),
+        )
         .await;
-    assert_eq!(send.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(send.error_code(), "unauthenticated");
-    let fetch = app.fetch(&sender_token, "").await;
+    assert_eq!(send.status, StatusCode::BAD_REQUEST);
+    assert_eq!(send.error_code(), "invalid_request");
+
+    // A sender's grant isn't a session here, so it can't receive.
+    let fetch = app.fetch(&sender.jws, "").await;
     assert_eq!(fetch.status, StatusCode::UNAUTHORIZED);
     assert_eq!(fetch.error_code(), "unauthenticated");
     let ack = app
         .request(
             Method::POST,
             "/inbox/pings/ack",
-            Some(&sender_token),
+            Some(&sender.jws),
             Some(&json!({ "pings": [] })),
         )
         .await;
@@ -148,8 +153,8 @@ async fn each_route_requires_its_own_kind_of_session() {
 #[pubky_test_utils::test]
 async fn a_revoked_grant_can_no_longer_fetch() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 
     let signout = app
         .request(
@@ -167,13 +172,13 @@ async fn a_revoked_grant_can_no_longer_fetch() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn the_sender_comes_only_from_the_session() {
+async fn the_sender_comes_only_from_the_grant() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     let mut forged = ping(&recipient, "s1", "x");
     forged["sender"] = json!(Keypair::random().public_key().z32());
 
-    let response = app.send_ping(&sender_token, &forged).await;
+    let response = app.send_ping(&sender, &forged).await;
 
     assert_eq!(response.status, StatusCode::BAD_REQUEST);
     assert_eq!(response.error_code(), "invalid_request");
@@ -183,9 +188,9 @@ async fn the_sender_comes_only_from_the_session() {
 #[pubky_test_utils::test]
 async fn users_cannot_fetch_or_acknowledge_other_users_pings() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     let other = app.sign_up_recipient().await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
     let pending = app.pending(&recipient).await;
 
     assert!(app.pending(&other).await.is_empty());
@@ -198,11 +203,11 @@ async fn users_cannot_fetch_or_acknowledge_other_users_pings() {
 #[pubky_test_utils::test]
 async fn a_ping_at_a_pending_path_replaces_it_and_an_outdated_acknowledgment_keeps_it() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "first")).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "first")).await;
     let first = app.pending(&recipient).await;
 
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "second")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "second")).await;
     app.acknowledge(&recipient.grant_token, &first).await;
 
     let pending = app.pending(&recipient).await;
@@ -214,10 +219,10 @@ async fn a_ping_at_a_pending_path_replaces_it_and_an_outdated_acknowledgment_kee
 #[pubky_test_utils::test]
 async fn pings_are_returned_oldest_first_up_to_the_limit() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     for name in ["a", "b", "c"] {
         app.open_inbox(&recipient, &inbox_path(name)).await;
-        send_ok(&app, &sender_token, &ping(&recipient, name, name)).await;
+        send_ok(&app, &sender, &ping(&recipient, name, name)).await;
     }
 
     let response = app.fetch(&recipient.grant_token, "?limit=2").await;
@@ -235,7 +240,7 @@ async fn pings_are_returned_oldest_first_up_to_the_limit() {
 #[pubky_test_utils::test]
 async fn invalid_sends_and_fetches_are_rejected() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     let cases = [
         (
             json!({ "path": "/pub/test.app/s1/x", "recipient": recipient.identity() }),
@@ -264,7 +269,7 @@ async fn invalid_sends_and_fetches_are_rejected() {
         ),
     ];
     for (body, status, code) in cases {
-        let response = app.send_ping(&sender_token, &body).await;
+        let response = app.send_ping(&sender, &body).await;
         assert_eq!(response.status, status, "{body}");
         assert_eq!(response.error_code(), code, "{body}");
     }
@@ -286,11 +291,11 @@ async fn invalid_sends_and_fetches_are_rejected() {
 #[pubky_test_utils::test]
 async fn a_requested_ttl_is_capped_at_the_maximum() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
 
     let accepted = send_ok(
         &app,
-        &sender_token,
+        &sender,
         &json!({ "path": inbox_path("s1"), "recipient": recipient.identity(), "payload": "x", "ttl_seconds": i64::MAX }),
     )
     .await;
@@ -322,9 +327,9 @@ async fn a_full_inbox_rejects_new_pings_but_accepts_replacements_and_other_inbox
     .await;
     let recipient = app.sign_up_recipient().await;
     app.open_inbox(&recipient, &inbox_path("s2")).await;
-    let first = app.sender_token(&TestSender::new()).await;
-    let second = app.sender_token(&TestSender::new()).await;
-    let third = app.sender_token(&TestSender::new()).await;
+    let first = TestSender::new();
+    let second = TestSender::new();
+    let third = TestSender::new();
     send_ok(&app, &first, &ping(&recipient, "s1", "x")).await;
     send_ok(&app, &second, &ping(&recipient, "s1", "x")).await;
 
@@ -346,16 +351,14 @@ async fn a_recipients_inboxes_together_hold_at_most_the_recipient_limit() {
         inbox.max_pending_per_origin_ip_per_inbox = 2;
     })
     .await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     for name in ["s2", "s3"] {
         app.open_inbox(&recipient, &inbox_path(name)).await;
     }
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s2", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s2", "x")).await;
 
-    let full = app
-        .send_ping(&sender_token, &ping(&recipient, "s3", "x"))
-        .await;
+    let full = app.send_ping(&sender, &ping(&recipient, "s3", "x")).await;
 
     assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(full.error_code(), "inbox_full");
@@ -370,8 +373,8 @@ async fn pings_count_against_the_network_they_are_sent_from() {
     })
     .await;
     let recipient = app.sign_up_recipient().await;
-    let sender = app.sender_token(&TestSender::new()).await;
-    let other_sender = app.sender_token(&TestSender::new()).await;
+    let sender = TestSender::new();
+    let other_sender = TestSender::new();
     for name in ["a", "b", "c", "d", "e"] {
         app.open_inbox(&recipient, &inbox_path(name)).await;
         let response = app
@@ -401,14 +404,12 @@ async fn pings_count_against_the_network_they_are_sent_from() {
 #[pubky_test_utils::test]
 async fn an_identity_can_send_only_so_fast_replacements_included() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     for _ in 0..10 {
-        send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+        send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
     }
 
-    let limited = app
-        .send_ping(&sender_token, &ping(&recipient, "s1", "x"))
-        .await;
+    let limited = app.send_ping(&sender, &ping(&recipient, "s1", "x")).await;
 
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited.error_code(), "rate_limited");
@@ -422,15 +423,15 @@ async fn expired_pings_are_hidden_and_free_their_place() {
         inbox.max_pending_per_origin_ip_per_inbox = 1;
     })
     .await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
     sqlx::query("UPDATE inbox_pings SET expires_at = now() - interval '1 second'")
         .execute(app.context.sql_db.pool())
         .await
         .unwrap();
 
     assert!(app.pending(&recipient).await.is_empty());
-    let other_sender = app.sender_token(&TestSender::new()).await;
+    let other_sender = TestSender::new();
     send_ok(&app, &other_sender, &ping(&recipient, "s1", "x")).await;
 }
 
@@ -438,7 +439,7 @@ async fn expired_pings_are_hidden_and_free_their_place() {
 #[pubky_test_utils::test]
 async fn a_waiting_fetch_wakes_when_a_ping_arrives() {
     let app = Arc::new(TestApp::new().await);
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     let recipient = Arc::new(recipient);
 
     let waiting = tokio::spawn({
@@ -448,7 +449,7 @@ async fn a_waiting_fetch_wakes_when_a_ping_arrives() {
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiting.is_finished(), "the fetch waits for a ping");
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 
     let response = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
@@ -473,7 +474,7 @@ async fn a_waiting_fetch_times_out_with_an_empty_list() {
 #[pubky_test_utils::test]
 async fn a_waiting_fetch_of_a_revoked_grant_gets_no_pings() {
     let app = Arc::new(TestApp::new().await);
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     let recipient = Arc::new(recipient);
     let waiting = tokio::spawn({
         let app = Arc::clone(&app);
@@ -489,7 +490,7 @@ async fn a_waiting_fetch_of_a_revoked_grant_gets_no_pings() {
         None,
     )
     .await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 
     let response = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
@@ -560,19 +561,20 @@ async fn the_inbox_is_advertised_and_can_be_disabled() {
         .as_array()
         .unwrap()
         .contains(&json!("inbox")));
-    let session = disabled
-        .sign_in_sender_from(&TestSender::new(), "203.0.113.1")
+    let recipient = disabled.sign_up_recipient().await;
+    let send = disabled
+        .send_ping(&TestSender::new(), &ping(&recipient, "s1", "x"))
         .await;
-    assert!(session.status.is_client_error(), "{}", session.status);
-    assert_eq!(disabled.count_rows("inbox_sender_sessions").await, 0);
+    assert!(send.status.is_client_error(), "{}", send.status);
+    assert_eq!(disabled.count_rows("inbox_pings").await, 0);
 }
 
 #[tokio::test]
 #[pubky_test_utils::test]
 async fn the_metrics_report_pending_pings_and_their_limit() {
     let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_total = 1234).await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 
     let text = app.context.metrics.render().unwrap();
 
@@ -592,11 +594,11 @@ async fn the_metrics_report_pending_pings_and_their_limit() {
 #[pubky_test_utils::test]
 async fn a_ping_can_have_no_payload() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
 
     send_ok(
         &app,
-        &sender_token,
+        &sender,
         &json!({ "path": inbox_path("s1"), "recipient": recipient.identity() }),
     )
     .await;
@@ -605,7 +607,7 @@ async fn a_ping_can_have_no_payload() {
     assert_eq!(pending[0]["payload"], Value::Null);
     let empty = app
         .send_ping(
-            &sender_token,
+            &sender,
             &json!({ "path": inbox_path("s1"), "recipient": recipient.identity(), "payload": "" }),
         )
         .await;
@@ -621,14 +623,13 @@ async fn a_sender_can_only_send_to_paths_its_grant_may_write() {
         Capability::read_write("/pub/test.app/").unwrap(),
         Capability::read("/pub/other.app/").unwrap(),
     ]);
-    let token = app.sender_token(&sender).await;
 
-    send_ok(&app, &token, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
     for path in ["/pub/other.app/.inbox", "/priv/test.app/.inbox"] {
         app.open_inbox(&recipient, path).await;
         let rejected = app
             .send_ping(
-                &token,
+                &sender,
                 &json!({ "path": path, "recipient": recipient.identity(), "payload": "x" }),
             )
             .await;
@@ -642,7 +643,7 @@ async fn a_sender_can_only_send_to_paths_its_grant_may_write() {
 #[pubky_test_utils::test]
 async fn an_app_fetches_only_the_pings_its_grant_may_read() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     for path in [
         "/pub/test.app/a/.inbox",
         "/pub/other.app/b/.inbox",
@@ -652,7 +653,7 @@ async fn an_app_fetches_only_the_pings_its_grant_may_read() {
         app.open_inbox(&recipient, path).await;
         send_ok(
             &app,
-            &sender_token,
+            &sender,
             &json!({ "path": path, "recipient": recipient.identity() }),
         )
         .await;
@@ -683,8 +684,8 @@ async fn an_app_fetches_only_the_pings_its_grant_may_read() {
 #[pubky_test_utils::test]
 async fn an_app_can_only_acknowledge_pings_its_grant_may_write() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
     let pending = app.pending(&recipient).await;
     let read_only = app
         .grant_session_with(
@@ -747,17 +748,15 @@ async fn long_polls_are_limited_per_app() {
 #[pubky_test_utils::test]
 async fn a_ping_needs_an_open_inbox_and_closing_it_deletes_its_pings() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
 
-    let unopened = app
-        .send_ping(&sender_token, &ping(&recipient, "s2", "x"))
-        .await;
+    let unopened = app.send_ping(&sender, &ping(&recipient, "s2", "x")).await;
     assert_eq!(unopened.status, StatusCode::NOT_FOUND);
     assert_eq!(unopened.error_code(), "inbox_not_found");
 
     app.open_inbox(&recipient, &inbox_path("s2")).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s2", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s2", "x")).await;
     // Rewriting a marker keeps the inbox's pings.
     app.open_inbox(&recipient, &inbox_path("s2")).await;
     assert_eq!(app.count_rows("inbox_pings").await, 2);
@@ -772,9 +771,7 @@ async fn a_ping_needs_an_open_inbox_and_closing_it_deletes_its_pings() {
         .collect();
     assert_eq!(paths, [json!(inbox_path("s1"))]);
     assert_eq!(app.count_rows("inbox_pings").await, 1);
-    let closed = app
-        .send_ping(&sender_token, &ping(&recipient, "s2", "x"))
-        .await;
+    let closed = app.send_ping(&sender, &ping(&recipient, "s2", "x")).await;
     assert_eq!(closed.error_code(), "inbox_not_found");
 }
 
@@ -782,10 +779,10 @@ async fn a_ping_needs_an_open_inbox_and_closing_it_deletes_its_pings() {
 #[pubky_test_utils::test]
 async fn each_sender_holds_one_pending_ping_per_inbox() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
 
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "first")).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "second")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "first")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "second")).await;
 
     let pending = app.pending(&recipient).await;
     assert_eq!(pending.len(), 1);
@@ -796,8 +793,8 @@ async fn each_sender_holds_one_pending_ping_per_inbox() {
 #[pubky_test_utils::test]
 async fn deleting_a_user_deletes_the_pings_to_them() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 
     sqlx::query("DELETE FROM users WHERE public_key = $1")
         .bind(recipient.identity())
@@ -822,10 +819,10 @@ fn paths_of(response_body: &Value) -> Vec<String> {
 #[pubky_test_utils::test]
 async fn a_fetch_after_a_cursor_returns_only_newer_pings() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     for name in ["a", "b", "c"] {
         app.open_inbox(&recipient, &inbox_path(name)).await;
-        send_ok(&app, &sender_token, &ping(&recipient, name, "x")).await;
+        send_ok(&app, &sender, &ping(&recipient, name, "x")).await;
     }
     let first_page = app.fetch(&recipient.grant_token, "?limit=2").await;
     assert_eq!(
@@ -842,7 +839,7 @@ async fn a_fetch_after_a_cursor_returns_only_newer_pings() {
 
     // A replaced ping moves behind the cursor, so the client sees the new
     // version.
-    send_ok(&app, &sender_token, &ping(&recipient, "a", "newer")).await;
+    send_ok(&app, &sender, &ping(&recipient, "a", "newer")).await;
     let cursor = second_page.body["pings"][0]["cursor"].as_str().unwrap();
     let third_page = app
         .fetch(&recipient.grant_token, &format!("?after={cursor}"))
@@ -855,9 +852,9 @@ async fn a_fetch_after_a_cursor_returns_only_newer_pings() {
 #[pubky_test_utils::test]
 async fn a_waiting_fetch_after_a_cursor_wakes_only_for_newer_pings() {
     let app = Arc::new(TestApp::new().await);
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     let recipient = Arc::new(recipient);
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "seen")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "seen")).await;
     let cursor = app.pending(&recipient).await[0]["cursor"]
         .as_str()
         .unwrap()
@@ -876,7 +873,7 @@ async fn a_waiting_fetch_after_a_cursor_wakes_only_for_newer_pings() {
         !waiting.is_finished(),
         "the pending ping is behind the cursor"
     );
-    let other_sender = app.sender_token(&TestSender::new()).await;
+    let other_sender = TestSender::new();
     send_ok(&app, &other_sender, &ping(&recipient, "s1", "new")).await;
 
     let response = tokio::time::timeout(Duration::from_secs(5), waiting)
@@ -891,10 +888,10 @@ async fn a_waiting_fetch_after_a_cursor_wakes_only_for_newer_pings() {
 #[pubky_test_utils::test]
 async fn a_fetch_can_be_limited_to_one_inbox_the_session_may_read() {
     let app = TestApp::new().await;
-    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
     app.open_inbox(&recipient, &inbox_path("s2")).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
-    send_ok(&app, &sender_token, &ping(&recipient, "s2", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s2", "x")).await;
 
     let one_inbox = app
         .fetch(

@@ -1,22 +1,28 @@
 //! HTTP routes for sending, receiving, and acknowledging pings.
 //!
-//! Senders authenticate with a sender session, because they can be users of
-//! any homeserver. Recipients are users of this homeserver and authenticate
-//! with their normal grant session, so revoking the grant also stops them from
-//! reading their inbox.
+//! Senders can be users of any homeserver, so each send carries a proof
+//! signed with the sender's grant; see [`ping_proof`](super::ping_proof).
+//! Recipients are users of this homeserver and authenticate with their normal
+//! grant session, so revoking the grant also stops them from reading their
+//! inbox.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{DefaultBodyLimit, FromRef, State},
+    extract::{DefaultBodyLimit, Request, State},
     handler::Handler,
     http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::post,
-    Json, Router,
+    Extension, Json, Router,
 };
-use pubky_common::{capabilities::Action, crypto::PublicKey};
+use pubky_common::{
+    auth::custom_pop::CustomPop,
+    capabilities::{Action, Capabilities},
+    crypto::PublicKey,
+};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -27,6 +33,7 @@ use super::{
         ACK_BATCH_MAX_ENTRIES, ACK_BODY_MAX_BYTES, FETCH_LIMIT_MAX, MAX_WAIT_SECONDS,
         SEND_BODY_MAX_BYTES, SEND_QUEUE_RETRY_AFTER,
     },
+    ping_proof::{verify_signed_ping, PingProofError},
     send_queue::NoSendTurn,
     service,
     types::{
@@ -43,7 +50,7 @@ use crate::client_server::{
     },
     inbox::{
         api::{format_timestamp, ApiError, ApiJson, ApiQuery, ClientIp},
-        sender_session::AuthenticatedSender,
+        client_ip_hash::ClientIpHashes,
     },
 };
 
@@ -58,18 +65,11 @@ struct PingRoutes {
     shutdown: CancellationToken,
 }
 
-/// Lets [`AuthenticatedSender`] run on these routes.
-impl FromRef<PingRoutes> for PgPool {
-    fn from_ref(routes: &PingRoutes) -> Self {
-        routes.pings.db.clone()
-    }
-}
-
 /// The `/inbox/pings` routes. Waiting fetches end when `shutdown` is
 /// cancelled.
 pub(crate) fn router(pings: Pings, auth: AuthState, shutdown: CancellationToken) -> Router {
-    // Only the recipient's routes resolve grant sessions. The send route
-    // never looks a sender's token up as a grant bearer.
+    // Only the recipient's routes resolve grant sessions. A send carries its
+    // own proof and needs no account here.
     let grant_authentication = GrantAuthenticationLayer::new(auth.clone());
     let routes = PingRoutes {
         pings,
@@ -81,6 +81,11 @@ pub(crate) fn router(pings: Pings, auth: AuthState, shutdown: CancellationToken)
             "/inbox/pings",
             post(send_ping)
                 .layer(DefaultBodyLimit::max(SEND_BODY_MAX_BYTES))
+                // Runs first, before the body is read.
+                .layer(middleware::from_fn_with_state(
+                    routes.clone(),
+                    reject_origins_without_sends,
+                ))
                 .get(receive_pings.layer(grant_authentication.clone())),
         )
         .route(
@@ -105,12 +110,23 @@ fn recipient_session(session: Option<AuthSession>) -> Result<GrantSession, ApiEr
 
 // --- Send ---------------------------------------------------------------------
 
-/// The `POST /inbox/pings` request body. There is no `sender` field: the
-/// sender is always the session's identity, and unknown fields are rejected.
+/// The `POST /inbox/pings` request body: the sender's credentials. The ping
+/// is in the proof's signed data, and the sender is whoever signed the grant.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendPingRequest {
-    /// Where the ping belongs in the recipient's namespace.
+    /// Root-signed compact grant JWS.
+    grant: String,
+    /// Compact ping proof JWS signed by the grant's client key.
+    pop: String,
+}
+
+/// The `ping` object of a ping proof's signed data. There is no `sender`
+/// field: unknown fields are rejected.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedPingFields {
+    /// The inbox the ping goes to: the path of its `.inbox` file.
     path: String,
     recipient: String,
     /// Opaque string in an encoding the application chooses. Optional: the
@@ -129,43 +145,53 @@ struct SendPingResponse {
     expires_at: String,
 }
 
-async fn send_ping(
+/// Rejects a send with `429 ip_rate_limited` if its client IP has no send
+/// left, before the body is read or a signature checked. Otherwise passes the
+/// request on with the [`ClientIpHashes`] in its extensions, so the handler
+/// doesn't hash the address again.
+///
+/// It takes no send: [`send_ping`] does, once it knows whether the sender has
+/// one left.
+async fn reject_origins_without_sends(
     State(routes): State<PingRoutes>,
     ClientIp(client_ip): ClientIp,
-    sender: AuthenticatedSender,
-    ApiJson(request): ApiJson<SendPingRequest>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let pings = &routes.pings;
+    let sender_origin = pings.ip_hash_pepper.hash_client_ip(client_ip);
+    if let Err(limited) = pings
+        .send_rate_limit
+        .check_origin(&sender_origin, Instant::now())
+    {
+        return ApiError::ip_rate_limited(limited.retry_after).into_response();
+    }
+    request.extensions_mut().insert(sender_origin);
+    next.run(request).await
+}
+
+async fn send_ping(
+    State(routes): State<PingRoutes>,
+    Extension(sender_origin): Extension<ClientIpHashes>,
+    request: Result<ApiJson<SendPingRequest>, ApiError>,
 ) -> Result<Json<SendPingResponse>, ApiError> {
     let pings = &routes.pings;
-    let path = PingPath::parse(&request.path).map_err(|_| ApiError::invalid_path())?;
-    let recipient =
-        PublicKey::try_from_z32(&request.recipient).map_err(|_| ApiError::invalid_recipient())?;
-    let payload =
-        request
-            .payload
-            .map(PingPayload::new)
-            .transpose()
-            .map_err(|error| match error {
-                InvalidPingPayload::Empty | InvalidPingPayload::ContainsNul => {
-                    ApiError::invalid_payload()
-                }
-                InvalidPingPayload::TooLarge => ApiError::payload_too_large(),
-            })?;
-    let ttl_seconds = pings
-        .ttl_policy
-        .resolve(request.ttl_seconds)
-        .map_err(|_| ApiError::invalid_ttl())?;
-
-    let ping = PingSubmission {
-        sender: sender.identity,
-        // Pings are charged to the network they're sent from, so a user who
-        // switches networks escapes a full one at once.
-        sender_origin: pings.ip_hash_pepper.hash_client_ip(client_ip),
-        recipient,
-        path,
-        payload,
-        ttl_seconds,
+    let verified = request
+        .and_then(|ApiJson(request)| verified_submission(pings, request, sender_origin.clone()));
+    let (sender_capabilities, ping) = match verified {
+        Ok(verified) => verified,
+        Err(rejection) => {
+            // Reading the body and checking its signatures cost work, and
+            // until they succeed, no sender is known who could be charged.
+            // The origin pays instead, so these requests are limited too.
+            pings
+                .send_rate_limit
+                .charge_rejected_request(&sender_origin, Instant::now());
+            return Err(rejection);
+        }
     };
-    let accepted = service::send_ping(pings, &sender.capabilities, &ping)
+
+    let accepted = service::send_ping(pings, &sender_capabilities, &ping)
         .await
         .map_err(|error| match error {
             SendError::IdentityRateLimited(limited) => ApiError::rate_limited(limited.retry_after),
@@ -189,6 +215,61 @@ async fn send_ping(
         accepted_at: format_timestamp(accepted.accepted_at),
         expires_at: format_timestamp(accepted.expires_at),
     }))
+}
+
+/// Verifies the request's proof and validates the ping it signs. Returns the
+/// ping to store, sent from `sender_origin`, and the sender's capabilities.
+fn verified_submission(
+    pings: &Pings,
+    request: SendPingRequest,
+    sender_origin: ClientIpHashes,
+) -> Result<(Capabilities, PingSubmission), ApiError> {
+    let credentials = CustomPop {
+        grant: request.grant,
+        pop: request.pop,
+    };
+    let signed =
+        verify_signed_ping(&credentials, &pings.homeserver).map_err(|error| match error {
+            PingProofError::CredentialTooLarge => ApiError::credential_too_large(),
+            PingProofError::Invalid => ApiError::invalid_authentication(),
+            PingProofError::InvalidHostClock => {
+                tracing::error!("host clock is before the Unix epoch");
+                ApiError::storage_unavailable()
+            }
+        })?;
+    let fields =
+        SignedPingFields::deserialize(signed.ping).map_err(|_| ApiError::invalid_request())?;
+
+    let path = PingPath::parse(&fields.path).map_err(|_| ApiError::invalid_path())?;
+    let recipient =
+        PublicKey::try_from_z32(&fields.recipient).map_err(|_| ApiError::invalid_recipient())?;
+    let payload =
+        fields
+            .payload
+            .map(PingPayload::new)
+            .transpose()
+            .map_err(|error| match error {
+                InvalidPingPayload::Empty | InvalidPingPayload::ContainsNul => {
+                    ApiError::invalid_payload()
+                }
+                InvalidPingPayload::TooLarge => ApiError::payload_too_large(),
+            })?;
+    let ttl_seconds = pings
+        .ttl_policy
+        .resolve(fields.ttl_seconds)
+        .map_err(|_| ApiError::invalid_ttl())?;
+
+    let ping = PingSubmission {
+        sender: signed.sender,
+        // Pings are charged to the network they're sent from, so a user who
+        // switches networks escapes a full one at once.
+        sender_origin,
+        recipient,
+        path,
+        payload,
+        ttl_seconds,
+    };
+    Ok((signed.sender_capabilities, ping))
 }
 
 fn capacity_error_response(limit: CapacityExceeded) -> ApiError {

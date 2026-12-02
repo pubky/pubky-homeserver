@@ -7,9 +7,7 @@ use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
 
 use super::session::Session;
-use crate::client::constructor::Client;
 use crate::js_error::{JsResult, PubkyError, PubkyErrorName, deserialize_ts, serialize_ts};
-use crate::wrappers::keys::PublicKey;
 
 /// A pending ping, as its recipient receives it.
 #[derive(Serialize, Deserialize, Tsify)]
@@ -124,8 +122,8 @@ pub struct AcceptedPing {
 /// Your inbox through your grant session: open and close inboxes, receive the
 /// pings your capabilities cover, and send pings to other users.
 ///
-/// Run one receive loop per app: fetch, store the pings durably, acknowledge
-/// them, then process them.
+/// Run one receive loop per app: fetch, handle the pings, then acknowledge
+/// them.
 #[wasm_bindgen]
 pub struct Inbox(pub(crate) pubky::Inbox);
 
@@ -162,9 +160,13 @@ impl Inbox {
         Ok(())
     }
 
-    /// Sends a ping to its recipient: finds the recipient's homeserver, signs
-    /// in there as a sender unless this session already did, and sends.
-    /// Retrying is safe.
+    /// Sends a ping to its recipient: finds the recipient's homeserver and
+    /// sends the ping there, signed with this session's grant. You need no
+    /// account or session there.
+    ///
+    /// Creates the ping in its inbox, or replaces your pending ping there.
+    /// Retrying is safe. The homeserver accepts a signed ping for 120
+    /// seconds, so the device's clock must be roughly right.
     pub async fn send(&self, ping: Ts<OutgoingPing>) -> JsResult<Ts<AcceptedPing>> {
         let accepted = self.0.send(&outgoing_ping(&ping)?).await?;
         serialize_ts(&AcceptedPing {
@@ -203,70 +205,12 @@ impl Inbox {
 
     /// Removes the pings in the revision you received. A ping its sender
     /// replaced since stays pending. Needs write capability on each inbox's
-    /// `.inbox` file; others are ignored. Acknowledge only pings you have stored.
+    /// `.inbox` file; others are ignored. Acknowledge only pings you no
+    /// longer need the homeserver to keep.
     pub async fn acknowledge(&self, pings: Ts<ReceivedPings>) -> JsResult<()> {
         let ReceivedPings(pings) = deserialize_ts(&pings)?;
         let pings: Vec<pubky::ReceivedPing> = pings.into_iter().map(Into::into).collect();
         self.0.acknowledge(&pings).await?;
-        Ok(())
-    }
-}
-
-/// A sender session at one homeserver: it sends pings to that homeserver's users.
-///
-/// `session.inbox.send` manages these for you. Use this class to control
-/// sign-ins, for example to persist sessions with `token` and
-/// `InboxSender.restore`. When a send fails with `401`, sign in again.
-#[wasm_bindgen]
-pub struct InboxSender(pubky::InboxSender);
-
-#[wasm_bindgen]
-impl InboxSender {
-    /// Signs the session's user in as a sender at `homeserver`, the recipients'
-    /// homeserver. Find it with `pubky.getHomeserverOf(recipient)`.
-    #[wasm_bindgen(js_name = "signIn")]
-    pub async fn sign_in(session: &Session, homeserver: &PublicKey) -> JsResult<InboxSender> {
-        Ok(Self(
-            pubky::InboxSender::sign_in(&session.0, &homeserver.0).await?,
-        ))
-    }
-
-    /// A sender session from a token that `token` returned earlier.
-    pub fn restore(client: &Client, homeserver: &PublicKey, token: String) -> InboxSender {
-        Self(pubky::InboxSender::restore(
-            client.0.clone(),
-            homeserver.0.clone(),
-            token,
-        ))
-    }
-
-    /// The bearer token, for persisting the session. Store it as you would a
-    /// password: anyone who holds it can send as this user.
-    #[wasm_bindgen(getter)]
-    pub fn token(&self) -> String {
-        self.0.token().to_owned()
-    }
-
-    /// The homeserver this session sends to.
-    #[wasm_bindgen(getter)]
-    pub fn homeserver(&self) -> PublicKey {
-        PublicKey(self.0.homeserver().clone())
-    }
-
-    /// Creates the ping in its inbox, or replaces your pending ping there.
-    /// Retrying is safe.
-    pub async fn send(&self, ping: Ts<OutgoingPing>) -> JsResult<Ts<AcceptedPing>> {
-        let accepted = self.0.send(&outgoing_ping(&ping)?).await?;
-        serialize_ts(&AcceptedPing {
-            accepted_at: accepted.accepted_at,
-            expires_at: accepted.expires_at,
-        })
-    }
-
-    /// Ends this sender session on the homeserver.
-    #[wasm_bindgen(js_name = "signOut")]
-    pub async fn sign_out(&self) -> JsResult<()> {
-        self.0.clone().sign_out().await?;
         Ok(())
     }
 }

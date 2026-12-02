@@ -49,7 +49,7 @@ pub use actors::SessionInfo;
 pub use actors::deep_links;
 #[doc(inline)]
 pub use actors::inbox::{
-    AcceptedPing, FetchOptions, Inbox, InboxSender, MAX_FETCH_WAIT, OutgoingPing, ReceivedPing,
+    AcceptedPing, FetchOptions, Inbox, MAX_FETCH_WAIT, OutgoingPing, ReceivedPing,
 };
 #[doc(inline)]
 pub use actors::{

@@ -9,7 +9,7 @@ use opentelemetry::{
     KeyValue,
 };
 
-use super::{pings::PingCapacity, sender_session::SenderSessionCapacity};
+use super::pings::PingCapacity;
 use crate::observability::Metrics;
 
 /// Bucket bounds of how long a full inbox's pings piled up: a minute, 10
@@ -52,14 +52,12 @@ impl SendOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CleanupJob {
     Pings,
-    SenderSessions,
 }
 
 impl CleanupJob {
     const fn label(self) -> &'static str {
         match self {
             Self::Pings => "pings",
-            Self::SenderSessions => "sender_sessions",
         }
     }
 }
@@ -163,11 +161,9 @@ impl InboxMetrics {
     pub(crate) fn observe_capacity(
         metrics: &Metrics,
         ping_capacity: PingCapacity,
-        session_capacity: SenderSessionCapacity,
     ) -> Vec<ObservableGauge<u64>> {
         let meter = metrics.meter();
         let pending_pings_limit = ping_capacity.pending_pings_limit();
-        let replay_records_limit = session_capacity.replay_records_limit();
         vec![
             meter
                 .u64_observable_gauge("inbox_pending_pings")
@@ -182,20 +178,6 @@ impl InboxMetrics {
                 .u64_observable_gauge("inbox_pending_pings_limit")
                 .with_description("The homeserver-wide limit on pending pings")
                 .with_callback(move |observer| observer.observe(pending_pings_limit, &[]))
-                .build(),
-            meter
-                .u64_observable_gauge("inbox_replay_records")
-                .with_description(
-                    "Unexpired replay records of sender sign-ins, as estimated for their limit",
-                )
-                .with_callback(move |observer| {
-                    observer.observe(session_capacity.estimated_replay_records(), &[]);
-                })
-                .build(),
-            meter
-                .u64_observable_gauge("inbox_replay_records_limit")
-                .with_description("The limit on unexpired replay records of sender sign-ins")
-                .with_callback(move |observer| observer.observe(replay_records_limit, &[]))
                 .build(),
         ]
     }

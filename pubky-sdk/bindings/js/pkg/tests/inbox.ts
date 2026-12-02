@@ -1,5 +1,5 @@
 import test from "tape";
-import { InboxSender, Keypair, PublicKey, Pubky, type ReceivedPing } from "../index.js";
+import { Keypair, PublicKey, Pubky, type ReceivedPing } from "../index.js";
 import { assertPubkyError, createSignupToken, getStatusCode } from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
@@ -46,32 +46,14 @@ test("inbox: a sender pings a recipient who fetches and acknowledges it", async 
   t.end();
 });
 
-test("inbox: a restored sender session sends until it's signed out", async t => {
+test("inbox: a recipient without that inbox gets no ping", async t => {
   const sdk = Pubky.testnet();
+  const sender = await signUp(sdk);
   const recipient = await signUp(sdk);
-  const sender = await InboxSender.signIn(await signUp(sdk), HOMESERVER);
-  const restored = InboxSender.restore(sdk.client, sender.homeserver, sender.token);
-  const ping = { recipient: recipient.info.publicKey.z32(), inbox: CHAT };
-
-  await restored.send(ping);
-  await sender.signOut();
-  try {
-    await restored.send(ping);
-    t.fail("a signed-out sender session can't send");
-  } catch (error) {
-    assertPubkyError(t, error);
-    t.equal(getStatusCode(error), 401);
-  }
-  t.end();
-});
-
-test("inbox: a recipient without an account on the homeserver has no inbox", async t => {
-  const sdk = Pubky.testnet();
-  const sender = await InboxSender.signIn(await signUp(sdk), HOMESERVER);
 
   try {
-    await sender.send({ recipient: Keypair.random().publicKey.z32(), inbox: CHAT });
-    t.fail("sending to a stranger must fail");
+    await sender.inbox.send({ recipient: recipient.info.publicKey.z32(), inbox: "/pub/inbox.test/unopened/" });
+    t.fail("sending to an inbox that isn't open must fail");
   } catch (error) {
     assertPubkyError(t, error);
     t.equal(getStatusCode(error), 404);

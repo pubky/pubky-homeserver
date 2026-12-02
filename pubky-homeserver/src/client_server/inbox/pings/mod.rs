@@ -8,11 +8,13 @@
 //! Deleting the marker deletes the inbox's pings, through database triggers
 //! from the inbox migration.
 //!
-//! A send first checks that the sender's capabilities allow writing to the
-//! ping's path, then takes a token from the send rates per identity and per
-//! origin IP, then waits for its turn in memory: one send at a time per sender
-//! and per recipient, and at most half the connection pool for all sends
-//! together. Then one transaction takes the sender's and the recipient's
+//! A send carries a proof the sender signed with their grant, which contains
+//! the ping; see [`ping_proof`]. A request whose origin IP has no send left is
+//! rejected before its body is read. Then the proof is verified, the send
+//! takes a token from the send rates per identity and per origin IP, the
+//! sender's capabilities must allow writing to the ping's path, and the send
+//! waits for its turn in memory: one send at a time per sender and per
+//! recipient, and at most half the connection pool for all sends together. Then one transaction takes the sender's and the recipient's
 //! advisory locks, checks that the inbox is open and locks its marker, counts
 //! the pending pings the limits apply to, creates or replaces the ping, and
 //! notifies the recipient. PostgreSQL delivers the notification only on
@@ -20,8 +22,13 @@
 //!
 //! # Delivery invariants
 //!
-//! - **The sender comes only from the sender session.** Request bodies reject
-//!   unknown fields, including `sender`.
+//! - **The sender is whoever signed the grant of the ping's proof.** The
+//!   signed ping rejects unknown fields, including `sender`.
+//! - **Every request that gets past the origin's send rate takes a send from
+//!   it**, also one with an invalid proof or an invalid ping, so no request
+//!   costs a signature check for free. Only a send its sender's own rate
+//!   rejects takes none: a sender over its rate then can't use up the rate
+//!   its origin shares with others.
 //! - **A ping's path scopes it like a file at that path.** Sending needs write
 //!   capability on it, fetching read capability, and acknowledging write
 //!   capability, so one app can neither read, inject, nor drop another app's
@@ -63,6 +70,7 @@ mod http;
 pub(crate) mod limits;
 mod long_polls;
 mod notifier;
+mod ping_proof;
 mod ping_repository;
 mod send_queue;
 mod send_rate;
@@ -74,6 +82,7 @@ pub(crate) use capacity::PingCapacity;
 pub(crate) use cleanup::run_cleanup_worker;
 pub(crate) use http::router;
 
+use pubky_common::crypto::PublicKey;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
@@ -88,6 +97,8 @@ use crate::InboxToml;
 #[derive(Clone)]
 pub(crate) struct Pings {
     db: PgPool,
+    /// The audience every ping proof must name.
+    homeserver: PublicKey,
     notifier: PingNotifier,
     long_polls: LongPolls,
     capacity: PingCapacity,
@@ -109,6 +120,7 @@ impl Pings {
     /// counted.
     pub(crate) async fn start(
         db: PgPool,
+        homeserver: PublicKey,
         ip_hash_pepper: IpHashPepper,
         config: &InboxToml,
         metrics: InboxMetrics,
@@ -127,6 +139,7 @@ impl Pings {
             ttl_policy: TtlPolicy::new(config),
             metrics,
             db,
+            homeserver,
         })
     }
 

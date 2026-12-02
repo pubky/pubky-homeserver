@@ -15,8 +15,6 @@ pub(crate) enum AdvisoryLock {
     PingSender = 1,
     /// Serializes changes to one recipient's pending pings.
     PingRecipient = 2,
-    /// Serializes changes to one sender's inbox sessions.
-    SenderSessionIdentity = 3,
 }
 
 impl AdvisoryLock {

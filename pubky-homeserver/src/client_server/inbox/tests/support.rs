@@ -152,24 +152,6 @@ impl TestApp {
         }
     }
 
-    /// Exchanges the grant's credentials for a sender session from `client_ip`.
-    pub async fn sign_in_sender_from(&self, sender: &TestSender, client_ip: &str) -> TestResponse {
-        let body = sender.session_request(&self.homeserver());
-        self.request_from(client_ip, Method::POST, "/inbox/session", None, Some(&body))
-            .await
-    }
-
-    /// Signs the sender in and returns its token.
-    pub async fn sender_token(&self, sender: &TestSender) -> String {
-        self.sender_token_from(sender, DEFAULT_CLIENT_IP).await
-    }
-
-    pub async fn sender_token_from(&self, sender: &TestSender, client_ip: &str) -> String {
-        let response = self.sign_in_sender_from(sender, client_ip).await;
-        assert_eq!(response.status, StatusCode::CREATED, "{}", response.body);
-        response.body["access_token"].as_str().unwrap().to_owned()
-    }
-
     /// Creates a user of this homeserver, signs them in with a root grant
     /// session, as an app would, and opens their inbox [`DEFAULT_INBOX`].
     pub async fn sign_up_recipient(&self) -> TestRecipient {
@@ -260,20 +242,30 @@ impl TestApp {
         response.body["token"].as_str().unwrap().to_owned()
     }
 
-    /// Sends a ping with `token` from the default client IP.
-    pub async fn send_ping(&self, token: &str, ping: &Value) -> TestResponse {
-        self.send_ping_from(DEFAULT_CLIENT_IP, token, ping).await
+    /// Sends `ping`, signed by `sender` now, from the default client IP.
+    pub async fn send_ping(&self, sender: &TestSender, ping: &Value) -> TestResponse {
+        self.send_ping_from(DEFAULT_CLIENT_IP, sender, ping).await
     }
 
-    pub async fn send_ping_from(&self, client_ip: &str, token: &str, ping: &Value) -> TestResponse {
-        self.request_from(
-            client_ip,
-            Method::POST,
-            "/inbox/pings",
-            Some(token),
-            Some(ping),
-        )
-        .await
+    pub async fn send_ping_from(
+        &self,
+        client_ip: &str,
+        sender: &TestSender,
+        ping: &Value,
+    ) -> TestResponse {
+        let request = sender.send_request(&self.homeserver(), ping);
+        self.post_send_request_from(client_ip, &request).await
+    }
+
+    /// Posts a prepared send request, valid or not, from the default client IP.
+    pub async fn post_send_request(&self, request: &Value) -> TestResponse {
+        self.post_send_request_from(DEFAULT_CLIENT_IP, request)
+            .await
+    }
+
+    pub async fn post_send_request_from(&self, client_ip: &str, request: &Value) -> TestResponse {
+        self.request_from(client_ip, Method::POST, "/inbox/pings", None, Some(request))
+            .await
     }
 
     /// Fetches with `query`, for example `?wait=5`.
@@ -335,7 +327,8 @@ impl TestRecipient {
 }
 
 /// A sender: a user's root key, an app's client key, and the grant binding
-/// them. Senders don't need an account on the recipient's homeserver.
+/// them. Senders don't need an account on the recipient's homeserver: they
+/// sign each ping.
 pub(super) struct TestSender {
     pub root: Keypair,
     pub client: Keypair,
@@ -385,12 +378,13 @@ impl TestSender {
         self.root.public_key().z32()
     }
 
-    /// A valid sign-in body for `homeserver`'s inbox, signed now.
-    pub fn session_request(&self, homeserver: &PublicKey) -> Value {
-        self.session_request_with(&session_data(homeserver), now_unix())
+    /// A valid request that sends `ping` to `homeserver`'s inbox, signed now.
+    pub fn send_request(&self, homeserver: &PublicKey, ping: &Value) -> Value {
+        self.send_request_with(&ping_proof_data(homeserver, ping), now_unix())
     }
 
-    pub fn session_request_with(&self, data: &Value, issued_at: u64) -> Value {
+    /// A send request whose proof signs `data` at `issued_at`.
+    pub fn send_request_with(&self, data: &Value, issued_at: u64) -> Value {
         let proof = self.sign_proof(&self.client, data, issued_at);
         json!({ "grant": self.jws, "pop": proof })
     }
@@ -407,9 +401,10 @@ impl TestSender {
     }
 }
 
-/// The proof data a correctly configured client signs for `homeserver`.
-pub(super) fn session_data(homeserver: &PublicKey) -> Value {
-    json!({ "type": "pubky-inbox-session-v1", "audience": homeserver.z32() })
+/// The proof data a correctly configured client signs to send `ping` to
+/// `homeserver`'s inbox.
+pub(super) fn ping_proof_data(homeserver: &PublicKey, ping: &Value) -> Value {
+    json!({ "type": "pubky-inbox-ping-v1", "audience": homeserver.z32(), "ping": ping })
 }
 
 /// The app directory the tests' inboxes are in.

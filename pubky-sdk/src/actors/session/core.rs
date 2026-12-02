@@ -6,7 +6,6 @@ use reqwest::{Method, Response};
 use super::SessionInfo;
 
 use super::credential::SessionCredential;
-use crate::actors::inbox::InboxSenders;
 use crate::client::user_endpoint_url;
 use crate::errors::Error;
 use crate::{PubkyHttpClient, Result, SessionStorage, cross_log};
@@ -60,8 +59,6 @@ use crate::{PubkyHttpClient, Result, SessionStorage, cross_log};
 pub struct PubkySession {
     pub(crate) client: PubkyHttpClient,
     pub(crate) credential: Arc<dyn SessionCredential>,
-    /// Sender sessions at other homeservers' inboxes, shared by clones.
-    pub(crate) inbox_senders: InboxSenders,
 }
 
 impl PubkySession {
@@ -72,11 +69,7 @@ impl PubkySession {
         client: PubkyHttpClient,
         credential: Arc<dyn SessionCredential>,
     ) -> Self {
-        Self {
-            client,
-            credential,
-            inbox_senders: InboxSenders::default(),
-        }
+        Self { client, credential }
     }
 
     /// Returns the current session info.
@@ -196,7 +189,6 @@ impl std::fmt::Debug for PubkySession {
         ds.field("client", &self.client);
         ds.field("credential", &self.credential);
         ds.field("info", &self.info());
-        ds.field("inbox_senders", &self.inbox_senders);
         ds.finish()
     }
 }

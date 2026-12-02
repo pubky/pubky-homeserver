@@ -41,9 +41,10 @@ use crate::client_server::inbox::metrics::{InboxMetrics, SendOutcome};
 /// [`ping_repository::count_pending_pings`].
 ///
 /// Before anything else, the send takes a token from the send rates, which
-/// count every send, replacements and sends to unknown recipients included.
-/// Then it waits for its turn in the send queues, so it never holds a
-/// database connection while it waits for another send.
+/// count every send, replacements, sends to paths the sender may not write,
+/// and sends to unknown recipients included. Then it waits for its turn in
+/// the send queues, so it never holds a database connection while it waits
+/// for another send.
 ///
 /// An accepted send is counted in the metrics as created or replaced.
 pub(crate) async fn send_ping(
@@ -51,13 +52,13 @@ pub(crate) async fn send_ping(
     sender_capabilities: &Capabilities,
     ping: &PingSubmission,
 ) -> Result<AcceptedPing, SendError> {
-    if !sender_capabilities.permits(ping.path.as_storage_path(), Action::Write) {
-        return Err(SendError::PathNotPermitted);
-    }
-
     pings
         .send_rate_limit
         .try_take(&ping.sender, &ping.sender_origin, std::time::Instant::now())?;
+
+    if !sender_capabilities.permits(ping.path.as_storage_path(), Action::Write) {
+        return Err(SendError::PathNotPermitted);
+    }
 
     let _turn = pings
         .send_queues

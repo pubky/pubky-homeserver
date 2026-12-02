@@ -4,6 +4,10 @@
 //! sender writes: replacing a pending ping is free of capacity, yet costs a
 //! database write and a notification. These limits bound that rate. Every send
 //! counts, replacements and sends rejected for capacity included.
+//!
+//! The limit per origin IP also bounds the signature checks a client can
+//! cause. Identities are free, so only the origin can pay for a request whose
+//! proof is invalid: such a request takes a send from its origin too.
 
 use std::time::{Duration, Instant};
 
@@ -76,6 +80,25 @@ impl SendRateLimit {
         self.per_origin_ip
             .try_take(origin, now)
             .map_err(SendRateRejection::Origin)
+    }
+
+    /// Reports whether `origin` has a send left at `now`, without taking it.
+    /// Lets a request from an origin that has none be rejected before its
+    /// body is read.
+    pub(crate) fn check_origin(
+        &self,
+        origin: &ClientIpHashes,
+        now: Instant,
+    ) -> Result<(), RateLimited> {
+        self.per_origin_ip.check(origin, now)
+    }
+
+    /// Takes a send from `origin` for a request that was rejected before its
+    /// sender was known, so that such requests aren't free. If `origin` has
+    /// none left, there is nothing to take, and the request is rejected
+    /// either way.
+    pub(crate) fn charge_rejected_request(&self, origin: &ClientIpHashes, now: Instant) {
+        let _ = self.per_origin_ip.try_take(origin, now);
     }
 }
 

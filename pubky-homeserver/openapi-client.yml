@@ -111,8 +111,9 @@ info:
     path is that file's path, such as `/pub/example.com/.inbox`. Deleting the
     file closes the inbox and deletes its pending pings.
 
-    - **Senders** can be users of any homeserver. They exchange a custom grant
-      proof for a sender token at `POST /inbox/session` and send with it.
+    - **Senders** can be users of any homeserver and need no session here.
+      Each send carries the sender's grant and a custom proof that contains
+      the ping.
     - **Recipients** fetch and acknowledge with their grant session from
       `POST /auth/grant/session`. Cookie sessions get `401`.
     - **The `.inbox` file scopes the inbox's pings.** Sending and
@@ -1365,134 +1366,25 @@ paths:
           description: The session lacks read capability for a requested private path.
         '404':
           description: A requested user was not found.
-  "/inbox/session":
-    post:
-      tags:
-      - Inbox
-      summary: Sign in as a sender
-      description: |-
-        Verifies a root-signed grant and a custom proof signed by the grant's
-        client key, and issues a sender session for the grant's issuer. The
-        sender needs no account on this homeserver.
-
-        Create the credentials with the SDK's `createCustomPop`, signing exactly
-        `{"type": "pubky-inbox-session-v1", "audience": "<this homeserver's public key in z-base-32>"}`.
-        Both values compare byte for byte. A proof is rejected once it's 120
-        seconds old, or if its `iat` is more than 30 seconds in the future, and
-        each proof is accepted once. Sign a fresh proof for every attempt.
-
-        The session lasts up to a year, never longer than the grant, and ends
-        after 30 days without use. An identity holds at most 10 sessions;
-        another ends the oldest. Revoking the grant doesn't end the session.
-
-        Every attempt counts against the sign-in limit of the client network,
-        500 a day and 50 at once by default.
-      operationId: createInboxSession
-      security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              "$ref": "#/components/schemas/InboxSessionCredentials"
-      responses:
-        '201':
-          description: Session created.
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/InboxSession"
-        '400':
-          description: "`invalid_request`: malformed JSON, a missing field, or an unknown field."
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/InboxError"
-        '401':
-          description: |-
-            `invalid_authentication`: the credentials were rejected. The response
-            doesn't say which check failed.
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/InboxError"
-        '413':
-          description: |-
-            `request_too_large`: the body exceeds 73,728 bytes.
-            `credential_too_large`: `grant` exceeds 65,536 bytes or `pop` 4,096 bytes.
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/InboxError"
-        '415':
-          description: "`unsupported_media_type`: `Content-Type` isn't `application/json`."
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/InboxError"
-        '429':
-          description: |-
-            `rate_limited`: the client network has used its sign-ins, or 8 sign-ins
-            of the identity are in progress. `auth_capacity_exceeded`: the
-            homeserver holds the maximum number of consumed proofs. Retry after
-            `Retry-After` with a fresh proof.
-          headers:
-            Retry-After:
-              "$ref": "#/components/headers/InboxRetryAfter"
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/InboxError"
-        '503':
-          description: "`storage_unavailable`: retry with backoff and a fresh proof."
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/InboxError"
-    get:
-      tags:
-      - Inbox
-      summary: Check a sender session
-      description: |-
-        Reports whose session the token belongs to and the latest it can end.
-        Counts as use, like any request with the session.
-      operationId: getInboxSession
-      security:
-      - inboxSenderAuth: []
-      responses:
-        '200':
-          description: The session is active.
-          content:
-            application/json:
-              schema:
-                "$ref": "#/components/schemas/InboxSessionStatus"
-        '401':
-          "$ref": "#/components/responses/InboxUnauthenticated"
-    delete:
-      tags:
-      - Inbox
-      summary: Sign out a sender session
-      description: Ends the presented session. Other sessions of the identity stay valid.
-      operationId: deleteInboxSession
-      security:
-      - inboxSenderAuth: []
-      responses:
-        '204':
-          description: Session ended.
-        '401':
-          "$ref": "#/components/responses/InboxUnauthenticated"
   "/inbox/pings":
     post:
       tags:
       - Inbox
       summary: Send or replace a ping
       description: |-
-        Stores the ping in the recipient's inbox at `path`, which must be an
+        Stores the ping that the request's proof contains. The request needs
+        no session: the grant and the proof authenticate it.
+
+        The ping goes to the recipient's inbox at `path`, which must be an
         existing `.inbox` file of a user of this homeserver who isn't
-        disabled. The sender is always the session's identity, and the
-        session's grant needs write capability on `path`. Each sender has at
-        most one pending ping per inbox, so a new one replaces it. Creation and
+        disabled. The sender is the identity that signed the grant, and the
+        grant needs write capability on `path`. Each sender has at most one
+        pending ping per inbox, so a new one replaces it. Creation and
         replacement return the same response, so retrying is safe.
+
+        A proof is accepted until it's 120 seconds old, and rejected if it's
+        dated more than 30 seconds in the future. Proofs aren't recorded, so
+        the same request can be sent again while its proof is accepted.
 
         Creating a ping must fit the limits on pending pings: per sender, per
         client network, per recipient across their inboxes, per inbox, per
@@ -1501,8 +1393,7 @@ paths:
         allowance per client network in an inbox shrinks as other networks
         fill the inbox. Replacing a pending ping always fits.
       operationId: sendInboxPing
-      security:
-      - inboxSenderAuth: []
+      security: []
       requestBody:
         required: true
         content:
@@ -1518,18 +1409,27 @@ paths:
                 "$ref": "#/components/schemas/InboxAcceptedPing"
         '400':
           description: |-
-            `invalid_request`, `invalid_path`, `invalid_recipient`,
-            `invalid_payload`, or `invalid_ttl`.
+            `invalid_request`: the body is malformed, or the signed ping has a
+            missing or unknown field. `invalid_path`, `invalid_recipient`,
+            `invalid_payload`, or `invalid_ttl`: a field of the signed ping is
+            invalid.
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/InboxError"
         '401':
-          "$ref": "#/components/responses/InboxUnauthenticated"
+          description: |-
+            `invalid_authentication`: a signature is invalid, the grant
+            expired, the proof isn't a ping proof for this homeserver, or it's
+            too old or dated in the future. The response doesn't say which.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
         '403':
           description: |-
-            `path_not_permitted`: the capabilities of the session's grant don't
-            allow writing to the ping's path.
+            `path_not_permitted`: the capabilities of the grant don't allow
+            writing to the ping's path.
           content:
             application/json:
               schema:
@@ -1538,7 +1438,7 @@ paths:
           description: |-
             `inbox_not_found`: the recipient isn't a user of this homeserver,
             is disabled, or has no `.inbox` file at `path`. Check the path, or
-            look up the recipient's homeserver and sign in there.
+            look up the recipient's homeserver again.
           content:
             application/json:
               schema:
@@ -1546,7 +1446,8 @@ paths:
         '413':
           description: |-
             `payload_too_large`: the payload exceeds 512 UTF-8 bytes.
-            `request_too_large`: the body exceeds 8,192 bytes.
+            `credential_too_large`: `grant` exceeds 16,384 bytes or `pop`
+            8,192 bytes. `request_too_large`: the body exceeds 24,640 bytes.
           content:
             application/json:
               schema:
@@ -1567,7 +1468,7 @@ paths:
             `rate_limited`: the identity sends more than 30 pings a minute or 10
             at once, or too many sends of it or to the recipient are in progress.
             `ip_rate_limited`: the client network sends too often, 300 a minute
-            and 100 at once by default.
+            and 100 at once by default. Rejected sends count too.
           headers:
             Retry-After:
               "$ref": "#/components/headers/InboxRetryAfter"
@@ -1734,10 +1635,6 @@ components:
       type: http
       scheme: bearer
       description: Grant-based bearer token from `POST /auth/grant/session`.
-    inboxSenderAuth:
-      type: http
-      scheme: bearer
-      description: Sender token from `POST /inbox/session`. Only sends pings.
     cookieAuth:
       type: apiKey
       in: cookie
@@ -1755,16 +1652,6 @@ components:
       schema:
         type: integer
         minimum: 1
-  responses:
-    InboxUnauthenticated:
-      description: |-
-        `unauthenticated`: the sender token is missing, malformed, unknown, or
-        signed out. `session_expired`: the session ended less than a minute
-        ago. After either, sign in again with a fresh proof.
-      content:
-        application/json:
-          schema:
-            "$ref": "#/components/schemas/InboxError"
   parameters:
     IfLockToken:
       name: If
@@ -1817,7 +1704,7 @@ components:
       type: string
       format: uuid
       description: One version of a ping. Compare revisions only for equality.
-    InboxSessionCredentials:
+    InboxSendPingRequest:
       type: object
       additionalProperties: false
       required:
@@ -1826,43 +1713,40 @@ components:
       properties:
         grant:
           type: string
-          maxLength: 65536
-          description: Root-signed compact grant JWS (`pubky-grant`).
+          maxLength: 16384
+          description: The sender's root-signed compact grant JWS (`pubky-grant`).
         pop:
           type: string
-          maxLength: 4096
+          maxLength: 8192
           description: |-
             Compact custom proof JWS (`pubky-custom-pop-v1`) signed by the
-            grant's client key, with the inbox session proof data.
-    InboxSession:
-      type: object
-      required:
-      - access_token
-      - expires_at
-      properties:
-        access_token:
-          type: string
-          description: Opaque sender token. Store it as you would a password.
-        expires_at:
-          type: string
-          format: date-time
-          description: |-
-            The latest the session can end: a year after creation, or when the
-            grant expires. It ends earlier after 30 days without use.
-    InboxSessionStatus:
-      type: object
-      required:
-      - identity
-      - expires_at
-      properties:
-        identity:
-          "$ref": "#/components/schemas/InboxPubkyId"
-        expires_at:
-          type: string
-          format: date-time
-    InboxSendPingRequest:
+            grant's client key. Its `data` is an `InboxPingProofData`.
+    InboxPingProofData:
       type: object
       additionalProperties: false
+      description: |-
+        The `data` a ping's proof signs. Sign it right before sending: the
+        homeserver accepts the proof for 120 seconds.
+      required:
+      - type
+      - audience
+      - ping
+      properties:
+        type:
+          type: string
+          const: pubky-inbox-ping-v1
+        audience:
+          allOf:
+          - "$ref": "#/components/schemas/InboxPubkyId"
+          description: |-
+            This homeserver's public key, compared byte for byte, so a proof
+            for one homeserver can't send at another.
+        ping:
+          "$ref": "#/components/schemas/InboxSignedPing"
+    InboxSignedPing:
+      type: object
+      additionalProperties: false
+      description: The ping to store. It has no `sender`; the sender signed the grant.
       required:
       - path
       - recipient
@@ -1985,7 +1869,6 @@ components:
               - inbox_not_found
               - path_not_permitted
               - unauthenticated
-              - session_expired
               - invalid_authentication
               - payload_too_large
               - request_too_large
@@ -1994,7 +1877,6 @@ components:
               - sender_limit
               - ip_limit
               - inbox_full
-              - auth_capacity_exceeded
               - rate_limited
               - ip_rate_limited
               - storage_unavailable

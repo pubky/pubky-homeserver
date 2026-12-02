@@ -6,19 +6,18 @@
 //! reads a payload. See `docs/INBOX.md` for the client flows and
 //! `docs/inbox-spam-resistance.md` for how the limits work together.
 //!
-//! - [`sender_session`]: senders, who can be users of any homeserver,
-//!   exchange a signed grant proof for a bearer token that can send.
-//! - [`pings`]: sending, receiving with long polling, and acknowledging.
-//!   Recipients use their normal grant session.
+//! [`pings`] holds sending, receiving with long polling, and acknowledging.
+//! Senders, who can be users of any homeserver, sign each ping with their
+//! grant. Recipients use their normal grant session.
 //!
-//! The rest are building blocks both use: the JSON error envelope, keyed
-//! hashes of client IPs, rate limits and queues in memory, approximate
-//! homeserver-wide caps, and advisory locks.
+//! The rest are its building blocks: the JSON error envelope, keyed hashes of
+//! client IPs, rate limits and queues in memory, the approximate
+//! homeserver-wide cap, and advisory locks.
 //!
 //! # Several replicas
 //!
 //! Correctness lives in PostgreSQL: limits count rows under advisory locks,
-//! proofs are consumed by a unique key, and expiry uses database time.
+//! and expiry uses database time. Verifying a send's proof needs no state.
 //! Rate limits, queues, and long-poll counts live in memory, so each replica
 //! keeps its own.
 
@@ -30,7 +29,6 @@ mod keyed_queue;
 mod metrics;
 pub(crate) mod pings;
 mod rate_limit;
-mod sender_session;
 #[cfg(test)]
 mod tests;
 
@@ -42,17 +40,14 @@ use pubky_common::crypto::Keypair;
 use sqlx::PgPool;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use self::{
-    client_ip_hash::IpHashPepper, metrics::InboxMetrics, pings::Pings,
-    sender_session::SenderSessions,
-};
+use self::{client_ip_hash::IpHashPepper, metrics::InboxMetrics, pings::Pings};
 use crate::{
     client_server::{auth::AuthState, cache_policy::CACHE_CONTROL_NO_STORE},
     observability::Metrics,
     InboxToml,
 };
 
-/// How long a sign-in or send waits in memory for its turn before it gives
+/// How long a send waits in memory for its turn before it gives
 /// up with `503 storage_unavailable`. Waiting longer means the database is
 /// too slow to keep up, and piling up more requests wouldn't help.
 const TURN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,7 +56,6 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(5);
 /// the background tasks stop when the last clone is dropped.
 #[derive(Clone)]
 pub(crate) struct Inbox {
-    sender_sessions: SenderSessions,
     pings: Pings,
     _background: Arc<BackgroundTasks>,
 }
@@ -74,12 +68,12 @@ struct BackgroundTasks {
 
 impl Inbox {
     /// Starts the inbox's background tasks: the ping notifier, the capacity
-    /// counts, the pruning of the rate limits, and the cleanup of expired
-    /// records. The proofs senders sign must name `keypair`'s public key, and
+    /// count, the pruning of the rate limits, and the cleanup of expired
+    /// pings. The proofs senders sign must name `keypair`'s public key, and
     /// the client IP hashes are keyed with a secret derived from it.
     ///
     /// # Errors
-    /// Fails if the notifier can't connect or a table can't be counted.
+    /// Fails if the notifier can't connect or the pings can't be counted.
     pub(crate) async fn start(
         db: PgPool,
         keypair: &Keypair,
@@ -90,36 +84,19 @@ impl Inbox {
         let ip_hash_pepper = IpHashPepper::derive_from(keypair);
         let inbox_metrics = InboxMetrics::new(metrics);
 
-        let sender_sessions = SenderSessions::start(
-            db.clone(),
-            keypair.public_key(),
-            ip_hash_pepper.clone(),
-            config,
-            stop.clone(),
-        )
-        .await?;
         let pings = Pings::start(
             db.clone(),
+            keypair.public_key(),
             ip_hash_pepper,
             config,
             inbox_metrics.clone(),
             stop.clone(),
         )
         .await?;
-        tokio::spawn(sender_session::run_cleanup_worker(
-            db.clone(),
-            inbox_metrics.clone(),
-            stop.clone(),
-        ));
         tokio::spawn(pings::run_cleanup_worker(db, inbox_metrics, stop.clone()));
 
-        let capacity_gauges = InboxMetrics::observe_capacity(
-            metrics,
-            pings.capacity().clone(),
-            sender_sessions.capacity().clone(),
-        );
+        let capacity_gauges = InboxMetrics::observe_capacity(metrics, pings.capacity().clone());
         Ok(Self {
-            sender_sessions,
             pings,
             _background: Arc::new(BackgroundTasks {
                 _stop_on_drop: stop.drop_guard(),
@@ -131,16 +108,14 @@ impl Inbox {
     /// The `/inbox/...` routes. Recipients' grant sessions resolve through
     /// `auth`. Waiting fetches end when `shutdown` is cancelled.
     ///
-    /// Merge them outside the client server's middleware: senders' tokens
-    /// aren't grant bearers, and the routes apply their own limits.
+    /// Merge them outside the client server's middleware: sends carry no
+    /// grant bearer, and the routes apply their own limits.
     pub(crate) fn router(&self, auth: AuthState, shutdown: CancellationToken) -> Router {
-        sender_session::router(self.sender_sessions.clone())
-            .merge(pings::router(self.pings.clone(), auth, shutdown))
-            .layer(middleware::map_response(no_store))
+        pings::router(self.pings.clone(), auth, shutdown).layer(middleware::map_response(no_store))
     }
 }
 
-/// Every inbox response is personal: tokens, identities, or pings.
+/// Every inbox response is personal: identities or pings.
 async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()

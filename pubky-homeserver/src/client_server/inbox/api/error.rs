@@ -127,14 +127,6 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn session_expired() -> Self {
-        Self::new(
-            StatusCode::UNAUTHORIZED,
-            "session_expired",
-            "The session has expired.",
-        )
-    }
-
     pub(crate) const fn invalid_authentication() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
@@ -189,14 +181,6 @@ impl ApiError {
             StatusCode::TOO_MANY_REQUESTS,
             "inbox_full",
             "The recipient inbox has reached its capacity.",
-        )
-    }
-
-    pub(crate) const fn auth_capacity_exceeded() -> Self {
-        Self::retryable_after_capacity_frees(
-            StatusCode::TOO_MANY_REQUESTS,
-            "auth_capacity_exceeded",
-            "The service can't create more sessions right now.",
         )
     }
 
