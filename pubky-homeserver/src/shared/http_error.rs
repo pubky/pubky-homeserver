@@ -95,10 +95,13 @@ impl HttpError {
     }
 
     pub fn too_many_requests(message: impl ToString, retry_after_secs: u64) -> HttpError {
-        Self {
-            retry_after_secs: Some(retry_after_secs),
-            ..Self::new_with_message(StatusCode::TOO_MANY_REQUESTS, message)
-        }
+        Self::new_with_message(StatusCode::TOO_MANY_REQUESTS, message)
+            .with_retry_after(retry_after_secs)
+    }
+
+    pub fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after_secs = Some(seconds);
+        self
     }
 }
 

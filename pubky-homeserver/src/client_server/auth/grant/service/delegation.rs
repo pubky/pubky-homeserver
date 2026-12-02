@@ -16,12 +16,13 @@ use crate::client_server::auth::grant::{
         pop_verifier::{PopProof, PopVerificationContext},
     },
     persistence::{
-        grant::{GrantRepository, NewGrant},
+        grant::{GrantEntity, GrantRepository, NewGrant},
         grant_session::GrantSessionRepository,
     },
     service_error::AuthServiceError,
 };
-use crate::persistence::sql::uexecutor;
+use crate::client_server::auth::AuthRevocation;
+use crate::persistence::sql::{uexecutor, UnifiedExecutor};
 
 impl GrantAuthService {
     /// Verify a parent, child and proof, then replace the child's current bearer.
@@ -120,15 +121,43 @@ impl GrantAuthService {
         self.verify_and_track_pop(pop_jws, &child.grant).await?;
         let user = self.find_user(parent).await?;
         let new_parent = NewGrant::parent(parent, user.id);
-        let mut new_child = NewGrant::child(&chain, user.id);
-        new_child.revoked_at = Some(Timestamp::now().as_seconds());
+        let new_child = NewGrant::child(&chain, user.id);
+        if new_parent.id == new_child.id {
+            return Err(AuthServiceError::GrantClaimsMismatch);
+        }
 
         let mut tx = self.sql_db.pool().begin().await?;
-        Self::store_grant(&new_parent, uexecutor!(tx)).await?;
-        let stored = Self::store_grant(&new_child, uexecutor!(tx)).await?;
-        Self::revoke_in_tx(&stored, false, &mut tx).await?;
+        // Revocation verifies signatures even for unusable grants. Only an
+        // exchange or reconnect can register an active parent.
+        Self::matching_grant(&new_parent, uexecutor!(tx)).await?;
+        let stored = Self::matching_grant(&new_child, uexecutor!(tx)).await?;
+        if let Some(stored) = stored {
+            Self::revoke_in_tx(&stored, false, &mut tx).await?;
+        } else {
+            GrantRepository::record_child_revocation(&chain, user.id, uexecutor!(tx)).await?;
+            AuthRevocation::UnseenGrant {
+                user_id: user.id,
+                grant_id: new_child.id,
+                parent_id: Some(new_parent.id),
+            }
+            .notify_in_transaction(uexecutor!(tx))
+            .await?;
+        }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// An optional grant row must describe the same signed claims.
+    async fn matching_grant(
+        grant: &NewGrant,
+        executor: &mut UnifiedExecutor<'_>,
+    ) -> Result<Option<GrantEntity>, AuthServiceError> {
+        match GrantRepository::get_by_id(&grant.id, executor).await {
+            Ok(stored) if stored.has_same_claims(grant) => Ok(Some(stored)),
+            Ok(_) => Err(AuthServiceError::GrantClaimsMismatch),
+            Err(sqlx::Error::RowNotFound) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Clear an app's reconnection block under a parent.
@@ -712,6 +741,35 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
+    async fn an_unseen_child_signout_is_scoped_to_its_parent() {
+        let d = ParentGrant::new().await;
+        let unseen = d.app(CHAT);
+        d.app_signout(&unseen).await.unwrap();
+        d.app_signout(&unseen).await.unwrap();
+        assert!(matches!(
+            d.service.get_grant(&d.parent.jti).await,
+            Err(AuthServiceError::GrantNotFound)
+        ));
+        assert!(matches!(
+            d.exchange(&unseen).await,
+            Err(AuthServiceError::GrantRevoked)
+        ));
+        d.exchange(&d.app(SHOP)).await.unwrap();
+
+        // A child proof cannot reserve the same ID under a different parent.
+        let other_parent = d.sibling();
+        let mut other = other_parent.app(CHAT);
+        other.child.grant.jti = unseen.child.grant.jti.clone();
+        let session = other_parent.exchange(&other).await.unwrap();
+        assert!(matches!(
+            d.app_signout(&unseen).await,
+            Err(AuthServiceError::GrantClaimsMismatch)
+        ));
+        other_parent.resolve(&session).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
     async fn proof_signout_accepts_expired_chains() {
         let d = ParentGrant::new().await;
         let mut expired = d.sibling();
@@ -1009,7 +1067,11 @@ mod tests {
         // Proof sign-out still works for the parent app and its apps.
         d.app_signout(&app).await.unwrap();
         d.parent_signout().await.unwrap();
-        let listed = d.service.list_active_grants(d.user_id).await.unwrap();
+        let listed = d
+            .service
+            .list_active_grants(d.user_id, None, None)
+            .await
+            .unwrap();
         assert!(listed.iter().all(|grant| grant.kind == GrantKind::Direct));
     }
 
@@ -1133,7 +1195,10 @@ mod tests {
             let service = d.service.clone();
             let user_id = d.user_id;
             async move {
-                let grants = service.list_active_grants(user_id).await.unwrap();
+                let grants = service
+                    .list_active_grants(user_id, None, None)
+                    .await
+                    .unwrap();
                 grants
                     .into_iter()
                     .map(|g| g.id.to_string())
@@ -1224,7 +1289,11 @@ mod tests {
         let app = d.app(CHAT);
         d.exchange(&app).await.unwrap();
 
-        let grants = d.service.list_active_grants(d.user_id).await.unwrap();
+        let grants = d
+            .service
+            .list_active_grants(d.user_id, None, None)
+            .await
+            .unwrap();
         assert_eq!(grants.len(), 3);
         let find = |id: &GrantId| grants.iter().find(|g| &g.id == id).unwrap();
         assert_eq!(find(&direct.jti).kind, GrantKind::Direct);
@@ -1238,7 +1307,11 @@ mod tests {
         GrantRepository::revoke(&d.parent.jti, &mut d.service.sql_db.pool().into())
             .await
             .unwrap();
-        let grants = d.service.list_active_grants(d.user_id).await.unwrap();
+        let grants = d
+            .service
+            .list_active_grants(d.user_id, None, None)
+            .await
+            .unwrap();
         assert_eq!(
             grants.iter().map(|g| &g.id).collect::<Vec<_>>(),
             vec![&direct.jti]

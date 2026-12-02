@@ -185,13 +185,29 @@ async function checkExchangeRefusals(user, parentApp, chat) {
   // The user removes the app in Ring: its next sign-in gets a 403, and the
   // request ends instead of waiting for a resume.
   await user.removeApp("chat");
-  const blocked = await complete(chat, (await call(chat, "app.start", CHAT_CAPS)).authorizationUrl);
-  assert.equal(blocked.ok, false);
-  assert.equal(blocked.error.data?.statusCode, 403);
-  assert.ok((await call(chat, "app.pending")) == null, "a blocked app leaves no pending request");
+  await call(chat, "app.arm", "failCancel");
+  const failedCommit = await complete(chat, (await call(chat, "app.start", CHAT_CAPS)).authorizationUrl);
+  assert.equal(failedCommit.ok, false);
+  assert.equal(failedCommit.error.name, "ClientStateError");
+  assert.equal((await call(chat, "app.pending")).status, "exchangePending");
+
+  const other = await open(chat.context(), new URL("/", chat.url()).href);
+  await call(chat, "app.arm", "holdLogout");
+  const refused = assert.rejects(call(chat, "app.resume"), error => error.pubky.data?.statusCode === 403);
+  await chat.waitForFunction(() => globalThis.harness?.app.logoutHeld());
+  assert.equal((await call(other, "app.rawFlow")).status, "cancelled");
+  const starting = call(other, "app.start", CHAT_CAPS);
+  try {
+    await other.waitForFunction(async () => (await globalThis.harness.app.rawFlow()).status === "awaitingCallback",
+      undefined, { timeout: 10000 });
+  } finally {
+    await call(chat, "app.releaseLogout");
+  }
+  const afterReconnect = await starting;
+  await refused;
+  await other.close();
   assert.equal(await user.children("chat"), 0);
-  // A new sign-in can start, and succeeds once the parent app reconnects the app.
-  const afterReconnect = await call(chat, "app.start", CHAT_CAPS);
+  // The request started in the other tab can now complete.
   await call(parentApp, "parentApp.reconnect", "chat");
   const reconnected = await complete(chat, afterReconnect.authorizationUrl);
   assert.equal(reconnected.ok, true, JSON.stringify(reconnected.error));

@@ -4,16 +4,17 @@
 //! grant-backed sessions. The homeserver decides whether the session has the
 //! root capability required to list and revoke grants.
 
-use pubky_common::auth::{grant_session_responses::GrantInfo, jws::GrantId};
+use pubky_common::auth::{
+    grant_session_responses::{GRANT_LIST_CURSOR_HEADER, GrantInfo, MAX_GRANT_LIST_PAGE_SIZE},
+    jws::GrantId,
+};
 use reqwest::Method;
 
 use crate::PubkySession;
-use crate::errors::Result;
+use crate::errors::{Error, RequestError, Result};
 use crate::util::read_json_body;
 
-/// Maximum size, inclusive, of a `/auth/grant/sessions` listing. A client-side
-/// bound: the homeserver returns every grant in one uncapped response, so an
-/// overflow fails the whole call.
+/// Maximum response size per page, including on homeservers that return a single array.
 const MAX_GRANT_LIST_BYTES: usize = 1024 * 1024;
 
 /// Account-level grant management for a signed-in user.
@@ -61,16 +62,55 @@ impl GrantManager {
     /// Calls `GET /auth/grant/sessions`. Requires a root-capability session;
     /// non-root sessions get `403 Forbidden` from the homeserver. Each entry's
     /// `kind` and `parent_id` group child grants under their parent grant.
+    /// Collects all pages when the homeserver supports pagination.
     ///
     /// # Errors
     /// - Propagates HTTP errors from the homeserver (`401`/`403` for invalid
     ///   auth or missing root capability).
     pub async fn list(&self) -> Result<Vec<GrantInfo>> {
-        let resp = self
-            .session
-            .send_account_request(Method::GET, "/auth/grant/sessions")
-            .await?;
-        read_json_body(resp, MAX_GRANT_LIST_BYTES, "/auth/grant/sessions response").await
+        let mut grants = Vec::new();
+        let mut cursor: Option<GrantId> = None;
+        let mut limit = MAX_GRANT_LIST_PAGE_SIZE;
+        loop {
+            let mut path = format!("/auth/grant/sessions?limit={limit}");
+            if let Some(id) = &cursor {
+                path.push_str("&cursor=");
+                path.push_str(id.as_str());
+            }
+            let resp = self
+                .session
+                .send_account_request(Method::GET, &path)
+                .await?;
+            let next = resp.headers().get(GRANT_LIST_CURSOR_HEADER).cloned();
+            let page: Vec<GrantInfo> =
+                match read_json_body(resp, MAX_GRANT_LIST_BYTES, "grant list page").await {
+                    // Direct grants can be larger than delegated grants.
+                    Err(Error::Request(RequestError::Oversized { .. })) if limit > 1 => {
+                        limit /= 2;
+                        continue;
+                    }
+                    result => result?,
+                };
+            if let Some(next) = next {
+                let last = page
+                    .last()
+                    .map(|g| &g.grant_id)
+                    .filter(|id| {
+                        id.as_str().as_bytes() == next.as_bytes()
+                            && cursor
+                                .as_ref()
+                                .is_none_or(|previous| previous.as_str() < id.as_str())
+                    })
+                    .ok_or_else(|| RequestError::DecodeJson {
+                        message: "invalid grant list continuation cursor".into(),
+                    })?;
+                cursor = Some(last.clone());
+                grants.extend(page);
+            } else {
+                grants.extend(page);
+                return Ok(grants);
+            }
+        }
     }
 
     /// Revoke a specific grant by id, killing all of its sessions.

@@ -4,11 +4,14 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
-use pubky_common::auth::{grant_session_responses::GrantInfo, jws::GrantId};
+use pubky_common::auth::{
+    grant_session_responses::{GrantInfo, GRANT_LIST_CURSOR_HEADER, MAX_GRANT_LIST_PAGE_SIZE},
+    jws::GrantId,
+};
 use serde::Deserialize;
 
 use super::crypto::jws_crypto::JwsCompact;
@@ -17,7 +20,7 @@ use super::service::GrantAuthService;
 use crate::client_server::auth::AuthSession;
 use crate::client_server::auth::AuthState;
 use crate::persistence::sql::signup_code::SignupCode;
-use crate::shared::{HttpError, HttpResult};
+use crate::shared::{split_list_page, HttpError, HttpResult};
 
 // ── Request/response types ─────────────────────────────────────────────────
 
@@ -174,24 +177,57 @@ pub async fn signout(
 
 // ── Grant management ───────────────────────────────────────────────────────
 
-/// `GET /sessions` — list all active grants for the authenticated user.
+#[derive(Deserialize)]
+pub(crate) struct GrantListParams {
+    limit: Option<u16>,
+    cursor: Option<GrantId>,
+}
+
+/// `GET /sessions` — list active grants, optionally one page at a time.
 ///
 /// Requires root capability.
 pub async fn list_grants(
     State(state): State<AuthState>,
     auth: AuthSession,
+    Query(params): Query<GrantListParams>,
 ) -> HttpResult<impl IntoResponse> {
     GrantAuthService::require_root_capability(&auth)?;
 
-    let user_id = state.grant_auth_service.resolve_user_id(&auth).await?;
-    let grants: Vec<GrantInfo> = state
+    let limit = params
+        .limit
+        .or(params.cursor.as_ref().map(|_| MAX_GRANT_LIST_PAGE_SIZE));
+    if limit.is_some_and(|n| !(1..=MAX_GRANT_LIST_PAGE_SIZE).contains(&n)) {
+        return Err(HttpError::bad_request(format!(
+            "limit must be between 1 and {MAX_GRANT_LIST_PAGE_SIZE}"
+        )));
+    }
+    let user_id = auth.user_id();
+    let grants = state
         .grant_auth_service
-        .list_active_grants(user_id)
-        .await?
-        .into_iter()
-        .map(grant_info_from_entity)
-        .collect();
-    Ok(Json(grants))
+        .list_active_grants(user_id, params.cursor.as_ref(), limit)
+        .await?;
+    let mut headers = HeaderMap::new();
+    let grants = if let Some(limit) = limit {
+        let (page, next) = split_list_page(grants, limit, |grant| grant.id.clone());
+        if let Some(id) = next {
+            headers.insert(
+                GRANT_LIST_CURSOR_HEADER,
+                id.as_str().parse().expect("a grant ID is base64url"),
+            );
+        }
+        page
+    } else {
+        grants
+    };
+    Ok((
+        headers,
+        Json(
+            grants
+                .into_iter()
+                .map(grant_info_from_entity)
+                .collect::<Vec<_>>(),
+        ),
+    ))
 }
 
 /// `DELETE /session/{gid}` — revoke a specific grant and all its sessions.

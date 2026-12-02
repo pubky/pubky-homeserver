@@ -5,8 +5,6 @@
 
 mod delegation;
 
-use std::collections::HashSet;
-
 use crate::persistence::sql::{signup_code::SignupCode, uexecutor, SqlDb, UnifiedExecutor};
 use crate::services::user_service::{UserEntity, UserService};
 use pubky_common::{
@@ -152,7 +150,7 @@ impl GrantAuthService {
         grant_id: &GrantId,
         auth: &AuthSession,
     ) -> Result<(), AuthServiceError> {
-        let user_id = self.resolve_user_id(auth).await?;
+        let user_id = auth.user_id();
         let mut tx = self.sql_db.pool().begin().await?;
         let stored = GrantRepository::get_by_id(grant_id, uexecutor!(tx)).await;
         match stored {
@@ -162,7 +160,13 @@ impl GrantAuthService {
             Ok(_) => return Err(AuthServiceError::GrantOwnershipMismatch),
             Err(sqlx::Error::RowNotFound) => {
                 GrantRepository::record_revocation(user_id, grant_id, uexecutor!(tx)).await?;
-                AuthRevocation::notify_grant_in_transaction(grant_id, uexecutor!(tx)).await?;
+                AuthRevocation::UnseenGrant {
+                    user_id,
+                    grant_id: grant_id.clone(),
+                    parent_id: None,
+                }
+                .notify_in_transaction(uexecutor!(tx))
+                .await?;
             }
             Err(e) => return Err(e.into()),
         }
@@ -240,17 +244,16 @@ impl GrantAuthService {
     pub async fn list_active_grants(
         &self,
         user_id: i32,
+        cursor: Option<&GrantId>,
+        limit: Option<u16>,
     ) -> Result<Vec<GrantEntity>, AuthServiceError> {
-        let mut grants =
-            GrantRepository::list_active_for_user(user_id, &mut self.sql_db.pool().into()).await?;
-        let active: HashSet<GrantId> = grants.iter().map(|grant| grant.id.clone()).collect();
-        grants.retain(|grant| {
-            grant
-                .parent_id
-                .as_ref()
-                .is_none_or(|parent_id| active.contains(parent_id))
-        });
-        Ok(grants)
+        Ok(GrantRepository::list_active_for_user(
+            user_id,
+            cursor,
+            limit,
+            &mut self.sql_db.pool().into(),
+        )
+        .await?)
     }
 
     /// Return session info for a grant session.
@@ -298,23 +301,14 @@ impl GrantAuthService {
         let grant = self.validate_active_grant_session_entity(&session).await?;
 
         Ok(GrantSession {
+            user_id: grant.user_id,
             user_key: grant.user_pubkey.clone(),
             capabilities: grant.capabilities,
             grant_id: session.grant_id,
+            parent_id: grant.parent_id,
             token_expires_at: session.expires_at as u64,
             token_hash: session.token_hash,
         })
-    }
-
-    /// Resolve the database user ID from an auth session.
-    pub async fn resolve_user_id(&self, auth: &AuthSession) -> Result<i32, AuthServiceError> {
-        match auth {
-            AuthSession::Grant(b) => {
-                let grant = self.get_grant(&b.grant_id).await?;
-                Ok(grant.user_id)
-            }
-            AuthSession::Cookie(c) => Ok(c.user_id),
-        }
     }
 
     /// Check that the session has root capability.
@@ -1345,7 +1339,10 @@ mod tests {
             .await
             .unwrap();
 
-        let grants = service.list_active_grants(user_id).await.unwrap();
+        let grants = service
+            .list_active_grants(user_id, None, None)
+            .await
+            .unwrap();
         assert_eq!(grants.len(), 1);
     }
 
@@ -1402,10 +1399,7 @@ mod tests {
             .await
             .unwrap();
 
-        let resolved = service
-            .resolve_user_id(&AuthSession::Grant(session))
-            .await
-            .unwrap();
+        let resolved = AuthSession::Grant(session).user_id();
         assert_eq!(resolved, user_id);
     }
 

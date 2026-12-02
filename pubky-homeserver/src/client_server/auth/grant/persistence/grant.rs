@@ -28,6 +28,7 @@ use crate::persistence::sql::{
 /// the grant ID, so the result doesn't depend on whether the revocation or the
 /// grant's first use committed first.
 const GRANT_REVOCATIONS_TABLE: &str = "grant_revocations";
+const CHILD_REVOCATIONS_TABLE: &str = "child_grant_revocations";
 
 /// Repository for grant CRUD operations.
 pub struct GrantRepository;
@@ -101,6 +102,7 @@ impl GrantRepository {
                 Func::coalesce([
                     Expr::col((GRANTS_TABLE, GrantIden::RevokedAt)),
                     Expr::col((GRANT_REVOCATIONS_TABLE, "revoked_at")),
+                    Expr::col((CHILD_REVOCATIONS_TABLE, "revoked_at")),
                 ]),
                 GrantIden::RevokedAt,
             )
@@ -118,6 +120,14 @@ impl GrantRepository {
                         Expr::col((GRANT_REVOCATIONS_TABLE, "grant_id"))
                             .eq(Expr::col((GRANTS_TABLE, GrantIden::Id))),
                     ),
+            )
+            .left_join(
+                CHILD_REVOCATIONS_TABLE,
+                Expr::cust(
+                    r#"child_grant_revocations."user" = grants."user"
+                    AND child_grant_revocations.parent_id = grants.parent_id
+                    AND child_grant_revocations.grant_id = grants.id"#,
+                ),
             )
             .to_owned()
     }
@@ -207,18 +217,58 @@ impl GrantRepository {
         Ok(())
     }
 
-    /// List all active (non-revoked, non-expired) grants for a user.
+    /// Record a proof-based signout without registering either grant.
+    pub async fn record_child_revocation(
+        chain: &GrantChain,
+        user_id: i32,
+        executor: &mut UnifiedExecutor<'_>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"INSERT INTO child_grant_revocations ("user", parent_id, grant_id, revoked_at)
+               VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING"#,
+        )
+        .bind(user_id)
+        .bind(chain.parent.jti.as_str())
+        .bind(chain.child.grant.jti.as_str())
+        .bind(time::Timestamp::now().as_seconds())
+        .execute(executor.get_con().await?)
+        .await?;
+        Ok(())
+    }
+
+    /// List active grants whose parents, if any, are also active. A bounded
+    /// query fetches one extra row to determine whether there is another page.
     pub async fn list_active_for_user<'a>(
         user_id: i32,
+        cursor: Option<&GrantId>,
+        limit: Option<u16>,
         executor: &mut UnifiedExecutor<'a>,
     ) -> Result<Vec<GrantEntity>, sqlx::Error> {
         let now = time::Timestamp::now().as_seconds();
-        let statement = Self::select_grant()
+        let mut statement = Self::select_grant();
+        statement
             .and_where(Expr::col((GRANTS_TABLE, GrantIden::User)).eq(user_id))
             .and_where(Expr::col((GRANTS_TABLE, GrantIden::RevokedAt)).is_null())
             .and_where(Expr::col((GRANT_REVOCATIONS_TABLE, "grant_id")).is_null())
+            .and_where(Expr::col((CHILD_REVOCATIONS_TABLE, "grant_id")).is_null())
             .and_where(Expr::col((GRANTS_TABLE, GrantIden::ExpiresAt)).gt(now))
-            .to_owned();
+            .and_where(Expr::cust_with_values(
+                r#"(grants.parent_id IS NULL OR EXISTS (
+                    SELECT 1 FROM grants p WHERE p.id = grants.parent_id AND p."user" = grants."user"
+                      AND p.revoked_at IS NULL AND p.expires_at > $1
+                      AND NOT EXISTS (SELECT 1 FROM grant_revocations r
+                                      WHERE r."user" = p."user" AND r.grant_id = p.id)
+                ))"#,
+                [now],
+            ));
+        let id = Expr::cust(r#"grants.id COLLATE "C""#);
+        if let Some(cursor) = cursor {
+            statement.and_where(id.clone().gt(cursor.as_str()));
+        }
+        statement.order_by_expr(id, sea_query::Order::Asc);
+        if let Some(limit) = limit {
+            statement.limit(u64::from(limit) + 1);
+        }
 
         let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
         let con = executor.get_con().await?;
@@ -260,6 +310,10 @@ impl GrantRepository {
                WHERE g.parent_id = $1 AND g.revoked_at IS NULL AND g.expires_at > $2
                AND NOT EXISTS (
                    SELECT 1 FROM grant_revocations r WHERE r."user" = g."user" AND r.grant_id = g.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM child_grant_revocations r WHERE r."user" = g."user"
+                   AND r.parent_id = g.parent_id AND r.grant_id = g.id
                )"#,
         )
         .bind(parent_id.as_str())
@@ -757,9 +811,10 @@ mod tests {
             .await
             .unwrap();
 
-        let list = GrantRepository::list_active_for_user(user.id, &mut db.pool().into())
-            .await
-            .unwrap();
+        let list =
+            GrantRepository::list_active_for_user(user.id, None, None, &mut db.pool().into())
+                .await
+                .unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, active_id);
     }
@@ -773,9 +828,10 @@ mod tests {
             .await
             .unwrap();
 
-        let list = GrantRepository::list_active_for_user(user.id, &mut db.pool().into())
-            .await
-            .unwrap();
+        let list =
+            GrantRepository::list_active_for_user(user.id, None, None, &mut db.pool().into())
+                .await
+                .unwrap();
         assert!(list.is_empty());
     }
 

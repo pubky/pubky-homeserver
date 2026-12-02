@@ -315,6 +315,9 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
         .layer(axum_middleware::from_fn(RequestTenant::resolve))
         .layer(CorsLayer::very_permissive().expose_headers([
             RETRY_AFTER,
+            HeaderName::from_static(
+                pubky_common::auth::grant_session_responses::GRANT_LIST_CURSOR_HEADER,
+            ),
             // Browsers must be able to read a granted lock.
             HeaderName::from_static("lock-token"),
             HeaderName::from_static("timeout"),
@@ -598,10 +601,10 @@ mod tests {
         assert!(response.headers().contains_key(header::RETRY_AFTER));
 
         // Retry-After is not CORS-safelisted, so browsers need it explicitly exposed.
-        // Lock-Token and Timeout ride along so browsers can read a granted lock.
+        // Browsers also read grant cursors and the lifetime of a granted lock.
         response.assert_header(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            "retry-after,lock-token,timeout",
+            "retry-after,pubky-next-cursor,lock-token,timeout",
         );
     }
 

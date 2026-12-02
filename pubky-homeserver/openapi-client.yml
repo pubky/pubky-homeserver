@@ -289,6 +289,12 @@ paths:
             or signup grant, a parent lifetime above 730 days or expiry more than 730
             days and one hour away, or an empty capability list or one above 4,096
             bytes
+          headers:
+            Retry-After:
+              description: Seconds until a parent with a valid lifetime enters the allowed expiry window. Other validation errors omit this header.
+              schema:
+                type: integer
+                minimum: 1
         '401':
           description: Invalid grant signature, expired grant, PoP verification failed,
             nonce replay, or grant revoked/expired. A replaced child is revoked.
@@ -384,6 +390,12 @@ paths:
           description: Invalid parent format, grant type, or timestamps, a parent
             lifetime above 730 days or expiry more than 730 days and one hour away, or
             an empty capability list or one above 4,096 bytes
+          headers:
+            Retry-After:
+              description: Seconds until a parent with a valid lifetime enters the allowed expiry window.
+              schema:
+                type: integer
+                minimum: 1
         '401':
           description: Invalid signature or proof, nonce replay, or parent revoked/expired
         '403':
@@ -400,17 +412,37 @@ paths:
         their children, identified by `kind` and `parent_id`. A child is left out
         once its parent is inactive.
       operationId: listGrants
+      parameters:
+      - in: query
+        name: limit
+        description: Maximum grants per page, in ascending grant ID order. Omitting both parameters returns the full array.
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 64
+      - in: query
+        name: cursor
+        description: Exclusive grant ID from the previous page. With a cursor the default page size is 64.
+        schema:
+          type: string
       security:
       - bearerAuth: []
       responses:
         '200':
           description: List of active grants
+          headers:
+            Pubky-Next-Cursor:
+              description: Last grant ID in this page. Present only when more grants are available.
+              schema:
+                type: string
           content:
             application/json:
               schema:
                 type: array
                 items:
                   "$ref": "#/components/schemas/GrantInfo"
+        '400':
+          description: Invalid cursor or page size
         '401':
           description: No valid session
         '403':

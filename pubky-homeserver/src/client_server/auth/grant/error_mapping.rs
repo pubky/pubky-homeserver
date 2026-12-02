@@ -12,6 +12,9 @@ impl From<AuthServiceError> for HttpError {
     fn from(error: AuthServiceError) -> Self {
         match error {
             AuthServiceError::InvalidGrant(ref inner) => match inner {
+                grant_verifier::Error::ParentExpiryAhead(seconds) => {
+                    HttpError::bad_request(error.to_string()).with_retry_after(*seconds)
+                }
                 grant_verifier::Error::InvalidSignature | grant_verifier::Error::Expired => {
                     HttpError::unauthorized_with_message(error.to_string())
                 }

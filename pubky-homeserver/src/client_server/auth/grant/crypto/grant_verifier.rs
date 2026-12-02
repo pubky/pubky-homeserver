@@ -79,9 +79,9 @@ pub fn verify_parent_for_revocation(compact: &JwsCompact) -> Result<GrantClaims,
 /// and the capability list limits.
 pub fn verify_chain(parent: &JwsCompact, child: &JwsCompact) -> Result<GrantChain, Error> {
     let chain = verify_chain_for_revocation(parent, child)?;
-    check_parent_usable(&chain.parent)?;
     check_expiry(&chain.child.grant)?;
     check_delegated_caps(&chain.child.grant.caps)?;
+    check_parent_usable(&chain.parent)?;
     Ok(chain)
 }
 
@@ -155,16 +155,18 @@ fn check_expiry(raw: &GrantClaims) -> Result<(), Error> {
 /// homeserver's clock: at most the maximum lifetime plus an hour of skew away.
 fn check_parent_usable(raw: &GrantClaims) -> Result<(), Error> {
     check_expiry(raw)?;
-    check_parent_lifetime(raw, time::Timestamp::now().as_seconds() as u64)?;
     check_delegated_caps(&raw.caps)?;
-    Ok(())
+    check_parent_lifetime(raw, time::Timestamp::now().as_seconds() as u64)
 }
 
 /// Check the parent's lifetime, and its expiry against the homeserver's `now`.
 fn check_parent_lifetime(raw: &GrantClaims, now: u64) -> Result<(), Error> {
+    if raw.exp.saturating_sub(raw.iat) > MAX_PARENT_GRANT_LIFETIME_SECS {
+        return Err(Error::ParentLifetimeExceeded);
+    }
     let latest_exp = now + MAX_PARENT_GRANT_LIFETIME_SECS + PARENT_EXPIRY_CLOCK_SKEW_SECS;
-    if raw.exp.saturating_sub(raw.iat) > MAX_PARENT_GRANT_LIFETIME_SECS || raw.exp > latest_exp {
-        return Err(Error::InvalidTimestamps);
+    if raw.exp > latest_exp {
+        return Err(Error::ParentExpiryAhead(raw.exp - latest_exp));
     }
     Ok(())
 }
@@ -200,9 +202,17 @@ pub enum Error {
     #[error("child grant does not match its parent")]
     ParentMismatch,
 
-    /// The grant timestamps are inconsistent or the parent's lifetime is too long.
+    /// The grant timestamps are inconsistent.
     #[error("invalid grant timestamps")]
     InvalidTimestamps,
+
+    /// Waiting cannot shorten the signed lifetime.
+    #[error("parent grant lifetime exceeds 730 days. Please request a new parent grant")]
+    ParentLifetimeExceeded,
+
+    /// Seconds until the parent expiry enters the homeserver's allowed window.
+    #[error("parent grant expires too far in the future. Please retry in {0} seconds")]
+    ParentExpiryAhead(u64),
 
     /// A capability exceeds the parent, or the parent exceeds the ceiling.
     #[error("grant capabilities exceed the parent grant limit")]
@@ -523,9 +533,9 @@ mod tests {
             chain.parent.exp = exp;
             assert!(matches!(
                 verify_parent(&chain.parent_jws()),
-                Err(Error::InvalidTimestamps)
+                Err(Error::ParentLifetimeExceeded)
             ));
-            assert!(matches!(chain.verify(), Err(Error::InvalidTimestamps)));
+            assert!(matches!(chain.verify(), Err(Error::ParentLifetimeExceeded)));
             verify_parent_for_revocation(&chain.parent_jws()).unwrap();
             verify_chain_for_revocation(&chain.parent_jws(), &chain.child_jws()).unwrap();
 
@@ -591,12 +601,12 @@ mod tests {
         check_parent_lifetime(&parent(now + 3600, latest), now).unwrap();
         assert!(matches!(
             check_parent_lifetime(&parent(now + 3601, latest + 1), now),
-            Err(Error::InvalidTimestamps)
+            Err(Error::ParentExpiryAhead(1))
         ));
         // A short parent from a clock far ahead.
         assert!(matches!(
             check_parent_lifetime(&parent(latest, latest + 1), now),
-            Err(Error::InvalidTimestamps)
+            Err(Error::ParentExpiryAhead(1))
         ));
 
         // The same bound through verification, with the real clock.
@@ -615,11 +625,23 @@ mod tests {
         chain.child.grant.exp = chain.parent.exp;
         assert!(matches!(
             verify_parent(&chain.parent_jws()),
-            Err(Error::InvalidTimestamps)
+            Err(Error::ParentExpiryAhead(_))
         ));
-        assert!(matches!(chain.verify(), Err(Error::InvalidTimestamps)));
+        assert!(matches!(chain.verify(), Err(Error::ParentExpiryAhead(_))));
         verify_parent_for_revocation(&chain.parent_jws()).unwrap();
         verify_chain_for_revocation(&chain.parent_jws(), &chain.child_jws()).unwrap();
+
+        // Waiting cannot make an empty grant usable.
+        chain.child.grant.caps.clear();
+        assert!(matches!(
+            chain.verify(),
+            Err(Error::InvalidCapabilities(Empty))
+        ));
+        chain.parent.caps.clear();
+        assert!(matches!(
+            verify_parent(&chain.parent_jws()),
+            Err(Error::InvalidCapabilities(Empty))
+        ));
     }
 
     /// A capability list whose comma-joined form is `len` bytes, within `/priv/chat/`.

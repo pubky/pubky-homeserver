@@ -31,9 +31,14 @@ function takeFault(name: string): boolean {
 }
 const realFetch = globalThis.fetch;
 let releaseExchange: (() => void) | undefined;
+let releaseLogout: (() => void) | undefined;
 globalThis.fetch = async (input, init) => {
   const request = input instanceof Request ? input : new Request(input, init);
   const isSession = new URL(request.url).pathname === "/auth/grant/session";
+  if (isSession && request.method === "DELETE" && takeFault("holdLogout")) {
+    await new Promise<void>(resolve => { releaseLogout = resolve; });
+    releaseLogout = undefined;
+  }
   if (isSession && request.method === "DELETE" && !takeFault("allowLogout") && takeFault("failLogout")) {
     throw new TypeError("Simulated failed sign-out request");
   }
@@ -63,6 +68,9 @@ globalThis.fetch = async (input, init) => {
 };
 const realPut = IDBObjectStore.prototype.put;
 IDBObjectStore.prototype.put = function (value: any, key?: IDBValidKey) {
+  if (this.name === "redirectFlows" && value?.status === "cancelled" && takeFault("failCancel")) {
+    this.transaction.abort();
+  }
   if (this.name === "redirectFlows" && value?.logoutRecord && takeFault("failPrepare")) {
     throw new DOMException("Simulated interrupted exchange preparation", "QuotaExceededError");
   }
@@ -266,6 +274,8 @@ const app = {
   clearAll: () => sdk.browserSessionStore.clearAll(),
   exchangeHeld: () => releaseExchange !== undefined,
   releaseExchange: () => releaseExchange?.(),
+  logoutHeld: () => releaseLogout !== undefined,
+  releaseLogout: () => releaseLogout?.(),
   /** Save the in-memory session again, as a stale tab would. */
   save: async () => (await sdk.browserSessionStore.save(current!)).id,
   arm: (fault: string) => localStorage.setItem(`fault:${fault}`, "1"),

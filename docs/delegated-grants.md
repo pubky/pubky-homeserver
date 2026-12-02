@@ -154,8 +154,11 @@ the session before returning it. Invalid callbacks leave the request open.
   A network error or a `5xx` keeps the request pending for a resume.
 - A final refusal, a `4xx` other than `408` and `429`, ends the request as
   cancelled and revokes the child, so `startRedirectAuthFlow` can start a new one.
-  This covers a blocked app (`403`, see [Reconnect an app](#reconnect-an-app))
+  This covers a blocked app (`403`, see [Reconnect a blocked app](#reconnect-a-blocked-app))
   and a revoked or expired parent (`401`).
+  If saving the cancellation to IndexedDB fails, the SDK reports a
+  `ClientStateError` and the pending request can be resumed. Once cancellation
+  is saved, another tab can start a sign-in while the child signs out.
 - `cancelRedirectAuthFlow(callbackUrl)` deletes the request's secrets and revokes
   the child if an exchange may have reached the homeserver.
   Failed revocation keeps a logout-only session without blocking new sign-ins.
@@ -318,6 +321,11 @@ The homeserver accepts a chain only when all of these are true:
 Revocation skips the lifetime, clock and capability-list checks, so any chain
 the user signed can still be revoked.
 
+If the signed lifetime exceeds 730 days, request a new parent grant. If only
+the expiry is too far ahead of the homeserver's clock, exchange and reconnect
+return `400` with a `Retry-After` header in seconds. After that delay the same
+parent can be used again. In a browser redirect, start a fresh sign-in.
+
 The `e` action only covers encryption keys. It gives no storage access. The
 parent app uses its catalog to decide which apps and permissions to allow.
 The homeserver enforces the parent grant's limits.
@@ -368,7 +376,7 @@ separate parents don't affect each other.
   and deletes that child's sessions.
 - Repeating the exchange of the active child only replaces its bearer.
 - A revoked or replaced child never becomes active again.
-- A grant ID always refers to the same claims. Reusing an ID with any changed
+- A registered grant ID always refers to the same claims. Reusing an ID with any changed
   claim returns `403`. This also applies to direct grants.
 - A parent has at most 64 active apps: children that aren't revoked or expired.
   A new app's first exchange returns `403` at the limit. Replacing an app's
@@ -442,8 +450,14 @@ and children, so Ring can group apps under their parent. `kind` is `direct`,
 `parent` or `child`. Children also have `parent_id`. A child doesn't appear
 once its parent is inactive.
 
-A parent appears only after the homeserver first sees it, normally through its
-first child exchange.
+A parent appears after a successful child exchange or reconnect. Signing out an
+unseen child records its revocation under that parent without registering either grant.
+
+HTTP clients can request a page of 1 to 64 grants in ascending grant ID order,
+for example with `?limit=64`. If the response
+includes `Pubky-Next-Cursor`, pass its value as `cursor` on the next request.
+The SDK follows these pages automatically. Requests without pagination return
+the full array.
 
 The SDK exposes these fields through `GrantManager.list()`: `kind` and `parent_id`
 in Rust, and `kind` and `parentId` in JavaScript.

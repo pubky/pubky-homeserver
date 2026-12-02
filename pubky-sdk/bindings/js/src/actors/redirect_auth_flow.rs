@@ -553,7 +553,7 @@ pub(crate) async fn complete(pubky: &pubky::Pubky, href: &str) -> JsResult<Redir
     let record = lease.load().await?.ok_or_else(not_found)?;
     match (callback, record.status) {
         (Some(callback), FlowStatus::AwaitingCallback) => {
-            accept(pubky, &lease, &record, &callback).await
+            accept(pubky, lease, &record, &callback).await
         }
         (Some(_), FlowStatus::Expired) => Err(pubky::Error::from(AuthError::RequestExpired).into()),
         (Some(_), status) => Err(flow_error(
@@ -561,7 +561,7 @@ pub(crate) async fn complete(pubky: &pubky::Pubky, href: &str) -> JsResult<Redir
             "RedirectCallbackHandled",
             Some(status),
         )),
-        (None, FlowStatus::ExchangePending) => exchange(pubky, &lease, &record).await,
+        (None, FlowStatus::ExchangePending) => exchange(pubky, lease, &record).await,
         (None, status) => Err(flow_error(
             "The URL holds no redirect sign-in response.",
             "RedirectCallbackMissing",
@@ -579,7 +579,7 @@ pub(crate) async fn resume(
     let lease = RedirectLease::acquire(callback.as_str()).await?;
     let record = lease.load().await?.ok_or_else(not_found)?;
     match record.status {
-        FlowStatus::ExchangePending => exchange(pubky, &lease, &record).await,
+        FlowStatus::ExchangePending => exchange(pubky, lease, &record).await,
         FlowStatus::AwaitingCallback => Err(flow_error(
             "This redirect sign-in is still waiting for its callback.",
             "RedirectAwaitingCallback",
@@ -609,16 +609,22 @@ pub(crate) async fn cancel(pubky: &pubky::Pubky, callback_url: &str) -> JsResult
     let Some(record) = lease.load().await? else {
         return Ok(());
     };
-    match record.status {
+    let session_id = match record.status {
         FlowStatus::AwaitingCallback => {
             let cancelled = record.finished(FlowStatus::Cancelled, None);
-            lease
+            return lease
                 .replace(Some(&record), Some(&cancelled), record.key_id.clone())
-                .await
+                .await;
         }
-        FlowStatus::ExchangePending => cancel_exchange(pubky, &lease, &record).await,
-        _ => finish_cancelled(pubky.client(), &record).await,
+        FlowStatus::ExchangePending => cancel_exchange(&lease, &record).await?,
+        FlowStatus::Cancelled => record.session_id.clone(),
+        _ => None,
+    };
+    drop(lease);
+    if let Some(id) = session_id {
+        finish_child_signout(pubky.client(), &id).await?;
     }
+    Ok(())
 }
 
 fn not_found() -> PubkyError {
@@ -641,7 +647,7 @@ fn restore_flow(pubky: &pubky::Pubky, record: &FlowRecord) -> JsResult<PubkyRedi
 
 async fn accept(
     pubky: &pubky::Pubky,
-    lease: &RedirectLease,
+    lease: RedirectLease,
     record: &FlowRecord,
     callback: &RedirectCallback,
 ) -> JsResult<RedirectAuthResult> {
@@ -686,7 +692,7 @@ async fn accept(
 /// Exchange the accepted child with a fresh proof and save the session.
 async fn exchange(
     pubky: &pubky::Pubky,
-    lease: &RedirectLease,
+    lease: RedirectLease,
     record: &FlowRecord,
 ) -> JsResult<RedirectAuthResult> {
     let flow = restore_flow(pubky, record)?;
@@ -709,7 +715,12 @@ async fn exchange(
             // revokes the child in case an earlier attempt stored it. Other
             // failures keep the flow pending for `resumeRedirectAuthFlow()`.
             if is_final_rejection(&error) {
-                let _ = cancel_exchange(pubky, lease, &prepared).await;
+                let session_id = cancel_exchange(&lease, &prepared).await?;
+                drop(lease);
+                if let Some(id) = session_id {
+                    // The logout-only record can retry a failed remote sign-out.
+                    let _ = finish_child_signout(pubky.client(), &id).await;
+                }
             }
             return Err(error.into());
         }
@@ -775,20 +786,17 @@ async fn logout_record(
         .logout_only())
 }
 
-async fn cancel_exchange(
-    pubky: &pubky::Pubky,
-    lease: &RedirectLease,
-    record: &FlowRecord,
-) -> JsResult<()> {
+async fn cancel_exchange(lease: &RedirectLease, record: &FlowRecord) -> JsResult<Option<String>> {
     let Some(stored) = &record.logout_record else {
         // No exchange can start before its revocation material is saved.
-        return lease
+        lease
             .replace(
                 Some(record),
                 Some(&record.finished(FlowStatus::Cancelled, None)),
                 record.key_id.clone(),
             )
-            .await;
+            .await?;
+        return Ok(None);
     };
     let id = stored.metadata.id.clone();
     let session_lease = BrowserSessionCoordinator::new(&id, &stored.metadata.homeserver)
@@ -798,17 +806,7 @@ async fn cancel_exchange(
     lease
         .commit(record, &cancelled, stored, session_lease.token)
         .await?;
-    drop(session_lease);
-    finish_child_signout(pubky.client(), &id).await
-}
-
-async fn finish_cancelled(client: &pubky::PubkyHttpClient, record: &FlowRecord) -> JsResult<()> {
-    if record.status == FlowStatus::Cancelled
-        && let Some(id) = &record.session_id
-    {
-        finish_child_signout(client, id).await?;
-    }
-    Ok(())
+    Ok(Some(id))
 }
 
 pub(crate) async fn finish_signout(
@@ -831,7 +829,7 @@ pub(crate) async fn finish_signout(
     for (callback, session_id) in pending {
         let attempt = async {
             // An in-flight exchange must release its callback before revocation.
-            let _lease = RedirectLease::acquire(&callback).await?;
+            drop(RedirectLease::acquire(&callback).await?);
             finish_child_signout(client, &session_id).await
         }
         .await;

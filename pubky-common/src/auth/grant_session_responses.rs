@@ -12,6 +12,11 @@ use crate::{
     crypto::PublicKey,
 };
 
+/// Largest page accepted by the grant listing endpoint.
+pub const MAX_GRANT_LIST_PAGE_SIZE: u16 = 64;
+/// Carries the last grant ID when the listing has another page.
+pub const GRANT_LIST_CURSOR_HEADER: &str = "pubky-next-cursor";
+
 /// Response from `POST /session` for grant-based authentication.
 ///
 /// # JSON representation

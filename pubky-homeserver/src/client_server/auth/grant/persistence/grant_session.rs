@@ -34,9 +34,11 @@ impl GrantSessionRepository {
         let grant_id = session.grant_id.to_string();
         // Also refuse a grant whose ID the user revoked before its first use.
         let grant = sqlx::query(
-            r#"SELECT COALESCE(g.revoked_at, r.revoked_at) AS revoked_at, g.expires_at
+            r#"SELECT COALESCE(g.revoked_at, r.revoked_at, c.revoked_at) AS revoked_at, g.expires_at
                FROM grants g
                LEFT JOIN grant_revocations r ON r."user" = g."user" AND r.grant_id = g.id
+               LEFT JOIN child_grant_revocations c
+                 ON c."user" = g."user" AND c.parent_id = g.parent_id AND c.grant_id = g.id
                WHERE g.id = $1 FOR UPDATE OF g"#,
         )
         .bind(&grant_id)
