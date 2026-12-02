@@ -126,8 +126,6 @@ impl EventRepository {
             return Ok(Vec::new());
         }
 
-        // Build a UNION query for each user with their individual cursor
-        // This ensures we get events after each user's last seen position
         let order = if reverse {
             sea_query::Order::Desc
         } else {
@@ -158,8 +156,8 @@ impl EventRepository {
                 .to_owned();
 
             // Restrict results to events whose path matches at least one
-            // authorized path. The list is non-empty in practice (the route
-            // defaults to `/pub/`), an empty list applies no path restriction.
+            // authorized path. An empty list applies no path restriction; only
+            // the admin route sends one, the client route defaults to `/pub/`.
             // Paths are stored without the user pubkey prefix
             // (e.g. "/pub/files/doc.txt").
             if !allowed_paths.is_empty() {
@@ -199,7 +197,6 @@ impl EventRepository {
             union_queries.push(user_page);
         }
 
-        // Combine all user queries with UNION ALL and wrap in subquery
         let mut combined_query = union_queries[0].clone();
         for query in union_queries.iter().skip(1) {
             combined_query = combined_query
@@ -207,8 +204,7 @@ impl EventRepository {
                 .to_owned();
         }
 
-        // Wrap the UNION in a subquery and apply ordering and limit
-        // This is necessary because we can't order UNION results directly
+        // The page is the first `limit` rows of the union, which needs a subquery to order.
         let subquery_alias = sea_query::Alias::new("union_result");
         combined_query = Query::select()
             .from_subquery(combined_query, subquery_alias.clone())

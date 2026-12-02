@@ -151,9 +151,6 @@ impl EventStreamQuery {
         if user_cursors.len() > MAX_EVENT_STREAM_USERS {
             return Err(EventStreamError::TooManyUsers);
         }
-        if shared.paths.len() > MAX_EVENT_STREAM_PATHS {
-            return Err(EventStreamError::TooManyPaths);
-        }
 
         let has_suffix = user_cursors.iter().any(|(_, suffix)| suffix.is_some());
         if cursor.is_some() && has_suffix {
@@ -214,8 +211,13 @@ impl SharedParams {
             "reverse" => self.reverse = is_true(value),
             "path" if !value.is_empty() => {
                 // A repeated path counts once towards `MAX_EVENT_STREAM_PATHS`.
+                // Checked here, not after the loop, so the search for repeats
+                // never runs over more than the maximum.
                 let path = parse_path(value)?;
                 if !self.paths.contains(&path) {
+                    if self.paths.len() == MAX_EVENT_STREAM_PATHS {
+                        return Err(EventStreamError::TooManyPaths);
+                    }
                     self.paths.push(path);
                 }
             }

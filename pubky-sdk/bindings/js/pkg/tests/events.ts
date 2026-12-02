@@ -293,11 +293,14 @@ test("allUsers: homeserver-wide subscription", async (t) => {
   // === Test 3: invalid input ===
   t.comment("allUsers: invalid cursor and combination with addUsers");
 
-  t.throws(
-    () => sdk.eventStreamFor(HOMESERVER_PUBLICKEY).allUsers("notanumber"),
-    /Invalid cursor/,
-    "non-numeric cursor should throw",
-  );
+  try {
+    sdk.eventStreamFor(HOMESERVER_PUBLICKEY).allUsers("notanumber");
+    t.fail("non-numeric cursor should throw");
+  } catch (error) {
+    assertPubkyError(t, error);
+    t.equal(error.name, "InvalidInput", "invalid cursor -> InvalidInput");
+    t.ok(error.message.includes("Invalid cursor"), error.message);
+  }
 
   try {
     await sdk

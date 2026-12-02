@@ -209,8 +209,8 @@ impl EventsService {
     /// - `limit`: Maximum number of events to return (None = default limit)
     /// - `reverse`: If true, return newest events first
     /// - `allowed_paths`: Authorized paths, an event is returned only if
-    ///   it matches at least one (see [`PathFilter`]). Expected non-empty, the
-    ///   route defaults to `/pub/`.
+    ///   it matches at least one (see [`PathFilter`]). Empty applies no
+    ///   restriction; only the admin route passes that.
     pub async fn get_by_user_cursors(
         &self,
         user_cursors: Vec<(i32, Option<EventCursor>)>,
