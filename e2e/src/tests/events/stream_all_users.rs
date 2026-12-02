@@ -125,9 +125,12 @@ async fn events_stream_all_users_batch_defaults_to_100_events() {
         .await
         .unwrap();
     let storage = session.storage();
-    let writes = (0..101).map(|i| storage.put(format!("/pub/file_{i}.txt"), vec![1]));
-    for result in futures::future::join_all(writes).await {
-        result.unwrap();
+    // One at a time: the homeserver limits each user's concurrent uploads.
+    for i in 0..101 {
+        storage
+            .put(format!("/pub/file_{i}.txt"), vec![1])
+            .await
+            .unwrap();
     }
 
     let response = pubky
