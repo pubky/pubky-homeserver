@@ -105,6 +105,8 @@ pub struct AcceptedPing {
     pub expires_at: String,
 }
 
+/// Experimental: expect breaking changes in any release.
+///
 /// Your inbox through your grant session: open and close inboxes, receive the
 /// pings your capabilities cover, and send pings to other users.
 ///
@@ -116,6 +118,7 @@ pub struct Inbox(pub(crate) pubky::Inbox);
 #[wasm_bindgen]
 impl Session {
     /// This user's inbox on their homeserver. Needs a grant-backed session.
+    /// Experimental: expect breaking changes in any release.
     ///
     /// @returns {Inbox}
     #[wasm_bindgen(getter)]

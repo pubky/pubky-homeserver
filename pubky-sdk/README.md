@@ -292,6 +292,9 @@ Sending needs write capability on the inbox, receiving read capability.
 `Inbox::send` finds the recipient's homeserver and signs in there for you. See
 [the inbox guide](../docs/INBOX.md).
 
+> [!WARNING]
+> The inbox is experimental. Expect breaking changes in any release.
+
 ```rust no_run
 use std::time::Duration;
 use pubky::{FetchOptions, OutgoingPing, PubkySession, PublicKey};

@@ -99,6 +99,8 @@ info:
 
     ## Inbox
 
+    **Experimental:** expect breaking changes to these routes in any release.
+
     When `/info` lists `inbox`, the homeserver accepts pings for its users at
     `/inbox/...`. A ping tells the recipient the sender has something new for
     them. It goes to an inbox and has an optional opaque payload of at most 512

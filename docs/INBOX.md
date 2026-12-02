@@ -1,5 +1,10 @@
 # Inbox
 
+> [!WARNING]
+> The inbox is experimental. Expect breaking changes to the HTTP API, the SDK,
+> and the `[inbox]` configuration in any release, without a migration path.
+> Pending pings might not survive an upgrade.
+
 Apps open inboxes in their users' storage on the homeserver. Other users send
 small pings to an inbox, and the recipient's apps fetch and acknowledge them. This guide is for
 application developers who send and receive pings. For exact request and

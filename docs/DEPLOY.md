@@ -90,6 +90,10 @@ small encrypted pings at `/inbox/...`. It's on by default. To turn it off,
 set `enabled = false` in the `[inbox]` section of `config.toml`; its tables
 stay, but its routes and background tasks don't run.
 
+The inbox is experimental. Expect breaking changes to its routes and its
+`[inbox]` settings in any release, and pending pings might not survive an
+upgrade.
+
 Before you open the inbox to the internet, check these settings:
 
 - **Client identity.** The inbox limits sign-ins, stored pings, and sends per

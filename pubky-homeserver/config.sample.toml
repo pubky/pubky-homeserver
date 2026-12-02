@@ -217,6 +217,7 @@ relay_request_timeout_ms = 5000
 [inbox]
 # Serve the inbox: other users send small encrypted pings to this
 # homeserver's users, who fetch and acknowledge them. See docs/INBOX.md.
+# Experimental: these settings can change in any release.
 enabled = true
 
 # Pings are limited per client network: an IPv4 address or an IPv6 /64. All

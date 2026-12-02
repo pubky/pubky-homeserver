@@ -1,7 +1,10 @@
 //! Homeserver inbox: send small encrypted pings to other users, and receive
 //! your own.
 //!
-//! Each homeserver keeps an inbox for its users. A ping is a wake-up signal of
+//! **Experimental:** expect breaking changes in any release. See
+//! [the inbox guide](https://github.com/pubky/pubky-homeserver/blob/main/docs/INBOX.md).
+//!
+//! A ping is a wake-up signal of
 //! at most 512 bytes, usually pointing to new content elsewhere; the inbox
 //! never reads it, so encrypt payloads before you send them.
 //!
@@ -166,6 +169,8 @@ fn marker_path(inbox: &str) -> Result<String> {
     Ok(format!("{inbox}{MARKER_FILE_NAME}"))
 }
 
+/// **Experimental:** expect breaking changes in any release.
+///
 /// Your inbox through your grant session: receive the pings your
 /// capabilities cover, and send pings to other users.
 ///
