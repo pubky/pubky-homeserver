@@ -1590,8 +1590,13 @@ paths:
       summary: Receive pending pings, optionally waiting
       description: |-
         Returns the session user's pending, unexpired pings from all inboxes
-        whose `.inbox` file the session's grant may read, oldest first. Reads don't remove pings:
-        acknowledge them, then fetch again. Disabled users can still fetch.
+        whose `.inbox` file the session's grant may read, oldest first.
+        Disabled users can still fetch.
+
+        Reads don't remove pings: until they're acknowledged, the next fetch
+        returns them again. To read past them, pass the last ping's `cursor`
+        as `after`. A ping that its sender replaces moves to the end of the
+        order, so a fetch after a cursor returns the new version.
 
         If no ping is pending and `wait` is above zero, the request waits up to
         `wait` seconds for one. It also ends early, usually with nothing, when
@@ -1623,6 +1628,18 @@ paths:
           minimum: 0
           maximum: 25
           default: 0
+      - name: path
+        in: query
+        description: Return only the pings in the inbox at this path.
+        schema:
+          "$ref": "#/components/schemas/InboxPath"
+      - name: after
+        in: query
+        description: |-
+          Return only the pings after the one with this `cursor`. With
+          `wait`, the request waits for a ping after it.
+        schema:
+          type: string
       responses:
         '200':
           description: Pending pings, possibly none.
@@ -1631,13 +1648,22 @@ paths:
               schema:
                 "$ref": "#/components/schemas/InboxPingList"
         '400':
-          description: "`invalid_request`: an unknown parameter, or a value out of range."
+          description: |-
+            `invalid_request`: an unknown parameter, a value out of range, or
+            an invalid `after`. `invalid_path`: `path` isn't the path of a
+            `.inbox` file.
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/InboxError"
         '401':
           description: "`unauthenticated`: no valid grant session."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '403':
+          description: "`path_not_permitted`: the session's grant can't read the inbox at `path`."
           content:
             application/json:
               schema:
@@ -1890,6 +1916,7 @@ components:
       - received_at
       - expires_at
       - payload
+      - cursor
       properties:
         sender:
           "$ref": "#/components/schemas/InboxPubkyId"
@@ -1897,6 +1924,11 @@ components:
           "$ref": "#/components/schemas/InboxPath"
         revision:
           "$ref": "#/components/schemas/InboxRevision"
+        cursor:
+          type: string
+          description: |-
+            The ping's position in the receive order. Pass it as `after` to
+            fetch the pings after this one. Opaque: don't parse or compare it.
         received_at:
           type: string
           format: date-time

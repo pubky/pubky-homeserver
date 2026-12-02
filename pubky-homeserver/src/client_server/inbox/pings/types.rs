@@ -56,6 +56,60 @@ impl PingPath {
     }
 }
 
+/// A position in a recipient's receive order: the time a ping was received.
+/// A fetch can ask for the pings after one.
+///
+/// On the wire it's an opaque string, so clients only pass it back. It's the
+/// receive time in microseconds since the Unix epoch, the precision
+/// PostgreSQL stores, so it round-trips exactly.
+///
+/// The receive time alone identifies the position, because a recipient's
+/// pings get strictly increasing receive times; see
+/// [`create_or_replace_ping`](super::ping_repository::create_or_replace_ping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PingCursor(OffsetDateTime);
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid ping cursor")]
+pub(crate) struct InvalidPingCursor;
+
+impl PingCursor {
+    /// The position of a ping received at `received_at`.
+    pub(crate) const fn of(received_at: OffsetDateTime) -> Self {
+        Self(received_at)
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self, InvalidPingCursor> {
+        let microseconds: i64 = value.parse().map_err(|_| InvalidPingCursor)?;
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(microseconds) * 1_000)
+            .map(Self)
+            .map_err(|_| InvalidPingCursor)
+    }
+
+    pub(crate) const fn received_at(self) -> OffsetDateTime {
+        self.0
+    }
+}
+
+impl std::fmt::Display for PingCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.unix_timestamp_nanos() / 1_000)
+    }
+}
+
+/// Which of a recipient's pending pings a fetch returns.
+#[derive(Debug)]
+pub(crate) struct PingSelection {
+    /// The paths the session may read.
+    pub scope: PathScope,
+    /// Only the pings in this inbox, if set.
+    pub inbox: Option<PingPath>,
+    /// Only the pings received after this position, if set.
+    pub after: Option<PingCursor>,
+    /// At most this many pings.
+    pub limit: u32,
+}
+
 /// The paths a session's capabilities cover for one action, in the form the
 /// database filters pings by. It covers what
 /// [`Capabilities::permits`] covers: a directory scope covers every path
@@ -248,5 +302,31 @@ mod tests {
             PingPayload::new("a\0b".to_owned()),
             Err(InvalidPingPayload::ContainsNul)
         ));
+    }
+
+    #[test]
+    fn a_cursor_round_trips_a_receive_time_to_the_microsecond() {
+        let received_at = time::macros::datetime!(2026-12-02 10:30:00.123_456 UTC);
+
+        let cursor = PingCursor::of(received_at).to_string();
+
+        assert_eq!(cursor, "1796207400123456");
+        assert_eq!(
+            PingCursor::parse(&cursor).unwrap().received_at(),
+            received_at
+        );
+    }
+
+    #[test]
+    fn an_invalid_cursor_is_rejected() {
+        for cursor in [
+            "",
+            "abc",
+            "1.5",
+            "2026-12-02T10:30:00Z",
+            "9223372036854775807",
+        ] {
+            assert!(PingCursor::parse(cursor).is_err(), "{cursor:?}");
+        }
     }
 }

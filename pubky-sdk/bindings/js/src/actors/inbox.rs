@@ -28,6 +28,10 @@ pub struct ReceivedPing {
     pub expires_at: String,
     /// The payload exactly as the sender submitted it, or `null` without one.
     pub payload: Option<String>,
+    /// The ping's position in the order you receive pings in. Pass it as
+    /// `after` to `Inbox.fetch` to get the pings after this one. Opaque:
+    /// don't parse or compare it.
+    pub cursor: String,
 }
 
 impl From<pubky::ReceivedPing> for ReceivedPing {
@@ -39,6 +43,7 @@ impl From<pubky::ReceivedPing> for ReceivedPing {
             received_at: ping.received_at,
             expires_at: ping.expires_at,
             payload: ping.payload,
+            cursor: ping.cursor,
         }
     }
 }
@@ -52,6 +57,7 @@ impl From<ReceivedPing> for pubky::ReceivedPing {
             received_at: ping.received_at,
             expires_at: ping.expires_at,
             payload: ping.payload,
+            cursor: ping.cursor,
         }
     }
 }
@@ -72,6 +78,14 @@ pub struct FetchOptions {
     /// Seconds to wait for a ping if none is pending, 0 to 25. Defaults to 0.
     #[tsify(optional)]
     pub wait_seconds: Option<u32>,
+    /// Only the pings in this inbox: a directory such as `/pub/example.com/`,
+    /// ending in `/`. Defaults to every inbox the session may read.
+    #[tsify(optional)]
+    pub inbox: Option<String>,
+    /// Only the pings after the one with this `cursor`. Use it to read past
+    /// pings you haven't acknowledged. Defaults to the oldest pending ping.
+    #[tsify(optional)]
+    pub after: Option<String>,
 }
 
 /// A ping to send.
@@ -159,8 +173,12 @@ impl Inbox {
         })
     }
 
-    /// Pending pings this session may read, oldest first. With `waitSeconds`, waits up to that long
-    /// for a ping when none is pending.
+    /// Pending pings this session may read, oldest first. With `waitSeconds`,
+    /// waits up to that long for a ping when none is pending.
+    ///
+    /// Fetching doesn't remove pings: until you acknowledge them, the next
+    /// fetch returns them again. To read past them, pass the last ping's
+    /// `cursor` as `after`.
     pub async fn fetch(&self, options: Option<Ts<FetchOptions>>) -> JsResult<Ts<ReceivedPings>> {
         let options = options
             .as_ref()
@@ -174,6 +192,8 @@ impl Inbox {
                 wait: options
                     .wait_seconds
                     .map(|seconds| Duration::from_secs(u64::from(seconds))),
+                inbox: options.inbox,
+                after: options.after,
             })
             .await?;
         serialize_ts(&ReceivedPings(

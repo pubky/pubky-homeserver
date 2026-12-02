@@ -83,7 +83,7 @@ impl ApiError {
         Self::new(
             StatusCode::FORBIDDEN,
             "path_not_permitted",
-            "The session's capabilities don't allow writing to this path.",
+            "The session's capabilities don't allow this for this path.",
         )
     }
 

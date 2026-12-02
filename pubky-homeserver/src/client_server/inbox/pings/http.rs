@@ -30,8 +30,8 @@ use super::{
     send_queue::NoSendTurn,
     service,
     types::{
-        Acknowledgment, InvalidPingPayload, PathScope, PendingPing, PingPath, PingPayload,
-        PingSubmission,
+        Acknowledgment, InvalidPingPayload, PathScope, PendingPing, PingCursor, PingPath,
+        PingPayload, PingSelection, PingSubmission,
     },
     Pings,
 };
@@ -215,6 +215,10 @@ struct ReceiveQuery {
     limit: Option<u32>,
     /// Seconds to wait for a ping if none is pending, 0 to 25. Defaults to 0.
     wait: Option<u32>,
+    /// Only the pings in the inbox at this path.
+    path: Option<String>,
+    /// Only the pings after the one with this `cursor`.
+    after: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -231,6 +235,8 @@ struct PingResponse {
     expires_at: String,
     /// The payload exactly as the sender submitted it, or `null` without one.
     payload: Option<String>,
+    /// The ping's position in the receive order, for `after`.
+    cursor: String,
 }
 
 impl From<PendingPing> for PingResponse {
@@ -242,12 +248,17 @@ impl From<PendingPing> for PingResponse {
             received_at: format_timestamp(ping.received_at),
             expires_at: format_timestamp(ping.expires_at),
             payload: ping.payload,
+            cursor: PingCursor::of(ping.received_at).to_string(),
         }
     }
 }
 
 /// Returns only pings whose paths the session may read. Disabled users can
 /// still fetch their pings.
+///
+/// Pings a client leaves unacknowledged stay at the front of the receive
+/// order. `after` lets it read past them, and `path` read one inbox apart
+/// from the others.
 async fn receive_pings(
     State(routes): State<PingRoutes>,
     session: Option<AuthSession>,
@@ -259,13 +270,40 @@ async fn receive_pings(
     if !(1..=FETCH_LIMIT_MAX).contains(&limit) || wait_seconds > MAX_WAIT_SECONDS {
         return Err(ApiError::invalid_request());
     }
+    let inbox = query
+        .path
+        .as_deref()
+        .map(PingPath::parse)
+        .transpose()
+        .map_err(|_| ApiError::invalid_path())?;
+    // An inbox the session can't read would look empty forever. Tell the
+    // client instead; it learns nothing about the inbox from this.
+    if let Some(inbox) = &inbox {
+        if !session
+            .capabilities
+            .permits(inbox.as_storage_path(), Action::Read)
+        {
+            return Err(ApiError::path_not_permitted());
+        }
+    }
+    let after = query
+        .after
+        .as_deref()
+        .map(PingCursor::parse)
+        .transpose()
+        .map_err(|_| ApiError::invalid_request())?;
+    let selection = PingSelection {
+        scope: PathScope::of(&session.capabilities, Action::Read),
+        inbox,
+        after,
+        limit,
+    };
 
     let pending = service::receive_pings(
         &routes.pings,
         &session.user_key,
         &session.grant_id,
-        &PathScope::of(&session.capabilities, Action::Read),
-        limit,
+        &selection,
         Duration::from_secs(wait_seconds.into()),
         &routes.shutdown,
     )

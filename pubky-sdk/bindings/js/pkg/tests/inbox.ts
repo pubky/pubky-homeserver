@@ -36,6 +36,11 @@ test("inbox: a sender pings a recipient who fetches and acknowledges it", async 
   t.equal(pings[0].payload, "ciphertext");
   t.equal(pings[1].payload, null, "a ping can have no payload");
 
+  const afterFirst = await recipient.inbox.fetch({ after: pings[0].cursor });
+  t.deepEqual(afterFirst.map(ping => ping.inbox), [NEWS], "a cursor reads past unacknowledged pings");
+  const news = await recipient.inbox.fetch({ inbox: NEWS });
+  t.deepEqual(news.map(ping => ping.inbox), [NEWS], "a fetch can be limited to one inbox");
+
   await recipient.inbox.acknowledge(pings);
   t.deepEqual(await recipient.inbox.fetch(), [], "acknowledged pings are gone");
   t.end();

@@ -191,3 +191,56 @@ async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(message.contains("inbox_not_found"), "{message}");
 }
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_recipient_reads_one_inbox_and_past_unacknowledged_pings() {
+    const NEWS_INBOX: &str = "/pub/inbox.e2e/news/";
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let sender = sign_up(&testnet, &homeserver).await;
+    let recipient = sign_up(&testnet, &homeserver).await;
+    recipient.inbox().open(NEWS_INBOX).await.unwrap();
+    sender
+        .inbox()
+        .send(&chat_ping(&recipient, "x"))
+        .await
+        .unwrap();
+    sender
+        .inbox()
+        .send(&OutgoingPing {
+            inbox: NEWS_INBOX.into(),
+            ..chat_ping(&recipient, "y")
+        })
+        .await
+        .unwrap();
+    let inbox = recipient.inbox();
+
+    let news = inbox
+        .fetch(FetchOptions {
+            inbox: Some(NEWS_INBOX.into()),
+            ..FetchOptions::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(news.len(), 1);
+    assert_eq!(news[0].inbox, NEWS_INBOX);
+
+    let oldest = inbox
+        .fetch(FetchOptions {
+            limit: Some(1),
+            ..FetchOptions::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(oldest[0].inbox, CHAT_INBOX);
+    // Nothing was acknowledged, and the cursor still moves on.
+    let after_oldest = inbox
+        .fetch(FetchOptions {
+            after: Some(oldest[0].cursor.clone()),
+            ..FetchOptions::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_oldest, news);
+}

@@ -79,6 +79,10 @@ pub struct ReceivedPing {
     pub expires_at: String,
     /// The payload exactly as the sender submitted it, if it had one.
     pub payload: Option<String>,
+    /// The ping's position in the order you receive pings in. Pass it as
+    /// [`FetchOptions::after`] to fetch the pings after this one. Opaque:
+    /// don't parse or compare it.
+    pub cursor: String,
 }
 
 /// A ping to send.
@@ -110,13 +114,21 @@ pub struct AcceptedPing {
 }
 
 /// Options of [`Inbox::fetch`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FetchOptions {
     /// Maximum number of pings, 1 to 100. `None` returns up to 100.
     pub limit: Option<u32>,
     /// How long to wait for a ping if none is pending, up to
     /// [`MAX_FETCH_WAIT`]. Whole seconds; `None` returns at once.
     pub wait: Option<Duration>,
+    /// Only the pings in this inbox: a directory such as `/pub/example.com/`,
+    /// ending in `/`. `None` returns pings from every inbox the session may
+    /// read.
+    pub inbox: Option<String>,
+    /// Only the pings after the one with this [`ReceivedPing::cursor`]. Use
+    /// it to read past pings you haven't acknowledged. `None` starts at the
+    /// oldest pending ping.
+    pub after: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +145,7 @@ struct WirePing {
     received_at: String,
     expires_at: String,
     payload: Option<String>,
+    cursor: String,
 }
 
 impl From<WirePing> for ReceivedPing {
@@ -149,6 +162,7 @@ impl From<WirePing> for ReceivedPing {
             received_at: ping.received_at,
             expires_at: ping.expires_at,
             payload: ping.payload,
+            cursor: ping.cursor,
         }
     }
 }
@@ -301,11 +315,17 @@ impl Inbox {
     /// [`FetchOptions::wait`], waits up to that long for a ping when none is
     /// pending.
     ///
+    /// Fetching doesn't remove pings: until you acknowledge them, the next
+    /// fetch returns them again. To read past them, set
+    /// [`FetchOptions::after`].
+    ///
     /// # Errors
-    /// - [`RequestError::Validation`] if `wait` exceeds [`MAX_FETCH_WAIT`].
+    /// - [`RequestError::Validation`] if `wait` exceeds [`MAX_FETCH_WAIT`], or
+    ///   `inbox` doesn't end in `/`.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
-    ///   `401` for a signed-out session or `429 rate_limited` when this app
-    ///   already has four waiting fetches.
+    ///   `401` for a signed-out session, `403 path_not_permitted` for an
+    ///   `inbox` the session can't read, or `429 rate_limited` when this app
+    ///   has too many waiting fetches.
     /// - Transport errors, and [`RequestError::Oversized`] or
     ///   [`RequestError::DecodeJson`] for unexpected responses.
     pub async fn fetch(&self, options: FetchOptions) -> Result<Vec<ReceivedPing>> {
@@ -323,6 +343,12 @@ impl Inbox {
             }
             if let Some(wait) = options.wait {
                 query.append_pair("wait", &wait.as_secs().to_string());
+            }
+            if let Some(inbox) = &options.inbox {
+                query.append_pair("path", &marker_path(inbox)?);
+            }
+            if let Some(after) = &options.after {
+                query.append_pair("after", after);
             }
         }
         let response = self.request(Method::GET, url, None).await?;
@@ -558,6 +584,7 @@ mod tests {
             received_at: "t".into(),
             expires_at: "t".into(),
             payload: None,
+            cursor: "c".into(),
         });
         assert_eq!(received.inbox, "/pub/example.com/chat/");
     }

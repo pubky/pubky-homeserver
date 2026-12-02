@@ -269,7 +269,13 @@ async fn invalid_sends_and_fetches_are_rejected() {
         assert_eq!(response.error_code(), code, "{body}");
     }
 
-    for query in ["?limit=0", "?limit=101", "?wait=26", "?other=1"] {
+    for query in [
+        "?limit=0",
+        "?limit=101",
+        "?wait=26",
+        "?other=1",
+        "?after=abc",
+    ] {
         let response = app.fetch(&recipient.grant_token, query).await;
         assert_eq!(response.status, StatusCode::BAD_REQUEST, "{query}");
         assert_eq!(response.error_code(), "invalid_request", "{query}");
@@ -800,4 +806,118 @@ async fn deleting_a_user_deletes_the_pings_to_them() {
         .unwrap();
 
     assert_eq!(app.count_rows("inbox_pings").await, 0);
+}
+
+/// The paths of the pings in a fetch response, in order.
+fn paths_of(response_body: &Value) -> Vec<String> {
+    response_body["pings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ping| ping["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_fetch_after_a_cursor_returns_only_newer_pings() {
+    let app = TestApp::new().await;
+    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    for name in ["a", "b", "c"] {
+        app.open_inbox(&recipient, &inbox_path(name)).await;
+        send_ok(&app, &sender_token, &ping(&recipient, name, "x")).await;
+    }
+    let first_page = app.fetch(&recipient.grant_token, "?limit=2").await;
+    assert_eq!(
+        paths_of(&first_page.body),
+        [inbox_path("a"), inbox_path("b")]
+    );
+    let cursor = first_page.body["pings"][1]["cursor"].as_str().unwrap();
+
+    // Nothing was acknowledged, and the fetch still moves on.
+    let second_page = app
+        .fetch(&recipient.grant_token, &format!("?after={cursor}"))
+        .await;
+    assert_eq!(paths_of(&second_page.body), [inbox_path("c")]);
+
+    // A replaced ping moves behind the cursor, so the client sees the new
+    // version.
+    send_ok(&app, &sender_token, &ping(&recipient, "a", "newer")).await;
+    let cursor = second_page.body["pings"][0]["cursor"].as_str().unwrap();
+    let third_page = app
+        .fetch(&recipient.grant_token, &format!("?after={cursor}"))
+        .await;
+    assert_eq!(paths_of(&third_page.body), [inbox_path("a")]);
+    assert_eq!(third_page.body["pings"][0]["payload"], "newer");
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_waiting_fetch_after_a_cursor_wakes_only_for_newer_pings() {
+    let app = Arc::new(TestApp::new().await);
+    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    let recipient = Arc::new(recipient);
+    send_ok(&app, &sender_token, &ping(&recipient, "s1", "seen")).await;
+    let cursor = app.pending(&recipient).await[0]["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let waiting = tokio::spawn({
+        let app = Arc::clone(&app);
+        let recipient = Arc::clone(&recipient);
+        async move {
+            app.fetch(&recipient.grant_token, &format!("?wait=20&after={cursor}"))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the pending ping is behind the cursor"
+    );
+    let other_sender = app.sender_token(&TestSender::new()).await;
+    send_ok(&app, &other_sender, &ping(&recipient, "s1", "new")).await;
+
+    let response = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the newer ping wakes the fetch")
+        .unwrap();
+    assert_eq!(response.body["pings"][0]["payload"], "new");
+    assert_eq!(response.body["pings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_fetch_can_be_limited_to_one_inbox_the_session_may_read() {
+    let app = TestApp::new().await;
+    let (sender_token, recipient) = sender_and_recipient(&app).await;
+    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    send_ok(&app, &sender_token, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender_token, &ping(&recipient, "s2", "x")).await;
+
+    let one_inbox = app
+        .fetch(
+            &recipient.grant_token,
+            &format!("?path={}", inbox_path("s2")),
+        )
+        .await;
+    assert_eq!(paths_of(&one_inbox.body), [inbox_path("s2")]);
+
+    let not_an_inbox = app
+        .fetch(&recipient.grant_token, "?path=/pub/test.app/s2/")
+        .await;
+    assert_eq!(not_an_inbox.error_code(), "invalid_path");
+
+    let other_app = app
+        .grant_session_with(
+            &recipient.root,
+            vec![Capability::read("/pub/other.app/").unwrap()],
+        )
+        .await;
+    let outside_the_grant = app
+        .fetch(&other_app, &format!("?path={}", inbox_path("s2")))
+        .await;
+    assert_eq!(outside_the_grant.status, StatusCode::FORBIDDEN);
+    assert_eq!(outside_the_grant.error_code(), "path_not_permitted");
 }

@@ -40,6 +40,10 @@
 //!   signed out or revoked during a wait gets `401` and no pings.
 //! - **Acknowledgments match the revision**, so acknowledging an outdated
 //!   version doesn't remove the newer one.
+//! - **A recipient's pings get strictly increasing receive times in commit
+//!   order**, because a send takes the time under the recipient's lock. A
+//!   fetch for the pings after a cursor therefore never misses one; see
+//!   [`ping_repository::create_or_replace_ping`].
 //! - **Fetches hide expired pings themselves.** Correctness doesn't depend on
 //!   cleanup progress.
 //! - **Capacity counts pending rows, not counters.** Acknowledgment, expiry,

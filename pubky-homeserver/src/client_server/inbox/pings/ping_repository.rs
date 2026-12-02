@@ -9,7 +9,8 @@ use super::{
     capacity::PendingCounts,
     notifier::PING_CHANNEL,
     types::{
-        AcceptedPing, Acknowledgment, PathScope, PendingPing, PingPath, PingPayload, PingSubmission,
+        AcceptedPing, Acknowledgment, PendingPing, PingCursor, PingPath, PingPayload,
+        PingSelection, PingSubmission,
     },
 };
 use crate::client_server::inbox::advisory_lock::AdvisoryLock;
@@ -174,11 +175,18 @@ pub(crate) async fn inbox_origin_spread(
 /// Creates the ping at its `(sender, recipient, path)`, or replaces the ping
 /// there.
 ///
-/// Both cases assign a new random revision, set the acceptance time to
-/// database now, set the expiry `ttl_seconds` later, and move the ping to the
-/// back of the recipient's receive order. An expired ping at the path is
+/// Both cases assign a new random revision, set the receive time to the
+/// database clock, set the expiry `ttl_seconds` later, and move the ping to
+/// the back of the recipient's receive order. An expired ping at the path is
 /// simply replaced. The unique constraint on the path resolves concurrent
 /// submissions.
+///
+/// The receive time is the clock when the ping is stored, not when its
+/// transaction began. The caller holds the recipient's lock from
+/// [`lock_capacity`] until it commits, so a recipient's pings get strictly
+/// increasing receive times in the order they commit. A fetch for the pings
+/// after a [`PingCursor`] relies on that: a ping that commits later is never
+/// behind a position a fetch has already returned.
 ///
 /// A new ping is charged to the sender's origin, the client IP the send comes
 /// from. A replacement keeps the origin of the ping it replaces, because it
@@ -195,7 +203,8 @@ pub(crate) async fn create_or_replace_ping(
             "INSERT INTO inbox_pings (sender_pubky, recipient_pubky, path, revision,
                             payload, received_at, expires_at,
                             origin_network_hash, origin_site_hash)
-         VALUES ($1, $2, $3, $4, $5, now(), now() + make_interval(secs => $6), $7, $8)
+         SELECT $1, $2, $3, $4, $5, clock.now, clock.now + make_interval(secs => $6), $7, $8
+         FROM (SELECT clock_timestamp() AS now) AS clock
          ON CONFLICT ON CONSTRAINT inbox_pings_path_unique DO UPDATE SET
              revision = EXCLUDED.revision,
              payload = EXCLUDED.payload,
@@ -252,15 +261,15 @@ pub(crate) async fn notify_recipient(
     Ok(())
 }
 
-/// Returns up to `limit` unexpired pings for `recipient` whose paths lie in
-/// `scope`, oldest first. Expired pings are excluded even if cleanup hasn't
-/// deleted them yet.
+/// Returns the unexpired pings for `recipient` that `selection` selects,
+/// oldest first. Expired pings are excluded even if cleanup hasn't deleted
+/// them yet.
 pub(crate) async fn fetch_pending_pings(
     db: &PgPool,
     recipient: &PublicKey,
-    scope: &PathScope,
-    limit: u32,
+    selection: &PingSelection,
 ) -> Result<Vec<PendingPing>, sqlx::Error> {
+    let scope = &selection.scope;
     if scope.is_empty() {
         return Ok(Vec::new());
     }
@@ -269,13 +278,17 @@ pub(crate) async fn fetch_pending_pings(
          FROM inbox_pings
          WHERE recipient_pubky = $1 AND expires_at > now()
            AND (path LIKE ANY($2) OR path = ANY($3))
+           AND ($4::text IS NULL OR path = $4)
+           AND ($5::timestamptz IS NULL OR received_at > $5)
          ORDER BY received_at, row_id
-         LIMIT $4",
+         LIMIT $6",
     )
     .bind(recipient.z32())
     .bind(&scope.directory_patterns)
     .bind(&scope.files)
-    .bind(i64::from(limit))
+    .bind(selection.inbox.as_ref().map(PingPath::as_str))
+    .bind(selection.after.map(PingCursor::received_at))
+    .bind(i64::from(selection.limit))
     .fetch_all(db)
     .await
 }
@@ -318,10 +331,13 @@ pub(crate) async fn delete_acknowledged_pings(
 
 #[cfg(test)]
 mod tests {
-    use pubky_common::crypto::Keypair;
+    use pubky_common::{
+        capabilities::{Action, Capabilities, Capability},
+        crypto::Keypair,
+    };
 
     use super::*;
-    use crate::client_server::inbox::client_ip_hash::IpHashPepper;
+    use crate::client_server::inbox::{client_ip_hash::IpHashPepper, pings::types::PathScope};
 
     fn random_identity() -> PublicKey {
         Keypair::random().public_key()
@@ -479,5 +495,63 @@ mod tests {
         assert_eq!(pings, 0, "the ping went with its inbox");
         let mut after = db.begin().await.unwrap();
         assert!(!inbox_is_open(&mut after, &ping).await.unwrap());
+    }
+
+    /// Sends a ping to `recipient` in `transaction` as the send flow does:
+    /// under the capacity locks.
+    async fn lock_and_store_ping(
+        transaction: &mut PgConnection,
+        recipient: &PublicKey,
+        payload: &str,
+    ) {
+        let ping = PingSubmission {
+            sender: random_identity(),
+            sender_origin: IpHashPepper::new([7; 32])
+                .hash_client_ip("203.0.113.7".parse().unwrap()),
+            recipient: recipient.clone(),
+            path: inbox(),
+            payload: Some(PingPayload::new(payload.to_owned()).unwrap()),
+            ttl_seconds: 3600,
+        };
+        lock_capacity(transaction, &ping).await.unwrap();
+        create_or_replace_ping(transaction, &ping).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn pings_are_received_in_commit_order_even_if_a_send_began_earlier() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let recipient = random_identity();
+        // This send begins first, but stores its ping last.
+        let mut began_first = db.begin().await.unwrap();
+        sqlx::query("SELECT now()")
+            .execute(&mut *began_first)
+            .await
+            .unwrap();
+        let mut began_second = db.begin().await.unwrap();
+        lock_and_store_ping(&mut began_second, &recipient, "committed first").await;
+        began_second.commit().await.unwrap();
+        let everything = PingSelection {
+            scope: PathScope::of(&Capabilities::from(vec![Capability::root()]), Action::Read),
+            inbox: None,
+            after: None,
+            limit: 100,
+        };
+        let seen = fetch_pending_pings(&db, &recipient, &everything)
+            .await
+            .unwrap();
+
+        lock_and_store_ping(&mut began_first, &recipient, "committed second").await;
+        began_first.commit().await.unwrap();
+
+        let after_seen = PingSelection {
+            after: Some(PingCursor::of(seen[0].received_at)),
+            ..everything
+        };
+        let newer = fetch_pending_pings(&db, &recipient, &after_seen)
+            .await
+            .unwrap();
+        let payloads: Vec<_> = newer.iter().map(|ping| ping.payload.as_deref()).collect();
+        assert_eq!(payloads, [Some("committed second")]);
     }
 }

@@ -18,7 +18,7 @@ use super::{
     limits::RECHECK_INTERVAL,
     long_polls::LongPoll,
     ping_repository,
-    types::{AcceptedPing, Acknowledgment, PathScope, PendingPing, PingSubmission},
+    types::{AcceptedPing, Acknowledgment, PendingPing, PingSelection, PingSubmission},
     Pings,
 };
 use crate::client_server::inbox::metrics::{InboxMetrics, SendOutcome};
@@ -162,7 +162,7 @@ async fn measure_full_inbox(
     }
 }
 
-/// Returns up to `limit` pending pings for `recipient` within `scope`, waiting
+/// Returns the pending pings for `recipient` that `selection` selects, waiting
 /// up to `wait` for one to arrive if there are none.
 ///
 /// While waiting, the fetch wakes on a notification for the recipient, and
@@ -171,8 +171,8 @@ async fn measure_full_inbox(
 /// cancelled, or when a newer long poll of the same grant ends it. It fails
 /// instead of waiting if the grant or the recipient has too many waiting polls
 /// that can't be ended; see [`LongPolls`](super::long_polls::LongPolls). No
-/// database connection is held while waiting. A ping outside `scope` wakes the
-/// fetch too, which then finds nothing new and waits again.
+/// database connection is held while waiting. A ping outside `selection`
+/// wakes the fetch too, which then finds nothing new and waits again.
 ///
 /// The caller must check the recipient's session again before it returns the
 /// pings, because the session can end while the fetch waits.
@@ -180,8 +180,7 @@ pub(crate) async fn receive_pings(
     pings: &Pings,
     recipient: &PublicKey,
     grant: &GrantId,
-    scope: &PathScope,
-    limit: u32,
+    selection: &PingSelection,
     wait: Duration,
     shutdown: &CancellationToken,
 ) -> Result<Vec<PendingPing>, ReceiveError> {
@@ -194,8 +193,7 @@ pub(crate) async fn receive_pings(
     let mut long_poll: Option<LongPoll> = None;
 
     loop {
-        let pending =
-            ping_repository::fetch_pending_pings(&pings.db, recipient, scope, limit).await?;
+        let pending = ping_repository::fetch_pending_pings(&pings.db, recipient, selection).await?;
         let wait_is_over = Instant::now() >= deadline
             || shutdown.is_cancelled()
             || long_poll.as_ref().is_some_and(LongPoll::is_ended);
