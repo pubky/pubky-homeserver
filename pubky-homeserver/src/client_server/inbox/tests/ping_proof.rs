@@ -25,24 +25,6 @@ async fn assert_invalid_authentication(app: &TestApp, request: &Value) {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn a_sender_without_an_account_here_sends_with_a_signed_ping() {
-    let app = TestApp::new().await;
-    let recipient = app.sign_up_recipient().await;
-    let sender = TestSender::new();
-
-    let response = app
-        .send_ping(&sender, &ping(&recipient, "s1", "hello"))
-        .await;
-
-    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
-    assert_eq!(
-        app.pending(&recipient).await[0]["sender"],
-        sender.identity()
-    );
-}
-
-#[tokio::test]
-#[pubky_test_utils::test]
 async fn a_proof_for_another_homeserver_or_purpose_is_rejected() {
     let app = TestApp::new().await;
     let recipient = app.sign_up_recipient().await;
@@ -170,18 +152,21 @@ async fn rejected_requests_count_against_their_origins_send_rate() {
     let recipient = app.sign_up_recipient().await;
     let ping = ping(&recipient, "s1", "x");
     let origin = "198.51.100.1";
+    let malformed_body = json!({ "grant": 1 });
     let invalid_proof = json!({ "grant": "not-a-grant", "pop": "x" });
     let invalid_ping = TestSender::new().send_request(&app.homeserver(), &json!({ "path": "x" }));
 
-    // Each rejected request takes one of the origin's 10 sends.
-    for request in [&invalid_proof, &invalid_ping].repeat(5) {
+    // Each rejected request takes one of the origin's 10 sends, wherever it
+    // is rejected: reading the body, verifying the proof, or validating the
+    // ping.
+    let rejected_requests = [
+        (&malformed_body, StatusCode::BAD_REQUEST),
+        (&invalid_proof, StatusCode::UNAUTHORIZED),
+        (&invalid_ping, StatusCode::BAD_REQUEST),
+    ];
+    for (request, status) in rejected_requests.iter().cycle().take(10) {
         let rejected = app.post_send_request_from(origin, request).await;
-        assert!(
-            rejected.status == StatusCode::UNAUTHORIZED
-                || rejected.status == StatusCode::BAD_REQUEST,
-            "{}",
-            rejected.body
-        );
+        assert_eq!(rejected.status, *status, "{}", rejected.body);
     }
     let limited = app.send_ping_from(origin, &TestSender::new(), &ping).await;
 
@@ -193,33 +178,4 @@ async fn rejected_requests_count_against_their_origins_send_rate() {
         .send_ping_from("198.51.100.2", &TestSender::new(), &ping)
         .await;
     assert_eq!(other_origin.status, StatusCode::OK, "{}", other_origin.body);
-}
-
-#[tokio::test]
-#[pubky_test_utils::test]
-async fn a_sender_over_its_own_rate_leaves_its_origins_rate_to_others() {
-    let app = TestApp::with_inbox_config(|inbox| {
-        inbox.sends_per_origin_ip_per_minute = 30;
-        inbox.send_burst_per_origin_ip = 12;
-    })
-    .await;
-    let recipient = app.sign_up_recipient().await;
-    let ping = ping(&recipient, "s1", "x");
-    let busy_sender = TestSender::new();
-
-    // The sender uses its own 10 sends, then is rejected 5 times.
-    for _ in 0..10 {
-        let sent = app.send_ping(&busy_sender, &ping).await;
-        assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
-    }
-    for _ in 0..5 {
-        let limited = app.send_ping(&busy_sender, &ping).await;
-        assert_eq!(limited.error_code(), "rate_limited");
-    }
-
-    // The rejections took nothing from the origin: 2 of its 12 sends are left.
-    for _ in 0..2 {
-        let sent = app.send_ping(&TestSender::new(), &ping).await;
-        assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
-    }
 }

@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 use super::support::{inbox_path, ping, TestApp, TestRecipient, TestSender};
 use crate::client_server::inbox::limits::MAX_LONG_POLLS_PER_GRANT;
 
+/// A waiting fetch rechecks the database every 5 seconds. One that returns
+/// within this time was woken by a notification.
+const WELL_BEFORE_THE_RECHECK: Duration = Duration::from_secs(2);
+
 /// A new sender, and a new recipient signed in with an open inbox.
 async fn sender_and_recipient(app: &TestApp) -> (TestSender, TestRecipient) {
     let sender = TestSender::new();
@@ -92,6 +96,8 @@ async fn a_disabled_recipient_gets_no_new_pings_but_can_fetch_and_acknowledge() 
     assert!(app.pending(&recipient).await.is_empty());
 }
 
+/// Guards a requirement, not a code path: a send never looks its sender up
+/// among this homeserver's users, and must not start to.
 #[tokio::test]
 #[pubky_test_utils::test]
 async fn a_disabled_sender_can_still_send() {
@@ -201,7 +207,7 @@ async fn users_cannot_fetch_or_acknowledge_other_users_pings() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn a_ping_at_a_pending_path_replaces_it_and_an_outdated_acknowledgment_keeps_it() {
+async fn a_second_ping_to_an_inbox_replaces_the_first_and_an_outdated_acknowledgment_keeps_it() {
     let app = TestApp::new().await;
     let (sender, recipient) = sender_and_recipient(&app).await;
     send_ok(&app, &sender, &ping(&recipient, "s1", "first")).await;
@@ -273,6 +279,10 @@ async fn invalid_sends_and_fetches_are_rejected() {
         assert_eq!(response.status, status, "{body}");
         assert_eq!(response.error_code(), code, "{body}");
     }
+    // The signed ping is an object, also where its fields would fit an array.
+    let ping_as_array = json!([inbox_path("s1"), recipient.identity()]);
+    let response = app.send_ping(&sender, &ping_as_array).await;
+    assert_eq!(response.error_code(), "invalid_request");
 
     for query in [
         "?limit=0",
@@ -284,6 +294,47 @@ async fn invalid_sends_and_fetches_are_rejected() {
         let response = app.fetch(&recipient.grant_token, query).await;
         assert_eq!(response.status, StatusCode::BAD_REQUEST, "{query}");
         assert_eq!(response.error_code(), "invalid_request", "{query}");
+    }
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn invalid_acknowledgments_are_rejected() {
+    let app = TestApp::new().await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    let entry = json!({
+        "sender": sender.identity(),
+        "path": inbox_path("s1"),
+        "revision": "1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b",
+    });
+    let with = |field: &str, value: Value| {
+        let mut changed = entry.clone();
+        changed[field] = value;
+        changed
+    };
+    let cases = [
+        (json!([]), "invalid_request"),
+        (json!(vec![entry.clone(); 101]), "invalid_request"),
+        (json!([with("sender", json!("alice"))]), "invalid_request"),
+        (json!([with("revision", json!("1"))]), "invalid_request"),
+        (json!([with("extra", json!(1))]), "invalid_request"),
+        (
+            json!([with("path", json!("/pub/test.app/s1/file"))]),
+            "invalid_path",
+        ),
+    ];
+
+    for (pings, code) in cases {
+        let response = app
+            .request(
+                Method::POST,
+                "/inbox/pings/ack",
+                Some(&recipient.grant_token),
+                Some(&json!({ "pings": pings })),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{pings}");
+        assert_eq!(response.error_code(), code, "{pings}");
     }
 }
 
@@ -402,7 +453,129 @@ async fn pings_count_against_the_network_they_are_sent_from() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn an_identity_can_send_only_so_fast_replacements_included() {
+async fn a_sender_holds_at_most_the_sender_limit_across_recipients() {
+    let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_per_sender = 2).await;
+    let sender = TestSender::new();
+    let first_recipient = app.sign_up_recipient().await;
+    let second_recipient = app.sign_up_recipient().await;
+    app.open_inbox(&first_recipient, &inbox_path("s2")).await;
+    send_ok(&app, &sender, &ping(&first_recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&second_recipient, "s1", "x")).await;
+
+    let limited = app
+        .send_ping(&sender, &ping(&first_recipient, "s2", "x"))
+        .await;
+
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.error_code(), "sender_limit");
+    assert_eq!(limited.retry_after(), 60);
+    // Another sender has its own limit.
+    send_ok(&app, &TestSender::new(), &ping(&first_recipient, "s2", "x")).await;
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_full_homeserver_rejects_new_pings_but_accepts_replacements() {
+    let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_total = 1).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
+
+    let rejected = app
+        .send_ping(&TestSender::new(), &ping(&recipient, "s1", "x"))
+        .await;
+
+    assert_eq!(rejected.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rejected.error_code(), "service_capacity_exceeded");
+    assert_eq!(rejected.retry_after(), 60);
+    send_ok(&app, &sender, &ping(&recipient, "s1", "replacement")).await;
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_replacement_stays_charged_to_the_network_the_ping_was_first_sent_from() {
+    let app = TestApp::with_inbox_config(|inbox| {
+        inbox.max_pending_per_sender = 1;
+        inbox.max_pending_per_origin_ip = 1;
+    })
+    .await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    let first_network = "198.51.100.7";
+    let second_network = "198.51.100.8";
+    let sent = app
+        .send_ping_from(first_network, &sender, &ping(&recipient, "s1", "x"))
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+
+    let replaced = app
+        .send_ping_from(second_network, &sender, &ping(&recipient, "s1", "newer"))
+        .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+
+    // Had the replacement moved the charge, the first network would be free
+    // again and the second one full.
+    let from_first_network = app
+        .send_ping_from(
+            first_network,
+            &TestSender::new(),
+            &ping(&recipient, "s1", "x"),
+        )
+        .await;
+    assert_eq!(from_first_network.error_code(), "ip_limit");
+    let from_second_network = app
+        .send_ping_from(
+            second_network,
+            &TestSender::new(),
+            &ping(&recipient, "s1", "x"),
+        )
+        .await;
+    assert_eq!(
+        from_second_network.status,
+        StatusCode::OK,
+        "{}",
+        from_second_network.body
+    );
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn the_networks_of_one_ipv6_site_share_16_times_one_networks_allowance() {
+    let app = TestApp::with_inbox_config(|inbox| {
+        inbox.max_pending_per_sender = 1;
+        inbox.max_pending_per_origin_ip = 1;
+    })
+    .await;
+    let recipient = app.sign_up_recipient().await;
+    let ping = ping(&recipient, "s1", "x");
+    // Each /64 of the /48 `2001:db8:1::/48` holds its one ping.
+    let network_of_the_site = |number: u32| format!("2001:db8:1:{number:x}::1");
+    for number in 0..16 {
+        let sent = app
+            .send_ping_from(&network_of_the_site(number), &TestSender::new(), &ping)
+            .await;
+        assert_eq!(sent.status, StatusCode::OK, "{number}: {}", sent.body);
+    }
+
+    // A network that holds nothing is rejected, because its site is full.
+    let from_the_full_site = app
+        .send_ping_from(&network_of_the_site(16), &TestSender::new(), &ping)
+        .await;
+    assert_eq!(from_the_full_site.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(from_the_full_site.error_code(), "ip_limit");
+
+    let from_another_site = app
+        .send_ping_from("2001:db8:2::1", &TestSender::new(), &ping)
+        .await;
+    assert_eq!(
+        from_another_site.status,
+        StatusCode::OK,
+        "{}",
+        from_another_site.body
+    );
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_sender_can_send_only_so_fast_replacements_included() {
     let app = TestApp::new().await;
     let (sender, recipient) = sender_and_recipient(&app).await;
     for _ in 0..10 {
@@ -451,7 +624,7 @@ async fn a_waiting_fetch_wakes_when_a_ping_arrives() {
     assert!(!waiting.is_finished(), "the fetch waits for a ping");
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 
-    let response = tokio::time::timeout(Duration::from_secs(5), waiting)
+    let response = tokio::time::timeout(WELL_BEFORE_THE_RECHECK, waiting)
         .await
         .expect("the notification wakes the fetch")
         .unwrap();
@@ -616,7 +789,7 @@ async fn a_ping_can_have_no_payload() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn a_sender_can_only_send_to_paths_its_grant_may_write() {
+async fn a_sender_can_only_send_to_inboxes_its_grant_may_write() {
     let app = TestApp::new().await;
     let recipient = app.sign_up_recipient().await;
     let sender = TestSender::with_capabilities(vec![
@@ -777,20 +950,6 @@ async fn a_ping_needs_an_open_inbox_and_closing_it_deletes_its_pings() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn each_sender_holds_one_pending_ping_per_inbox() {
-    let app = TestApp::new().await;
-    let (sender, recipient) = sender_and_recipient(&app).await;
-
-    send_ok(&app, &sender, &ping(&recipient, "s1", "first")).await;
-    send_ok(&app, &sender, &ping(&recipient, "s1", "second")).await;
-
-    let pending = app.pending(&recipient).await;
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0]["payload"], "second");
-}
-
-#[tokio::test]
-#[pubky_test_utils::test]
 async fn deleting_a_user_deletes_the_pings_to_them() {
     let app = TestApp::new().await;
     let (sender, recipient) = sender_and_recipient(&app).await;
@@ -876,9 +1035,9 @@ async fn a_waiting_fetch_after_a_cursor_wakes_only_for_newer_pings() {
     let other_sender = TestSender::new();
     send_ok(&app, &other_sender, &ping(&recipient, "s1", "new")).await;
 
-    let response = tokio::time::timeout(Duration::from_secs(5), waiting)
+    let response = tokio::time::timeout(WELL_BEFORE_THE_RECHECK, waiting)
         .await
-        .expect("the newer ping wakes the fetch")
+        .expect("the notification of the newer ping wakes the fetch")
         .unwrap();
     assert_eq!(response.body["pings"][0]["payload"], "new");
     assert_eq!(response.body["pings"].as_array().unwrap().len(), 1);

@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::client_server::inbox::limits::{SENDS_PER_SENDER_PER_MINUTE, SEND_BURST_PER_SENDER};
+use crate::client_server::inbox::{SENDS_PER_SENDER_PER_MINUTE, SEND_BURST_PER_SENDER};
 
 /// Shortest TTL an operator can configure, as default or maximum.
 const MIN_TTL_SECONDS: u32 = 60 * 60;
@@ -33,7 +33,8 @@ pub struct InboxToml {
     /// Pings sent from one client network that can be pending together.
     pub max_pending_per_origin_ip: u32,
     /// Pings from one client site an inbox holding no other site's pings can
-    /// take.
+    /// take. At or above `max_pending_per_inbox`, this allowance never
+    /// applies, which is how to switch it off.
     pub max_pending_per_origin_ip_per_inbox: u32,
     /// Pings on the whole homeserver, checked approximately.
     pub max_pending_total: u64,
@@ -104,7 +105,11 @@ impl InboxToml {
             u64::from(self.max_pending_per_recipient) <= self.max_pending_total,
             "max_pending_per_recipient must not exceed max_pending_total",
         )?;
-        // One identity alone could never reach a sender limit above the origin limit.
+        require(
+            self.max_pending_per_sender >= 1,
+            "max_pending_per_sender must be at least 1",
+        )?;
+        // One sender alone could never reach a sender limit above the origin limit.
         require(
             self.max_pending_per_sender <= self.max_pending_per_origin_ip,
             "max_pending_per_sender must not exceed max_pending_per_origin_ip",
@@ -168,12 +173,16 @@ mod tests {
 
     #[test]
     fn a_ttl_outside_one_hour_to_a_year_is_rejected() {
-        for overrides in [
-            "default_ttl_seconds = 3599",
-            "max_ttl_seconds = 31536001",
-            "default_ttl_seconds = 7200\nmax_ttl_seconds = 3600",
+        for (overrides, rule) in [
+            ("default_ttl_seconds = 3599", "default_ttl_seconds must be"),
+            ("max_ttl_seconds = 31536001", "max_ttl_seconds must be"),
+            (
+                "default_ttl_seconds = 7200\nmax_ttl_seconds = 3600",
+                "default_ttl_seconds must not exceed max_ttl_seconds",
+            ),
         ] {
-            assert!(parse(overrides).is_err(), "{overrides}");
+            let error = parse(overrides).unwrap_err();
+            assert!(error.contains(rule), "{overrides}: {error}");
         }
     }
 
@@ -188,14 +197,31 @@ mod tests {
     }
 
     #[test]
-    fn a_send_rate_per_ip_below_one_identitys_rate_is_rejected() {
+    fn a_send_rate_per_ip_below_one_senders_rate_is_rejected() {
         let error = parse("sends_per_origin_ip_per_minute = 29").unwrap_err();
 
         assert!(error.contains("sends_per_origin_ip_per_minute"), "{error}");
     }
 
     #[test]
+    fn a_limit_of_zero_that_would_reject_every_ping_is_rejected() {
+        for limit in [
+            "max_pending_per_inbox",
+            "max_pending_per_sender",
+            "max_pending_per_origin_ip_per_inbox",
+        ] {
+            let error = parse(&format!("{limit} = 0")).unwrap_err();
+            assert!(
+                error.contains(&format!("{limit} must be at least 1")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_keys_are_rejected() {
-        assert!(parse("audience = \"x\"").is_err());
+        let error = parse("no_such_setting = 1").unwrap_err();
+
+        assert!(error.contains("no_such_setting"), "{error}");
     }
 }

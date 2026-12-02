@@ -3,7 +3,7 @@
 use pubky_common::{
     capabilities::{Action, Capabilities},
     crypto::PublicKey,
-    inbox::INBOX_MARKER_FILE_NAME,
+    inbox::inbox_directory,
     StoragePath,
 };
 use time::OffsetDateTime;
@@ -41,9 +41,7 @@ impl InboxPath {
         let path = StoragePath::new(value).map_err(|_| InvalidInboxPath)?;
         let is_under_a_storage_root =
             value.starts_with(PUBLIC_ROOT) || value.starts_with(PRIVATE_ROOT);
-        let is_a_marker_file = value
-            .strip_suffix(INBOX_MARKER_FILE_NAME)
-            .is_some_and(|directory| directory.ends_with('/'));
+        let is_a_marker_file = inbox_directory(value).is_some();
         if !is_under_a_storage_root || !is_a_marker_file || value.len() > PATH_MAX_BYTES {
             return Err(InvalidInboxPath);
         }
@@ -67,8 +65,11 @@ impl InboxPath {
 /// PostgreSQL stores, so it round-trips exactly.
 ///
 /// The receive time alone identifies the position, because a recipient's
-/// pings get strictly increasing receive times; see
-/// [`create_or_replace_ping`](super::ping_repository::create_or_replace_ping).
+/// pings get strictly increasing receive times as long as the database clock
+/// doesn't step backwards; see
+/// [`create_or_replace_ping`](super::repository::create_or_replace_ping). A
+/// ping that such a step puts behind a cursor is still pending, and a fetch
+/// without a cursor returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PingCursor(OffsetDateTime);
 
@@ -100,16 +101,15 @@ impl std::fmt::Display for PingCursor {
     }
 }
 
-/// Which of a recipient's pending pings a fetch returns.
+/// Which of a recipient's pending pings a fetch asks for.
 #[derive(Debug)]
-pub(crate) struct PingSelection {
-    /// The paths the session may read.
-    pub scope: PathScope,
+pub(crate) struct FetchQuery {
     /// Only the pings in this inbox, if set.
     pub inbox: Option<InboxPath>,
     /// Only the pings received after this position, if set.
     pub after: Option<PingCursor>,
-    /// At most this many pings.
+    /// At most this many pings: 1 to
+    /// [`FETCH_LIMIT_MAX`](super::limits::FETCH_LIMIT_MAX).
     pub limit: u32,
 }
 
@@ -141,10 +141,6 @@ impl PathScope {
             }
         }
         scope
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.directory_patterns.is_empty() && self.files.is_empty()
     }
 }
 
@@ -271,19 +267,6 @@ mod tests {
         ] {
             assert!(InboxPath::parse(path).is_err(), "{path:?}");
         }
-    }
-
-    #[test]
-    fn a_scope_covers_what_the_capabilities_permit() {
-        let capabilities: Capabilities = "/pub/a_b%/:rw,/priv/file:r,/pub/w/:w".parse().unwrap();
-
-        let read = PathScope::of(&capabilities, Action::Read);
-        assert_eq!(read.directory_patterns, ["/pub/a\\_b\\%/%"]);
-        assert_eq!(read.files, ["/priv/file"]);
-        let write = PathScope::of(&capabilities, Action::Write);
-        assert_eq!(write.directory_patterns, ["/pub/a\\_b\\%/%", "/pub/w/%"]);
-        assert!(write.files.is_empty());
-        assert!(PathScope::of(&Capabilities::default(), Action::Read).is_empty());
     }
 
     #[test]

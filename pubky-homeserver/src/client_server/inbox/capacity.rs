@@ -116,8 +116,9 @@ impl PingCapacity {
 
     /// Checks that a new ping fits, given the pending pings it would add to.
     /// Call it under the sender's and the recipient's capacity locks, so their
-    /// counts can't change before the ping is created. The origin counts
-    /// aren't locked; see [`count_pending_pings`](super::repository::count_pending_pings).
+    /// counts can't change before the ping is created. The counts per origin
+    /// across inboxes aren't locked; see
+    /// [`count_pending_pings`](super::repository::count_pending_pings).
     ///
     /// A full service is reported before the exact limits.
     pub(crate) fn check_room_for_new_ping(
@@ -130,15 +131,10 @@ impl PingCapacity {
         self.limits.check_room_for_one_more(counts)
     }
 
-    /// The estimate of the service's pending pings that the service-wide
+    /// The estimate of the homeserver's pending pings that the homeserver-wide
     /// limit is checked against.
-    pub(crate) fn estimated_pending_pings(&self) -> u64 {
-        self.total.estimate()
-    }
-
-    /// The homeserver-wide limit on pending pings.
-    pub(crate) fn pending_pings_limit(&self) -> u64 {
-        self.total.limit()
+    pub(crate) fn total(&self) -> &PendingPingTotal {
+        &self.total
     }
 
     /// Counts a committed new ping against the service-wide limit until its

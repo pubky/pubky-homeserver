@@ -53,7 +53,11 @@ pub(crate) enum InvalidPing {
 
 /// Why a fetch returned no pings.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ReceiveError {
+pub(crate) enum FetchError {
+    /// The fetch asks for no ping, for more than a fetch returns, or to wait
+    /// longer than a fetch waits.
+    #[error("the limit or the wait is out of range")]
+    InvalidQuery,
     /// The fetch asks for one inbox, and the session's capabilities don't
     /// allow reading it.
     #[error("the session may not read this inbox")]
@@ -62,6 +66,16 @@ pub(crate) enum ReceiveError {
     /// polls, and none can be ended yet.
     #[error("too many long polls are waiting for the same grant or recipient")]
     TooManyLongPolls(TooManyLongPolls),
+    #[error(transparent)]
+    Storage(#[from] sqlx::Error),
+}
+
+/// Why an acknowledgment removed no pings.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AcknowledgeError {
+    /// The batch is empty, or has more entries than one request can carry.
+    #[error("the batch is empty or too large")]
+    InvalidBatch,
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
 }

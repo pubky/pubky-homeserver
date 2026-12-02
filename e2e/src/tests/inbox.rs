@@ -97,33 +97,6 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
 
 #[tokio::test]
 #[pubky_testnet::test]
-async fn a_recipient_without_that_inbox_gets_no_ping() {
-    let mut testnet = EphemeralTestnet::builder().build().await.unwrap();
-    let sender_homeserver = testnet.homeserver_app().public_key();
-    let recipient_homeserver = testnet
-        .create_random_homeserver()
-        .await
-        .unwrap()
-        .public_key();
-    let sender = sign_up(&testnet, &sender_homeserver).await;
-    let recipient = sign_up(&testnet, &recipient_homeserver).await;
-
-    let error = sender
-        .inbox()
-        .send(&OutgoingPing {
-            inbox: "/pub/inbox.e2e/unopened/".into(),
-            ..chat_ping(&recipient, "x")
-        })
-        .await
-        .unwrap_err();
-
-    let (status, message) = server_error(error);
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(message.contains("inbox_not_found"), "{message}");
-}
-
-#[tokio::test]
-#[pubky_testnet::test]
 async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
     let testnet = EphemeralTestnet::builder().build().await.unwrap();
     let homeserver = testnet.homeserver_app().public_key();

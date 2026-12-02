@@ -1,4 +1,12 @@
 //! Ping storage.
+//!
+//! Pending pings live in `inbox_pings`. Two things tie that table to the
+//! homeserver's storage tables, `entries` and `users`:
+//!
+//! - [`inbox_is_open`] reads them to find an inbox's `.inbox` marker file and
+//!   its owner.
+//! - Triggers from the migration `m20261201_create_inbox` delete an inbox's
+//!   pings when its marker file is deleted, and a user's when the user is.
 
 use pubky_common::crypto::PublicKey;
 use sqlx::{PgConnection, PgPool};
@@ -10,8 +18,8 @@ use super::{
     capacity::PendingCounts,
     notifier::PING_CHANNEL,
     types::{
-        AcceptedPing, Acknowledgment, InboxPath, PendingPing, PingCursor, PingPayload,
-        PingSelection, PingSubmission,
+        AcceptedPing, Acknowledgment, FetchQuery, InboxPath, PathScope, PendingPing, PingCursor,
+        PingPayload, PingSubmission,
     },
 };
 
@@ -23,13 +31,14 @@ use super::{
 /// lock.
 pub(crate) async fn lock_capacity(
     transaction: &mut PgConnection,
-    ping: &PingSubmission,
+    sender: &PublicKey,
+    recipient: &PublicKey,
 ) -> Result<(), sqlx::Error> {
     AdvisoryLock::PingSender
-        .acquire(transaction, &ping.sender.z32())
+        .acquire(transaction, &sender.z32())
         .await?;
     AdvisoryLock::PingRecipient
-        .acquire(transaction, &ping.recipient.z32())
+        .acquire(transaction, &recipient.z32())
         .await
 }
 
@@ -59,8 +68,8 @@ pub(crate) async fn lock_pending_ping_to_replace(
     Ok(pending_ping.is_some())
 }
 
-/// Whether the recipient's inbox at `ping`'s path is open: a user of this
-/// homeserver who isn't disabled has a `.inbox` marker file there.
+/// Whether `recipient`'s `inbox` is open: `recipient` is a user of this
+/// homeserver who isn't disabled and has a `.inbox` marker file there.
 ///
 /// Locks the marker's row with `FOR KEY SHARE` until the transaction ends.
 /// Deleting the marker, which deletes the inbox's pings with it, then waits
@@ -68,7 +77,8 @@ pub(crate) async fn lock_pending_ping_to_replace(
 /// meanwhile. Overwriting the marker doesn't wait.
 pub(crate) async fn inbox_is_open(
     transaction: &mut PgConnection,
-    ping: &PingSubmission,
+    recipient: &PublicKey,
+    inbox: &InboxPath,
 ) -> Result<bool, sqlx::Error> {
     let disabled: Option<bool> = sqlx::query_scalar(
         r#"SELECT users.disabled
@@ -76,8 +86,8 @@ pub(crate) async fn inbox_is_open(
            WHERE users.public_key = $1 AND entries.path = $2
            FOR KEY SHARE OF entries"#,
     )
-    .bind(ping.recipient.z32())
-    .bind(ping.inbox.as_str())
+    .bind(recipient.z32())
+    .bind(inbox.as_str())
     .fetch_optional(transaction)
     .await?;
     Ok(disabled == Some(false))
@@ -134,10 +144,10 @@ pub(crate) struct InboxOriginSpread {
     pub oldest_ping_age_seconds: f64,
 }
 
-/// Measures how the pending pings in `recipient`'s inbox at `path` spread
-/// across origin sites.
+/// Measures how the pending pings in `recipient`'s `inbox` spread across
+/// origin sites.
 pub(crate) async fn inbox_origin_spread(
-    transaction: &mut PgConnection,
+    db: &PgPool,
     recipient: &PublicKey,
     inbox: &InboxPath,
 ) -> Result<InboxOriginSpread, sqlx::Error> {
@@ -154,7 +164,7 @@ pub(crate) async fn inbox_origin_spread(
     )
     .bind(recipient.z32())
     .bind(inbox.as_str())
-    .fetch_one(transaction)
+    .fetch_one(db)
     .await
 }
 
@@ -164,8 +174,8 @@ pub(crate) async fn inbox_origin_spread(
 /// Both cases assign a new random revision, set the receive time to the
 /// database clock, set the expiry `ttl_seconds` later, and move the ping to
 /// the back of the recipient's receive order. An expired ping at the path is
-/// simply replaced. The unique constraint on the path resolves concurrent
-/// submissions.
+/// simply replaced: the unique constraint on `(sender, recipient, path)`
+/// makes creating and replacing one statement.
 ///
 /// The receive time is the clock when the ping is stored, not when its
 /// transaction began. The caller holds the recipient's lock from
@@ -235,18 +245,15 @@ pub(crate) async fn notify_recipient(
     Ok(())
 }
 
-/// Returns the unexpired pings for `recipient` that `selection` selects,
-/// oldest first. Expired pings are excluded even if cleanup hasn't deleted
-/// them yet.
+/// Returns the unexpired pings for `recipient` that `query` asks for and
+/// that lie in `scope`, oldest first. Expired pings are excluded even if
+/// cleanup hasn't deleted them yet.
 pub(crate) async fn fetch_pending_pings(
     db: &PgPool,
     recipient: &PublicKey,
-    selection: &PingSelection,
+    scope: &PathScope,
+    query: &FetchQuery,
 ) -> Result<Vec<PendingPing>, sqlx::Error> {
-    let scope = &selection.scope;
-    if scope.is_empty() {
-        return Ok(Vec::new());
-    }
     sqlx::query_as(
         "SELECT sender_pubky, path, revision, received_at, expires_at, payload
          FROM inbox_pings
@@ -260,9 +267,9 @@ pub(crate) async fn fetch_pending_pings(
     .bind(recipient.z32())
     .bind(&scope.directory_patterns)
     .bind(&scope.files)
-    .bind(selection.inbox.as_ref().map(InboxPath::as_str))
-    .bind(selection.after.map(PingCursor::received_at))
-    .bind(i64::from(selection.limit))
+    .bind(query.inbox.as_ref().map(InboxPath::as_str))
+    .bind(query.after.map(PingCursor::received_at))
+    .bind(i64::from(query.limit))
     .fetch_all(db)
     .await
 }
@@ -311,22 +318,34 @@ mod tests {
     };
 
     use super::*;
-    use crate::client_server::inbox::{client_ip_hash::IpHashPepper, types::PathScope};
+    use crate::client_server::inbox::client_ip_hash::IpHashPepper;
 
     fn random_identity() -> PublicKey {
         Keypair::random().public_key()
     }
+
+    /// A fetch of all pending pings a scope covers.
+    const EVERY_PING: FetchQuery = FetchQuery {
+        inbox: None,
+        after: None,
+        limit: 100,
+    };
 
     fn inbox() -> InboxPath {
         InboxPath::parse("/pub/test.app/.inbox").unwrap()
     }
 
     async fn store_ping_from(db: &PgPool, recipient: &PublicKey, client_ip: &str) {
+        store_ping(db, recipient, inbox(), client_ip).await;
+    }
+
+    /// Stores a ping from a new sender at `client_ip` in `recipient`'s `inbox`.
+    async fn store_ping(db: &PgPool, recipient: &PublicKey, inbox: InboxPath, client_ip: &str) {
         let ping = PingSubmission {
             sender: random_identity(),
             sender_origin: IpHashPepper::new([7; 32]).hash_client_ip(client_ip.parse().unwrap()),
             recipient: recipient.clone(),
-            inbox: inbox(),
+            inbox,
             payload: Some(PingPayload::new("x".to_owned()).unwrap()),
             ttl_seconds: 3600,
         };
@@ -334,6 +353,47 @@ mod tests {
         create_or_replace_ping(&mut connection, &ping)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_fetch_returns_the_pings_the_capabilities_permit_reading_and_no_others() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let recipient = random_identity();
+        for path in [
+            "/pub/a_b%/.inbox",
+            // Matches the first scope only if `_` and `%` act as wildcards.
+            "/pub/aXbYZ/.inbox",
+            "/priv/file/.inbox",
+            // Next to the file scope, but not it.
+            "/priv/file/deeper/.inbox",
+            "/pub/write-only/.inbox",
+        ] {
+            store_ping(
+                &db,
+                &recipient,
+                InboxPath::parse(path).unwrap(),
+                "203.0.113.7",
+            )
+            .await;
+        }
+        let capabilities: Capabilities = "/pub/a_b%/:rw,/priv/file/.inbox:r,/pub/write-only/:w"
+            .parse()
+            .unwrap();
+        let readable = |capabilities: &Capabilities| PathScope::of(capabilities, Action::Read);
+
+        let fetched = fetch_pending_pings(&db, &recipient, &readable(&capabilities), &EVERY_PING)
+            .await
+            .unwrap();
+        let inboxes: Vec<&str> = fetched.iter().map(|ping| ping.inbox.as_str()).collect();
+        assert_eq!(inboxes, ["/pub/a_b%/.inbox", "/priv/file/.inbox"]);
+
+        let no_capabilities = readable(&Capabilities::default());
+        let without_capabilities =
+            fetch_pending_pings(&db, &recipient, &no_capabilities, &EVERY_PING)
+                .await
+                .unwrap();
+        assert!(without_capabilities.is_empty());
     }
 
     #[tokio::test]
@@ -350,8 +410,7 @@ mod tests {
         // Another inbox doesn't count.
         store_ping_from(&db, &random_identity(), "198.51.100.1").await;
 
-        let mut connection = db.acquire().await.unwrap();
-        let spread = inbox_origin_spread(&mut connection, &recipient, &inbox())
+        let spread = inbox_origin_spread(&db, &recipient, &inbox())
             .await
             .unwrap();
 
@@ -379,8 +438,7 @@ mod tests {
         .await
         .unwrap();
 
-        let mut connection = db.acquire().await.unwrap();
-        let spread = inbox_origin_spread(&mut connection, &recipient, &inbox())
+        let spread = inbox_origin_spread(&db, &recipient, &inbox())
             .await
             .unwrap();
 
@@ -396,9 +454,7 @@ mod tests {
     #[pubky_test_utils::test]
     async fn an_empty_inbox_has_no_origins() {
         let (_context, db) = crate::client_server::inbox::test_database().await;
-        let mut connection = db.acquire().await.unwrap();
-
-        let spread = inbox_origin_spread(&mut connection, &random_identity(), &inbox())
+        let spread = inbox_origin_spread(&db, &random_identity(), &inbox())
             .await
             .unwrap();
 
@@ -444,7 +500,9 @@ mod tests {
             ttl_seconds: 3600,
         };
         let mut send = db.begin().await.unwrap();
-        assert!(inbox_is_open(&mut send, &ping).await.unwrap());
+        assert!(inbox_is_open(&mut send, &ping.recipient, &ping.inbox)
+            .await
+            .unwrap());
         create_or_replace_ping(&mut send, &ping).await.unwrap();
 
         let close = tokio::spawn({
@@ -468,7 +526,9 @@ mod tests {
             .unwrap();
         assert_eq!(pings, 0, "the ping went with its inbox");
         let mut after = db.begin().await.unwrap();
-        assert!(!inbox_is_open(&mut after, &ping).await.unwrap());
+        assert!(!inbox_is_open(&mut after, &ping.recipient, &ping.inbox)
+            .await
+            .unwrap());
     }
 
     /// Sends a ping to `recipient` in `transaction` as the send flow does:
@@ -487,7 +547,9 @@ mod tests {
             payload: Some(PingPayload::new(payload.to_owned()).unwrap()),
             ttl_seconds: 3600,
         };
-        lock_capacity(transaction, &ping).await.unwrap();
+        lock_capacity(transaction, &ping.sender, &ping.recipient)
+            .await
+            .unwrap();
         create_or_replace_ping(transaction, &ping).await.unwrap();
     }
 
@@ -505,24 +567,19 @@ mod tests {
         let mut began_second = db.begin().await.unwrap();
         lock_and_store_ping(&mut began_second, &recipient, "committed first").await;
         began_second.commit().await.unwrap();
-        let everything = PingSelection {
-            scope: PathScope::of(&Capabilities::from(vec![Capability::root()]), Action::Read),
-            inbox: None,
-            after: None,
-            limit: 100,
-        };
-        let seen = fetch_pending_pings(&db, &recipient, &everything)
+        let everything = PathScope::of(&Capabilities::from(vec![Capability::root()]), Action::Read);
+        let seen = fetch_pending_pings(&db, &recipient, &everything, &EVERY_PING)
             .await
             .unwrap();
 
         lock_and_store_ping(&mut began_first, &recipient, "committed second").await;
         began_first.commit().await.unwrap();
 
-        let after_seen = PingSelection {
+        let after_seen = FetchQuery {
             after: Some(PingCursor::of(seen[0].received_at)),
-            ..everything
+            ..EVERY_PING
         };
-        let newer = fetch_pending_pings(&db, &recipient, &after_seen)
+        let newer = fetch_pending_pings(&db, &recipient, &everything, &after_seen)
             .await
             .unwrap();
         let payloads: Vec<_> = newer.iter().map(|ping| ping.payload.as_deref()).collect();

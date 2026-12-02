@@ -32,16 +32,12 @@ use uuid::Uuid;
 
 use self::{
     error::ApiError,
-    extract::{ApiJson, ApiQuery, ClientIp},
+    extract::{client_ip_of, ApiJson, ApiQuery},
 };
 use super::{
-    limits::{
-        ACK_BATCH_MAX_ENTRIES, ACK_BODY_MAX_BYTES, FETCH_LIMIT_MAX, MAX_WAIT_SECONDS,
-        SEND_BODY_MAX_BYTES,
-    },
+    limits::{ACK_BODY_MAX_BYTES, FETCH_LIMIT_MAX, SEND_BODY_MAX_BYTES},
     send_rate::AdmittedSend,
-    service::ReceiveQuery,
-    types::{Acknowledgment, InboxPath, PendingPing, PingCursor},
+    types::{Acknowledgment, FetchQuery, InboxPath, PendingPing, PingCursor},
     Inbox,
 };
 use crate::client_server::{
@@ -76,12 +72,12 @@ pub(super) fn router(inbox: Inbox, auth: AuthState, shutdown: CancellationToken)
     };
     Router::new()
         .route(
-            "/inbox/pings",
+            wire::PINGS_ROUTE,
             post(send_ping.layer(DefaultBodyLimit::max(SEND_BODY_MAX_BYTES)))
-                .get(receive_pings.layer(grant_authentication.clone())),
+                .get(fetch_pings.layer(grant_authentication.clone())),
         )
         .route(
-            "/inbox/pings/ack",
+            wire::ACKNOWLEDGMENTS_ROUTE,
             post(
                 acknowledge_pings
                     .layer(grant_authentication)
@@ -92,7 +88,8 @@ pub(super) fn router(inbox: Inbox, auth: AuthState, shutdown: CancellationToken)
         .with_state(routes)
 }
 
-/// Every inbox response is personal: identities or pings.
+/// Every inbox response is personal: it holds pings, or says something
+/// about one sender or recipient.
 async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
@@ -118,7 +115,7 @@ fn format_timestamp(timestamp: OffsetDateTime) -> String {
         .replace_nanosecond(0)
         .expect("zero nanoseconds are always valid")
         .format(&Rfc3339)
-        .expect("a UTC timestamp within PostgreSQL's range formats as RFC 3339")
+        .expect("a UTC timestamp with a four-digit year formats as RFC 3339")
 }
 
 // --- Send ---------------------------------------------------------------------
@@ -150,10 +147,9 @@ impl FromRequestParts<InboxRoutes> for AdmittedSend {
         parts: &mut Parts,
         routes: &InboxRoutes,
     ) -> Result<Self, Self::Rejection> {
-        let ClientIp(client_ip) = ClientIp::from_request_parts(parts, routes).await?;
         routes
             .inbox
-            .admit_send(client_ip)
+            .admit_send(client_ip_of(parts)?)
             .map_err(|limited| ApiError::ip_rate_limited(limited.retry_after))
     }
 }
@@ -177,11 +173,11 @@ async fn send_ping(
     }))
 }
 
-// --- Receive ------------------------------------------------------------------
+// --- Fetch --------------------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReceiveParameters {
+struct FetchParameters {
     /// Maximum number of pings to return, 1 to 100. Defaults to 100.
     limit: Option<u32>,
     /// Seconds to wait for a ping if none is pending, 0 to 25. Defaults to 0.
@@ -192,13 +188,10 @@ struct ReceiveParameters {
     after: Option<String>,
 }
 
-impl ReceiveParameters {
-    fn into_query(self) -> Result<ReceiveQuery, ApiError> {
-        let limit = self.limit.unwrap_or(FETCH_LIMIT_MAX);
-        let wait_seconds = self.wait.unwrap_or(0);
-        if !(1..=FETCH_LIMIT_MAX).contains(&limit) || wait_seconds > MAX_WAIT_SECONDS {
-            return Err(ApiError::invalid_request());
-        }
+impl FetchParameters {
+    /// The query and the wait these parameters ask for, with the defaults
+    /// applied. The service checks their ranges.
+    fn into_query_and_wait(self) -> Result<(FetchQuery, Duration), ApiError> {
         let inbox = self
             .path
             .as_deref()
@@ -211,12 +204,13 @@ impl ReceiveParameters {
             .map(PingCursor::parse)
             .transpose()
             .map_err(|_| ApiError::invalid_request())?;
-        Ok(ReceiveQuery {
+        let query = FetchQuery {
             inbox,
             after,
-            limit,
-            wait: Duration::from_secs(wait_seconds.into()),
-        })
+            limit: self.limit.unwrap_or(FETCH_LIMIT_MAX),
+        };
+        let wait = Duration::from_secs(self.wait.unwrap_or(0).into());
+        Ok((query, wait))
     }
 }
 
@@ -238,21 +232,22 @@ fn pending_ping_response(ping: PendingPing) -> wire::PendingPing {
 /// Pings a client leaves unacknowledged stay at the front of the receive
 /// order. `after` lets it read past them, and `path` read one inbox apart
 /// from the others.
-async fn receive_pings(
+async fn fetch_pings(
     State(routes): State<InboxRoutes>,
     session: Option<AuthSession>,
-    ApiQuery(parameters): ApiQuery<ReceiveParameters>,
+    ApiQuery(parameters): ApiQuery<FetchParameters>,
 ) -> Result<Json<wire::PendingPings>, ApiError> {
     let session = recipient_session(session)?;
-    let query = parameters.into_query()?;
+    let (query, wait) = parameters.into_query_and_wait()?;
 
     let pending = routes
         .inbox
-        .receive_pings(
+        .fetch_pings(
             &session.user_key,
             &session.grant_id,
             &session.capabilities,
-            query,
+            &query,
+            wait,
             &routes.shutdown,
         )
         .await?;
@@ -286,9 +281,6 @@ async fn acknowledge_pings(
     ApiJson(request): ApiJson<wire::AcknowledgeRequest>,
 ) -> Result<StatusCode, ApiError> {
     let session = recipient_session(session)?;
-    if !(1..=ACK_BATCH_MAX_ENTRIES).contains(&request.pings.len()) {
-        return Err(ApiError::invalid_request());
-    }
     let acknowledgments = request
         .pings
         .iter()

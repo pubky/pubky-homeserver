@@ -1,4 +1,4 @@
-//! Queues per key, held in memory, such as per sender or per identity.
+//! Queues per key, held in memory, such as per sender or per recipient.
 //!
 //! Each key's queue hands out one turn at a time, in arrival order. Requests
 //! that would otherwise wait for an advisory lock in the database, holding a

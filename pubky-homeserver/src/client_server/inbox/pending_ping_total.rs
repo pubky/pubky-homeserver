@@ -84,7 +84,7 @@ impl PendingPingTotal {
     ///
     /// # Errors
     /// Fails if the count fails. The previous estimate stays in place.
-    pub(crate) async fn refresh(&self, db: &PgPool) -> Result<(), sqlx::Error> {
+    async fn refresh(&self, db: &PgPool) -> Result<(), sqlx::Error> {
         let pending_pings: i64 =
             sqlx::query_scalar("SELECT count(*) FROM inbox_pings WHERE expires_at > now()")
                 .fetch_one(db)
@@ -155,7 +155,7 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn refresh_replaces_recorded_allocations_with_the_exact_count() {
+    async fn a_refresh_replaces_the_recorded_new_pings_with_the_exact_count() {
         let (_context, db) = crate::client_server::inbox::test_database().await;
         let total = start(&db, 1).await;
         total.record_new_ping();

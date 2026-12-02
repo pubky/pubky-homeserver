@@ -6,10 +6,10 @@
 //! their apps by [`MAX_LONG_POLLS_PER_RECIPIENT`].
 //!
 //! A new poll beyond the grant's limit ends the grant's oldest, if that one
-//! has waited at least [`MIN_WAIT_BEFORE_ENDING`]. Like a new session evicting
-//! the oldest, this keeps a client that loses track of its requests from
-//! locking itself out, for example behind a proxy that keeps dead connections
-//! open. Evicting only ever affects the same app's polls.
+//! has waited at least [`MIN_WAIT_BEFORE_ENDING`]. This keeps a client that
+//! loses track of its requests from locking itself out, for example behind a
+//! proxy that keeps dead connections open. Evicting only ever affects the
+//! same app's polls.
 //!
 //! While the oldest poll is younger than that, the new poll is rejected
 //! instead. Without this, more receive loops than the limit, for example in
@@ -74,6 +74,15 @@ impl RecipientPolls {
     fn count(&self) -> usize {
         self.by_grant.values().map(VecDeque::len).sum()
     }
+
+    /// The grant's oldest waiting poll, if it has any.
+    fn oldest_of(&self, grant: &GrantId) -> Option<&WaitingPoll> {
+        self.by_grant.get(grant).and_then(VecDeque::front)
+    }
+
+    fn count_of(&self, grant: &GrantId) -> usize {
+        self.by_grant.get(grant).map_or(0, VecDeque::len)
+    }
 }
 
 struct WaitingPoll {
@@ -118,32 +127,45 @@ impl LongPolls {
         now: Instant,
     ) -> Result<LongPoll, TooManyLongPolls> {
         let mut waiting = self.lock();
-        let recipient_polls = waiting.entry(recipient.clone()).or_default();
-        let recipient_count = recipient_polls.count();
-        let grant_polls = recipient_polls.by_grant.entry(grant.clone()).or_default();
 
-        if grant_polls.len() >= MAX_LONG_POLLS_PER_GRANT {
-            let oldest = grant_polls.front().expect("the grant has waiting polls");
-            let oldest_waited = now.saturating_duration_since(oldest.started_at);
+        // Decide before registering anything, so a rejected poll leaves no
+        // entry behind.
+        let grant_is_full = waiting
+            .get(recipient)
+            .is_some_and(|polls| polls.count_of(grant) >= MAX_LONG_POLLS_PER_GRANT);
+        if grant_is_full {
+            let oldest_waited = waiting
+                .get(recipient)
+                .and_then(|polls| polls.oldest_of(grant))
+                .map(|oldest| now.saturating_duration_since(oldest.started_at))
+                .expect("a full grant has waiting polls");
             if oldest_waited < MIN_WAIT_BEFORE_ENDING {
                 return Err(TooManyLongPolls {
                     retry_after: MIN_WAIT_BEFORE_ENDING - oldest_waited,
                 });
             }
+        } else {
+            let recipient_count = waiting.get(recipient).map_or(0, RecipientPolls::count);
+            if recipient_count >= MAX_LONG_POLLS_PER_RECIPIENT {
+                return Err(TooManyLongPolls {
+                    retry_after: MIN_WAIT_BEFORE_ENDING,
+                });
+            }
+        }
+
+        let grant_polls = waiting
+            .entry(recipient.clone())
+            .or_default()
+            .by_grant
+            .entry(grant.clone())
+            .or_default();
+        if grant_is_full {
+            // The new poll takes the place of the grant's oldest.
             let oldest = grant_polls
                 .pop_front()
-                .expect("the grant has waiting polls");
+                .expect("a full grant has waiting polls");
             oldest.ended.cancel();
             self.inner.metrics.record_long_poll_stopped();
-        } else if recipient_count >= MAX_LONG_POLLS_PER_RECIPIENT {
-            // The grant has room, so the entry it just got may be empty; an
-            // empty grant entry must not stay behind.
-            if grant_polls.is_empty() {
-                recipient_polls.by_grant.remove(grant);
-            }
-            return Err(TooManyLongPolls {
-                retry_after: MIN_WAIT_BEFORE_ENDING,
-            });
         }
 
         let id = self.inner.next_poll_id.fetch_add(1, Ordering::Relaxed);
@@ -277,7 +299,7 @@ mod tests {
         let start = Instant::now();
         let _polls = start_all_places(&long_polls, &recipient, &grant, start);
         let later = start + MIN_WAIT_BEFORE_ENDING;
-        // Each of the four places can be taken over once now.
+        // Each place can be taken over once now.
         let replacements = start_all_places(&long_polls, &recipient, &grant, later);
 
         let rejected = long_polls.start_waiting(&recipient, &grant, later);

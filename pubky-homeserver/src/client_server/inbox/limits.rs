@@ -1,22 +1,15 @@
 //! Fixed limits of the ping API.
 //!
 //! These are part of the protocol contract with clients, so they change with a
-//! release rather than per deployment.
+//! release rather than per deployment. The ones clients have to know live in
+//! [`pubky_common::inbox`], which the SDK shares, and are re-exported here.
 
 use std::time::Duration;
 
-/// Maximum payload size, in UTF-8 bytes of the unescaped string. Clients pad
-/// every payload to this size, so the service learns nothing from payload
-/// lengths.
-pub(crate) const PAYLOAD_MAX_BYTES: usize = 512;
-
-/// Maximum length of a ping path, in UTF-8 bytes.
-pub(crate) const PATH_MAX_BYTES: usize = 255;
-
-/// A ping proof is rejected once `now >= iat + MAX_PROOF_AGE_SECONDS`. Bounds
-/// how long a captured request can be sent again; see
-/// [`ping_proof`](super::ping_proof).
-pub(crate) const MAX_PROOF_AGE_SECONDS: u64 = 120;
+pub(crate) use pubky_common::inbox::{
+    ACK_BATCH_MAX_ENTRIES, FETCH_LIMIT_MAX, MAX_PROOF_AGE_SECONDS, MAX_WAIT_SECONDS,
+    PATH_MAX_BYTES, PAYLOAD_MAX_BYTES,
+};
 
 /// How far a grant's or proof's `iat` may lie ahead of the host clock. Passed
 /// to the proof verifier; it never extends a grant's expiry.
@@ -36,15 +29,6 @@ pub(crate) const SEND_BODY_MAX_BYTES: usize =
 
 /// Maximum HTTP body size of `POST /inbox/pings/ack`.
 pub(crate) const ACK_BODY_MAX_BYTES: usize = 64 * 1024;
-
-/// Maximum number of entries in one acknowledgment batch.
-pub(crate) const ACK_BATCH_MAX_ENTRIES: usize = 100;
-
-/// Maximum and default number of pings returned by one fetch.
-pub(crate) const FETCH_LIMIT_MAX: u32 = 100;
-
-/// Maximum time a fetch waits for a ping. Reverse-proxy timeouts must exceed it.
-pub(crate) const MAX_WAIT_SECONDS: u32 = 25;
 
 /// How often a waiting fetch rechecks the database, in case a notification
 /// was lost.
@@ -78,6 +62,12 @@ pub(crate) const SEND_QUEUE_MAX_LENGTH: usize = 32;
 /// `503 storage_unavailable`. Waiting longer means the database is too slow to
 /// keep up, and piling up more requests wouldn't help.
 pub(crate) const SEND_TURN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `Retry-After` of a send rejected for capacity, in seconds. It's
+/// advisory: capacity frees up when recipients acknowledge pings or pings
+/// expire, which the inbox can't predict, so a retry after this delay can
+/// fail again.
+pub(crate) const CAPACITY_RETRY_AFTER_SECONDS: u32 = 60;
 
 /// `Retry-After` of a send rejected because its queue is full.
 pub(crate) const SEND_QUEUE_RETRY_AFTER: Duration = Duration::from_secs(1);

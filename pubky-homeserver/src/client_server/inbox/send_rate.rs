@@ -8,7 +8,8 @@
 //! The limit per origin IP also bounds the work requests can cause before
 //! their sender is known: reading a body and checking its signatures. Senders
 //! are free to make up, so only the origin can pay for a request that is
-//! rejected that early. An [`AdmittedSend`] makes sure every request pays:
+//! rejected that early. An [`AdmittedSend`] makes rejected requests use up
+//! the origin's rate like accepted ones:
 //!
 //! 1. [`SendRateLimit::admit`] rejects a request whose origin has no send
 //!    left, before its body is read.
@@ -16,6 +17,11 @@
 //!    origin, once the sender is known.
 //! 3. An [`AdmittedSend`] that is dropped without being charged to a sender
 //!    takes the send from the origin alone.
+//!
+//! Admitting takes nothing yet, so requests admitted at the same moment can
+//! outnumber the sends their origin has left. The ones beyond take nothing
+//! when they are dropped. Their number is bounded by the requests in
+//! progress, not by time, so a flood is still cut off at the origin's rate.
 
 use std::time::{Duration, Instant};
 

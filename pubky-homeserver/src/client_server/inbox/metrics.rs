@@ -5,11 +5,11 @@
 //! unbounded series.
 
 use opentelemetry::{
-    metrics::{Counter, Histogram, ObservableGauge, UpDownCounter},
+    metrics::{Counter, Histogram, UpDownCounter},
     KeyValue,
 };
 
-use super::{capacity::PingCapacity, types::SendOutcome};
+use super::{pending_ping_total::PendingPingTotal, types::SendOutcome};
 use crate::observability::Metrics;
 
 /// Bucket bounds of how long a full inbox's pings piled up: a minute, 10
@@ -85,7 +85,7 @@ impl InboxMetrics {
                 .u64_counter("inbox_ping_acknowledgments")
                 .with_description(
                     "Acknowledgment entries, by whether they removed a ping or were ignored \
-                     as unknown, outdated, or repeated",
+                     as unknown, outdated, repeated, or outside the grant's write scope",
                 )
                 .build(),
             pings_expired: meter
@@ -131,32 +131,25 @@ impl InboxMetrics {
         }
     }
 
-    /// Reports the capacity estimates and their limits at every scrape.
-    /// Reading them is free: their own refreshes keep the estimates current,
-    /// so scraping never queries the database. Keep the returned gauges alive
-    /// as long as they should report.
-    pub(crate) fn observe_capacity(
-        metrics: &Metrics,
-        ping_capacity: PingCapacity,
-    ) -> Vec<ObservableGauge<u64>> {
+    /// Reports the estimate of the pending pings and its limit at every
+    /// scrape, for as long as the homeserver's metrics exist. Reading them is
+    /// free: the estimate's own refresh keeps it current, so scraping never
+    /// queries the database.
+    pub(crate) fn observe_pending_pings(metrics: &Metrics, total: PendingPingTotal) {
         let meter = metrics.meter();
-        let pending_pings_limit = ping_capacity.pending_pings_limit();
-        vec![
-            meter
-                .u64_observable_gauge("inbox_pending_pings")
-                .with_description(
-                    "Unexpired pending pings, as estimated for the homeserver-wide limit",
-                )
-                .with_callback(move |observer| {
-                    observer.observe(ping_capacity.estimated_pending_pings(), &[]);
-                })
-                .build(),
-            meter
-                .u64_observable_gauge("inbox_pending_pings_limit")
-                .with_description("The homeserver-wide limit on pending pings")
-                .with_callback(move |observer| observer.observe(pending_pings_limit, &[]))
-                .build(),
-        ]
+        let limit = total.limit();
+        // The meter keeps the callbacks; the returned instruments are only
+        // markers.
+        let _ = meter
+            .u64_observable_gauge("inbox_pending_pings")
+            .with_description("Unexpired pending pings, as estimated for the homeserver-wide limit")
+            .with_callback(move |observer| observer.observe(total.estimate(), &[]))
+            .build();
+        let _ = meter
+            .u64_observable_gauge("inbox_pending_pings_limit")
+            .with_description("The homeserver-wide limit on pending pings")
+            .with_callback(move |observer| observer.observe(limit, &[]))
+            .build();
     }
 
     pub(crate) fn record_ping_sent(&self, outcome: SendOutcome) {

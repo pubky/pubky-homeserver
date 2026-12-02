@@ -41,7 +41,7 @@ pub(crate) async fn run_cleanup_worker(
 
 /// One cleanup run: deletes the expired pings and records the outcome.
 async fn clean_up(db: &PgPool, metrics: &InboxMetrics) {
-    match delete_expired_pings(db, BATCH_SIZE).await {
+    match delete_expired_pings(db).await {
         Ok(deleted) => {
             tracing::debug!(deleted, "inbox ping cleanup finished");
             metrics.record_expired_pings_deleted(deleted);
@@ -53,9 +53,9 @@ async fn clean_up(db: &PgPool, metrics: &InboxMetrics) {
     }
 }
 
-/// Deletes all currently expired pings, in batches of at most `batch_size`
+/// Deletes all currently expired pings, in batches of at most [`BATCH_SIZE`]
 /// rows per statement. Returns the number of deleted pings.
-pub(crate) async fn delete_expired_pings(db: &PgPool, batch_size: u32) -> Result<u64, sqlx::Error> {
+async fn delete_expired_pings(db: &PgPool) -> Result<u64, sqlx::Error> {
     let mut total_deleted = 0;
     loop {
         // The outer condition repeats the inner one on purpose. A send can
@@ -67,12 +67,12 @@ pub(crate) async fn delete_expired_pings(db: &PgPool, batch_size: u32) -> Result
              WHERE row_id IN (SELECT row_id FROM inbox_pings WHERE expires_at <= now() LIMIT $1)
                AND expires_at <= now()",
         )
-        .bind(i64::from(batch_size))
+        .bind(i64::from(BATCH_SIZE))
         .execute(db)
         .await?
         .rows_affected();
         total_deleted += deleted;
-        if deleted < u64::from(batch_size) {
+        if deleted < u64::from(BATCH_SIZE) {
             return Ok(total_deleted);
         }
     }

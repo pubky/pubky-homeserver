@@ -15,13 +15,63 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The route that sends a ping (`POST`) and fetches pending pings (`GET`).
+pub const PINGS_ROUTE: &str = "/inbox/pings";
+
+/// The route that acknowledges pings (`POST`).
+pub const ACKNOWLEDGMENTS_ROUTE: &str = "/inbox/pings/ack";
+
 /// The name of the file that opens an inbox in its directory. An inbox's path
-/// on the wire is this file's path, such as `/pub/example.com/.inbox`.
+/// on the wire is this file's path; see [`inbox_marker_path`].
 pub const INBOX_MARKER_FILE_NAME: &str = ".inbox";
 
 /// The [`PingProofData::type`] of a ping proof. It separates ping proofs from
 /// other custom proofs.
 pub const PING_PROOF_TYPE: &str = "pubky-inbox-ping-v1";
+
+/// A homeserver rejects a ping proof once `now >= iat + MAX_PROOF_AGE_SECONDS`,
+/// so a sender signs each ping right before sending it. It bounds how long a
+/// captured request can be sent again.
+pub const MAX_PROOF_AGE_SECONDS: u64 = 120;
+
+/// Maximum payload size, in UTF-8 bytes of the unescaped string. Clients that
+/// don't want payload lengths to reveal anything pad every payload to this
+/// size.
+pub const PAYLOAD_MAX_BYTES: usize = 512;
+
+/// Maximum length of an inbox's path on the wire, in UTF-8 bytes.
+pub const PATH_MAX_BYTES: usize = 255;
+
+/// Maximum and default number of pings one fetch returns.
+pub const FETCH_LIMIT_MAX: u32 = 100;
+
+/// Longest time a fetch can wait for a ping, in seconds. Client and
+/// reverse-proxy timeouts must exceed it.
+pub const MAX_WAIT_SECONDS: u32 = 25;
+
+/// Maximum number of entries in one [`AcknowledgeRequest`].
+pub const ACK_BATCH_MAX_ENTRIES: usize = 100;
+
+/// The path that names the inbox in `directory` on the wire: the path of its
+/// `.inbox` file, such as `/pub/example.com/.inbox` for `/pub/example.com/`.
+///
+/// `None` unless `directory` is absolute and ends in `/`.
+#[must_use]
+pub fn inbox_marker_path(directory: &str) -> Option<String> {
+    let is_directory = directory.starts_with('/') && directory.ends_with('/');
+    is_directory.then(|| format!("{directory}{INBOX_MARKER_FILE_NAME}"))
+}
+
+/// The directory of the inbox that `marker_path` names: the inverse of
+/// [`inbox_marker_path`].
+///
+/// `None` unless `marker_path` is the path of a file named `.inbox`.
+#[must_use]
+pub fn inbox_directory(marker_path: &str) -> Option<&str> {
+    marker_path
+        .strip_suffix(INBOX_MARKER_FILE_NAME)
+        .filter(|directory| directory.starts_with('/') && directory.ends_with('/'))
+}
 
 /// The data a ping's custom proof signs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,4 +164,40 @@ pub struct Acknowledgment {
     /// The [`PendingPing::revision`]. A ping its sender replaced since has
     /// another one and stays pending.
     pub revision: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_inbox_directory_maps_to_its_marker_path_and_back() {
+        let marker_path = inbox_marker_path("/pub/example.com/chat/").unwrap();
+
+        assert_eq!(marker_path, "/pub/example.com/chat/.inbox");
+        assert_eq!(
+            inbox_directory(&marker_path),
+            Some("/pub/example.com/chat/")
+        );
+    }
+
+    #[test]
+    fn only_absolute_directories_have_a_marker_path() {
+        for directory in ["/pub/example.com", "pub/example.com/", ""] {
+            assert_eq!(inbox_marker_path(directory), None, "{directory:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_file_named_inbox_names_an_inbox() {
+        for path in [
+            "/pub/example.com/chat/file",
+            "/pub/example.com/x.inbox",
+            "/pub/example.com/.inbox/",
+            "pub/.inbox",
+            ".inbox",
+        ] {
+            assert_eq!(inbox_directory(path), None, "{path:?}");
+        }
+    }
 }

@@ -318,8 +318,9 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
         .layer(middleware)
         // Keep feature discovery independent of authentication and database-backed quotas.
         .route("/info", get(info::get).with_state(state.clone()));
-    // The inbox authenticates its own requests: sender tokens aren't grant
-    // bearers, and recipients' routes resolve grant sessions themselves.
+    // The inbox authenticates its own requests: a send carries a signed
+    // proof, not a grant bearer, and the recipients' routes resolve grant
+    // sessions themselves.
     let app = match &state.context.inbox {
         Some(inbox) => app.merge(inbox.router(auth_state_for_inbox, state.shutdown.clone())),
         None => app,

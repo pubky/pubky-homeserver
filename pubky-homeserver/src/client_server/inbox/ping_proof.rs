@@ -37,7 +37,7 @@ use pubky_common::{
     capabilities::Capabilities,
     crypto::PublicKey,
 };
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::limits::{
@@ -99,11 +99,7 @@ pub(crate) fn verify_ping_proof(
         return Err(PingProofError::Invalid);
     }
 
-    // Serde also deserializes structs from JSON arrays, so require an object.
-    if !verified.data().is_object() {
-        return Err(PingProofError::Invalid);
-    }
-    let data = PingProofData::deserialize(verified.data()).map_err(|_| PingProofError::Invalid)?;
+    let data: PingProofData = from_json_object(verified.data()).ok_or(PingProofError::Invalid)?;
     if data.r#type != PING_PROOF_TYPE || data.audience != homeserver.z32() {
         return Err(PingProofError::Invalid);
     }
@@ -113,6 +109,17 @@ pub(crate) fn verify_ping_proof(
         sender_capabilities: Capabilities::from(verified.grant_claims().caps.clone()),
         ping: data.ping,
     })
+}
+
+/// Deserializes `T` from `value` if it's a JSON object that matches `T`.
+///
+/// Serde also deserializes a struct from a JSON array of its fields in
+/// order. Signed data is only ever an object, so an array is rejected.
+pub(crate) fn from_json_object<T: DeserializeOwned>(value: &Value) -> Option<T> {
+    if !value.is_object() {
+        return None;
+    }
+    T::deserialize(value).ok()
 }
 
 fn unix_now() -> Option<u64> {

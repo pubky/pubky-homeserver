@@ -27,14 +27,13 @@
 //! from the inbox migration.
 //!
 //! A send carries a proof the sender signed with their grant, which contains
-//! the ping; see [`ping_proof`]. A request whose origin IP has no send left is
-//! rejected before its body is read. Then the proof is verified, the send
-//! takes a token from the send rates per identity and per origin IP, the
-//! sender's capabilities must allow writing to the ping's path, and the send
-//! waits for its turn in memory: one send at a time per sender and per
-//! recipient, and at most half the connection pool for all sends together. Then
-//! one transaction takes the sender's and the recipient's advisory locks, checks that the inbox is open and locks its marker, counts
-//! the pending pings the limits apply to, creates or replaces the ping, and
+//! the ping; see [`ping_proof`]. [`Inbox::send_ping`] lists the steps of a
+//! send in order. In short: a request whose origin IP has no send left is
+//! rejected before its body is read; the proof is verified and the ping
+//! validated; the send takes a token from the send rates; the sender's
+//! capabilities must allow writing to the inbox; the send waits for its turn
+//! in memory; and one transaction checks that the inbox is open, counts the
+//! pending pings the limits apply to, creates or replaces the ping, and
 //! notifies the recipient. PostgreSQL delivers the notification only on
 //! commit, so a woken fetch always finds the ping.
 //!
@@ -42,17 +41,24 @@
 //!
 //! - **The sender is whoever signed the grant of the ping's proof.** The
 //!   signed ping rejects unknown fields, including `sender`.
-//! - **Every request that gets past the origin's send rate takes a send from
-//!   it**, also one with an invalid proof or an invalid ping, so no request
-//!   costs a signature check for free. Only a send its sender's own rate
-//!   rejects takes none: a sender over its rate then can't use up the rate
-//!   its origin shares with others.
-//! - **A ping's path scopes it like a file at that path.** Sending needs write
+//! - **A request that gets past the origin's send rate takes a send from
+//!   it**, also one with an invalid proof or an invalid ping, so rejected
+//!   requests use up the origin's rate like accepted ones. Only a send its
+//!   sender's own rate rejects takes none: a sender over its rate then can't
+//!   use up the rate its origin shares with others.
+//!   [`send_rate::AdmittedSend`] enforces both. Requests admitted at the
+//!   same moment can outnumber the sends the origin has left, by at most
+//!   the requests in progress; the ones beyond take nothing.
+//! - **A replacement never turns into a creation.** The send locks the
+//!   pending ping it replaces, so an acknowledgment can't remove that ping
+//!   before the replacement, which skips the capacity checks, is stored.
+//! - **An inbox's path scopes its pings like the file at that path.** Sending needs write
 //!   capability on it, fetching read capability, and acknowledging write
 //!   capability, so one app can neither read, inject, nor drop another app's
 //!   pings. Acknowledgments outside the scope are ignored like unknown ones.
-//! - **The database resolves concurrent sends to one path.** The unique
-//!   constraint and `ON CONFLICT` leave exactly one pending ping.
+//! - **One statement creates or replaces a ping.** The unique constraint on
+//!   `(sender, recipient, path)` and `ON CONFLICT` leave exactly one pending
+//!   ping per sender and inbox, also where an expired one is still stored.
 //! - **Creation and replacement look the same to the sender**, so it can't
 //!   tell whether the recipient acknowledged an earlier ping.
 //! - **Subscribe before the first fetch.** A ping committed between the fetch
@@ -67,8 +73,10 @@
 //!   version doesn't remove the newer one.
 //! - **A recipient's pings get strictly increasing receive times in commit
 //!   order**, because a send takes the time under the recipient's lock. A
-//!   fetch for the pings after a cursor therefore never misses one; see
-//!   [`repository::create_or_replace_ping`].
+//!   fetch for the pings after a cursor therefore doesn't miss a ping that
+//!   commits later; see [`repository::create_or_replace_ping`]. Only a step
+//!   backwards of the database clock can put a ping behind a cursor, and a
+//!   fetch without a cursor still returns it.
 //! - **Fetches hide expired pings themselves.** Correctness doesn't depend on
 //!   cleanup progress.
 //! - **Capacity counts pending rows, not counters.** Acknowledgment, expiry,
@@ -80,7 +88,6 @@
 //!   address's allowance; see [`repository::create_or_replace_ping`].
 //! - **Replacement never checks capacity.** A sender can always update its
 //!   pending ping, even when the inbox is full.
-
 //!
 //! # Several replicas
 //!
@@ -96,7 +103,7 @@ mod client_ip_hash;
 mod error;
 mod http;
 mod keyed_queue;
-pub(crate) mod limits;
+mod limits;
 mod long_polls;
 mod metrics;
 mod notifier;
@@ -114,8 +121,10 @@ mod types;
 
 use std::sync::Arc;
 
+// The `[inbox]` configuration checks its send rates against these.
+pub(crate) use self::limits::{SENDS_PER_SENDER_PER_MINUTE, SEND_BURST_PER_SENDER};
+
 use axum::Router;
-use opentelemetry::metrics::ObservableGauge;
 use pubky_common::crypto::{Keypair, PublicKey};
 use sqlx::PgPool;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -145,13 +154,8 @@ pub(crate) struct Inbox {
     ip_hash_pepper: IpHashPepper,
     ttl_policy: TtlPolicy,
     metrics: InboxMetrics,
-    _background: Arc<BackgroundTasks>,
-}
-
-/// Keeps the background tasks and the capacity gauges alive.
-struct BackgroundTasks {
-    _stop_on_drop: DropGuard,
-    _capacity_gauges: Vec<ObservableGauge<u64>>,
+    /// Stops the background tasks when the last clone is dropped.
+    _stop_background_tasks: Arc<DropGuard>,
 }
 
 impl Inbox {
@@ -170,6 +174,8 @@ impl Inbox {
         metrics: &Metrics,
     ) -> Result<Self, sqlx::Error> {
         let stop = CancellationToken::new();
+        // Also stops the tasks started so far if a later step fails.
+        let stop_background_tasks = stop.clone().drop_guard();
         let inbox_metrics = InboxMetrics::new(metrics);
 
         let notifier = PingNotifier::start(&db, inbox_metrics.clone(), stop.clone()).await?;
@@ -180,7 +186,7 @@ impl Inbox {
             inbox_metrics.clone(),
             stop.clone(),
         ));
-        let capacity_gauges = InboxMetrics::observe_capacity(metrics, capacity.clone());
+        InboxMetrics::observe_pending_pings(metrics, capacity.total().clone());
 
         Ok(Self {
             db,
@@ -193,10 +199,7 @@ impl Inbox {
             ip_hash_pepper: IpHashPepper::derive_from(keypair),
             ttl_policy: TtlPolicy::new(config),
             metrics: inbox_metrics,
-            _background: Arc::new(BackgroundTasks {
-                _stop_on_drop: stop.drop_guard(),
-                _capacity_gauges: capacity_gauges,
-            }),
+            _stop_background_tasks: Arc::new(stop_background_tasks),
         })
     }
 
@@ -214,7 +217,7 @@ impl Inbox {
 /// so its cleanup can't race a test that sets up expired rows. Keep the
 /// context alive as long as the pool is used.
 #[cfg(test)]
-pub(crate) async fn test_database() -> (Arc<crate::AppContext>, PgPool) {
+async fn test_database() -> (Arc<crate::AppContext>, PgPool) {
     let context = crate::AppContext::test_with_config(|config| config.inbox.enabled = false).await;
     let db = context.sql_db.pool().clone();
     (context, db)

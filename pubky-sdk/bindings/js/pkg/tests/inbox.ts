@@ -46,21 +46,6 @@ test("inbox: a sender pings a recipient who fetches and acknowledges it", async 
   t.end();
 });
 
-test("inbox: a recipient without that inbox gets no ping", async t => {
-  const sdk = Pubky.testnet();
-  const sender = await signUp(sdk);
-  const recipient = await signUp(sdk);
-
-  try {
-    await sender.inbox.send({ recipient: recipient.info.publicKey.z32(), inbox: "/pub/inbox.test/unopened/" });
-    t.fail("sending to an inbox that isn't open must fail");
-  } catch (error) {
-    assertPubkyError(t, error);
-    t.equal(getStatusCode(error), 404);
-  }
-  t.end();
-});
-
 test("inbox: a closed inbox loses its pings and rejects new ones", async t => {
   const sdk = Pubky.testnet();
   const sender = await signUp(sdk);

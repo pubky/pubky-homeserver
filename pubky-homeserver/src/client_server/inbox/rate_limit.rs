@@ -123,11 +123,7 @@ impl<K: Eq + Hash + Clone + Send + 'static> KeyedRateLimiter<K> {
     /// one arrives.
     pub(crate) fn try_take(&self, key: &K, now: Instant) -> Result<(), RateLimited> {
         let mut buckets = self.lock_buckets();
-        let is_new_key_at_the_limit =
-            buckets.full_at.len() >= self.inner.max_keys && !buckets.full_at.contains_key(key);
-        if is_new_key_at_the_limit {
-            buckets.drop_full_buckets_if_due(now);
-        }
+        self.make_room_for(&mut buckets, key, now);
         let full_at_after_taking = self.full_at_after_taking(&buckets.full_at, key, now)?;
         buckets.full_at.insert(key.clone(), full_at_after_taking);
         Ok(())
@@ -136,9 +132,22 @@ impl<K: Eq + Hash + Clone + Send + 'static> KeyedRateLimiter<K> {
     /// Reports whether `key`'s bucket has a token at `now`, without taking it
     /// or creating a bucket.
     pub(crate) fn check(&self, key: &K, now: Instant) -> Result<(), RateLimited> {
-        let buckets = self.lock_buckets();
+        let mut buckets = self.lock_buckets();
+        self.make_room_for(&mut buckets, key, now);
         self.full_at_after_taking(&buckets.full_at, key, now)
             .map(|_| ())
+    }
+
+    /// If `key` is new and the limiter is at `max_keys`, drops the full
+    /// buckets, unless that was done just before. Both a check and a take
+    /// do this first, so a key that is only ever checked before it takes,
+    /// like a client IP, finds room too.
+    fn make_room_for(&self, buckets: &mut Buckets<K>, key: &K, now: Instant) {
+        let is_new_key_at_the_limit =
+            buckets.full_at.len() >= self.inner.max_keys && !buckets.full_at.contains_key(key);
+        if is_new_key_at_the_limit {
+            buckets.drop_full_buckets_if_due(now);
+        }
     }
 
     /// When `key`'s bucket would be full again after taking a token at `now`,
@@ -396,6 +405,15 @@ mod tests {
 
         // No periodic pruning ran: the new key drops a's full bucket itself.
         assert_eq!(limiter.try_take(&"b", start + REFILL), Ok(()));
+    }
+
+    #[test]
+    fn at_the_key_limit_a_check_of_a_new_key_finds_the_place_of_a_refilled_bucket() {
+        let limiter = limiter(2, 1);
+        let start = Instant::now();
+        limiter.try_take(&"a", start).unwrap();
+
+        assert_eq!(limiter.check(&"b", start + REFILL), Ok(()));
     }
 
     #[test]

@@ -16,18 +16,18 @@ use serde_json::json;
 
 use crate::client_server::inbox::{
     capacity::CapacityExceeded,
-    error::{InvalidPing, ReceiveError, SendError},
-    limits::SEND_QUEUE_RETRY_AFTER,
+    error::{AcknowledgeError, FetchError, InvalidPing, SendError},
+    limits::{
+        CAPACITY_RETRY_AFTER_SECONDS, PATH_MAX_BYTES, PAYLOAD_MAX_BYTES, SEND_QUEUE_RETRY_AFTER,
+    },
     ping_proof::PingProofError,
     send_queue::NoSendTurn,
     send_rate::SendRateRejection,
     types::InvalidPingPayload,
 };
 
-/// The `Retry-After` of capacity errors. It's advisory: capacity frees up
-/// when recipients acknowledge pings or records expire, which the inbox
-/// can't predict, so a retry after this delay can fail again.
-const CAPACITY_RETRY_AFTER_SECONDS: u32 = 60;
+// The messages below spell these limits out.
+const _: () = assert!(PATH_MAX_BYTES == 255 && PAYLOAD_MAX_BYTES == 512);
 
 /// An error response: an HTTP status, a stable machine-readable `code`, and a
 /// human-readable `message`.
@@ -66,7 +66,7 @@ impl ApiError {
         }
     }
 
-    pub(crate) const fn invalid_request() -> Self {
+    pub(super) const fn invalid_request() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -74,7 +74,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn invalid_recipient() -> Self {
+    const fn invalid_recipient() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
             "invalid_recipient",
@@ -82,7 +82,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn invalid_path() -> Self {
+    pub(super) const fn invalid_path() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
             "invalid_path",
@@ -90,15 +90,15 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn path_not_permitted() -> Self {
+    const fn path_not_permitted() -> Self {
         Self::new(
             StatusCode::FORBIDDEN,
             "path_not_permitted",
-            "The session's capabilities don't allow this for this path.",
+            "The grant's capabilities don't allow this for this path.",
         )
     }
 
-    pub(crate) const fn invalid_payload() -> Self {
+    const fn invalid_payload() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
             "invalid_payload",
@@ -106,7 +106,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn payload_too_large() -> Self {
+    const fn payload_too_large() -> Self {
         Self::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload_too_large",
@@ -114,7 +114,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn invalid_ttl() -> Self {
+    const fn invalid_ttl() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
             "invalid_ttl",
@@ -122,7 +122,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn inbox_not_found() -> Self {
+    const fn inbox_not_found() -> Self {
         Self::new(
             StatusCode::NOT_FOUND,
             "inbox_not_found",
@@ -130,15 +130,15 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn unauthenticated() -> Self {
+    pub(super) const fn unauthenticated() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
-            "A valid session token is required.",
+            "A valid grant session is required.",
         )
     }
 
-    pub(crate) const fn invalid_authentication() -> Self {
+    const fn invalid_authentication() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
             "invalid_authentication",
@@ -146,7 +146,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn request_too_large() -> Self {
+    pub(super) const fn request_too_large() -> Self {
         Self::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "request_too_large",
@@ -154,7 +154,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn credential_too_large() -> Self {
+    const fn credential_too_large() -> Self {
         Self::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "credential_too_large",
@@ -162,7 +162,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn unsupported_media_type() -> Self {
+    pub(super) const fn unsupported_media_type() -> Self {
         Self::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media_type",
@@ -170,7 +170,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn sender_limit() -> Self {
+    const fn sender_limit() -> Self {
         Self::retryable_after_capacity_frees(
             StatusCode::TOO_MANY_REQUESTS,
             "sender_limit",
@@ -178,16 +178,16 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn ip_limit() -> Self {
+    const fn ip_limit() -> Self {
         Self::retryable_after_capacity_frees(
             StatusCode::TOO_MANY_REQUESTS,
             "ip_limit",
             "The network this request comes from has the maximum number of pending pings, \
-             in total or to this recipient.",
+             in total or in this inbox.",
         )
     }
 
-    pub(crate) const fn inbox_full() -> Self {
+    const fn inbox_full() -> Self {
         Self::retryable_after_capacity_frees(
             StatusCode::TOO_MANY_REQUESTS,
             "inbox_full",
@@ -197,7 +197,7 @@ impl ApiError {
 
     /// Too many requests from one client. `Retry-After` says when the next
     /// one is allowed, rounded up to whole seconds.
-    pub(crate) fn rate_limited(retry_after: Duration) -> Self {
+    fn rate_limited(retry_after: Duration) -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -209,7 +209,7 @@ impl ApiError {
     /// Too many sends from the network the request comes from.
     /// `Retry-After` says when the next one is allowed, rounded up to whole
     /// seconds.
-    pub(crate) fn ip_rate_limited(retry_after: Duration) -> Self {
+    pub(super) fn ip_rate_limited(retry_after: Duration) -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,
             "ip_rate_limited",
@@ -226,7 +226,7 @@ impl ApiError {
         }
     }
 
-    pub(crate) const fn storage_unavailable() -> Self {
+    pub(super) const fn storage_unavailable() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "storage_unavailable",
@@ -234,7 +234,7 @@ impl ApiError {
         )
     }
 
-    pub(crate) const fn service_capacity_exceeded() -> Self {
+    const fn service_capacity_exceeded() -> Self {
         Self::retryable_after_capacity_frees(
             StatusCode::SERVICE_UNAVAILABLE,
             "service_capacity_exceeded",
@@ -295,12 +295,22 @@ impl From<SendError> for ApiError {
     }
 }
 
-impl From<ReceiveError> for ApiError {
-    fn from(error: ReceiveError) -> Self {
+impl From<FetchError> for ApiError {
+    fn from(error: FetchError) -> Self {
         match error {
-            ReceiveError::InboxNotPermitted => Self::path_not_permitted(),
-            ReceiveError::TooManyLongPolls(rejected) => Self::rate_limited(rejected.retry_after),
-            ReceiveError::Storage(error) => Self::from(error),
+            FetchError::InvalidQuery => Self::invalid_request(),
+            FetchError::InboxNotPermitted => Self::path_not_permitted(),
+            FetchError::TooManyLongPolls(rejected) => Self::rate_limited(rejected.retry_after),
+            FetchError::Storage(error) => Self::from(error),
+        }
+    }
+}
+
+impl From<AcknowledgeError> for ApiError {
+    fn from(error: AcknowledgeError) -> Self {
+        match error {
+            AcknowledgeError::InvalidBatch => Self::invalid_request(),
+            AcknowledgeError::Storage(error) => Self::from(error),
         }
     }
 }

@@ -82,22 +82,12 @@ where
 
 /// The client IP the request comes from, as the listener's client identity
 /// settings determine it. The limits per IP key on it.
-pub(crate) struct ClientIp(pub IpAddr);
-
-impl<S> FromRequestParts<S> for ClientIp
-where
-    S: Send + Sync,
-{
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        // Every listener attaches the address, so its absence is a wiring bug.
-        let ip = client_ip(&parts.extensions).ok_or_else(|| {
-            tracing::error!("inbox request without a client address");
-            ApiError::storage_unavailable()
-        })?;
-        Ok(Self(ip))
-    }
+pub(super) fn client_ip_of(parts: &Parts) -> Result<IpAddr, ApiError> {
+    // Every listener attaches the address, so its absence is a wiring bug.
+    client_ip(&parts.extensions).ok_or_else(|| {
+        tracing::error!("inbox request without a client address");
+        ApiError::storage_unavailable()
+    })
 }
 
 #[cfg(test)]
