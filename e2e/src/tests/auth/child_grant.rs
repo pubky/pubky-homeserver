@@ -17,17 +17,17 @@ use pubky_testnet::pubky_common::auth::{
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CHAT: &str = "https://chat.example/auth/callback";
+const CHAT: &str = "chat";
 const SHOP: &str = "https://shop.example/auth/callback";
 
-/// A signed-up user with a parent grant held by an Accounts key.
+/// A signed-up user with a parent grant held by the parent app.
 pub(in crate::tests) struct ParentGrant {
     pub signer: pubky_testnet::pubky::PubkySigner,
     client: PubkyHttpClient,
     base_url: String,
     homeserver: PublicKey,
     user: Keypair,
-    accounts: Keypair,
+    parent_key: Keypair,
     pub parent: GrantClaims,
 }
 
@@ -44,16 +44,16 @@ impl ParentGrant {
         let user = Keypair::random();
         let signer = pubky.signer(user.clone());
         signer.signup(&server.public_key(), None).await.unwrap();
-        let accounts = Keypair::random();
+        let parent_key = Keypair::random();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
         let parent = GrantClaims {
             iss: user.public_key(),
-            client_id: ClientId::new("https://accounts.example/auth/callback").unwrap(),
+            client_id: ClientId::new("https://parent.example/auth/callback").unwrap(),
             caps: vec!["/pub/:rwe".parse().unwrap(), "/priv/:rwe".parse().unwrap()],
-            cnf: accounts.public_key(),
+            cnf: parent_key.public_key(),
             jti: GrantId::generate(),
             iat: now,
             exp: now + 7200,
@@ -64,17 +64,17 @@ impl ParentGrant {
             base_url: server.icann_http_url().to_string(),
             homeserver: server.public_key(),
             user,
-            accounts,
+            parent_key,
             parent,
         }
     }
 
-    pub fn app(&self, callback: &str, caps: &str) -> App {
+    pub fn app(&self, client_id: &str, caps: &str) -> App {
         let key = Keypair::random();
         let child = ChildGrantClaims {
             grant: GrantClaims {
                 iss: self.user.public_key(),
-                client_id: ClientId::new(callback).unwrap(),
+                client_id: ClientId::new(client_id).unwrap(),
                 caps: caps.parse::<Capabilities>().unwrap().to_vec(),
                 cnf: key.public_key(),
                 jti: GrantId::generate(),
@@ -91,7 +91,7 @@ impl ParentGrant {
     }
 
     fn child_jws(&self, app: &App) -> String {
-        sign_jws(&self.accounts, CHILD_GRANT_JWS_TYP, &app.child)
+        sign_jws(&self.parent_key, CHILD_GRANT_JWS_TYP, &app.child)
     }
 
     fn pop_claims(&self, grant_id: &GrantId) -> PopProofClaims {
@@ -144,7 +144,7 @@ impl ParentGrant {
     pub async fn parent_signout(&self) -> Result<(), String> {
         let body = json!({
             "grant": self.parent_jws(),
-            "pop": self.pop(&self.accounts, &self.parent.jti),
+            "pop": self.pop(&self.parent_key, &self.parent.jti),
         });
         let response = self.delete_session(&body).await;
         match response.status() {
@@ -165,14 +165,14 @@ impl ParentGrant {
             .unwrap()
     }
 
-    async fn reconnect_status(&self, callback: &str) -> StatusCode {
+    async fn reconnect_status(&self, client_id: &str) -> StatusCode {
         let proof = ReconnectProofClaims {
             pop: self.pop_claims(&self.parent.jti),
-            client_id: ClientId::new(callback).unwrap(),
+            client_id: ClientId::new(client_id).unwrap(),
         };
         let body = json!({
             "parent": self.parent_jws(),
-            "proof": sign_jws(&self.accounts, RECONNECT_JWS_TYP, &proof),
+            "proof": sign_jws(&self.parent_key, RECONNECT_JWS_TYP, &proof),
         });
         self.post("auth/grant/reconnect", &body).await.status()
     }
@@ -244,7 +244,7 @@ async fn rejected_chains_return_their_documented_statuses() {
     for (signer, typ, expected) in [
         (&stranger, CHILD_GRANT_JWS_TYP, StatusCode::UNAUTHORIZED),
         (&stranger, PARENT_GRANT_JWS_TYP, StatusCode::UNAUTHORIZED),
-        (&d.accounts, PARENT_GRANT_JWS_TYP, StatusCode::BAD_REQUEST),
+        (&d.parent_key, PARENT_GRANT_JWS_TYP, StatusCode::BAD_REQUEST),
     ] {
         let mut body = d.chain_body(&app);
         body["grant"] = json!(sign_jws(signer, typ, &app.child));
@@ -266,17 +266,10 @@ async fn rejected_chains_return_their_documented_statuses() {
         StatusCode::FORBIDDEN
     );
 
-    // A callback that isn't an HTTPS URL.
-    assert_eq!(
-        d.exchange_status(&d.app("chat.example", "/priv/chat/:r"))
-            .await,
-        StatusCode::BAD_REQUEST
-    );
-
     // A parent can't be exchanged for storage access.
     let parent_only = json!({
         "grant": d.parent_jws(),
-        "pop": d.pop(&d.accounts, &d.parent.jti),
+        "pop": d.pop(&d.parent_key, &d.parent.jti),
     });
     assert_eq!(
         d.post("auth/grant/session", &parent_only).await.status(),

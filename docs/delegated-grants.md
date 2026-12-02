@@ -1,11 +1,10 @@
 # Parent and child grants
 
-A parent grant lets one trusted holder, such as Pubky Accounts, sign in
+A parent grant lets a trusted parent app, such as Pubky Suite, sign in
 first-party apps without asking the user to approve each one in Ring. The same
-approval can give the holder encryption keys, which it narrows for each app. This
-guide is for developers who build Accounts, Ring and SDK integrations. It covers
-the sign-in flow, key delivery, the token format, the homeserver API and the grant
-lifecycle.
+approval can give the parent app encryption keys, which it narrows for each app.
+This guide covers sign-in, key delivery, the token format, the homeserver API
+and the grant lifecycle for parent apps, Ring and SDK integrations.
 
 Existing direct grants don't change. Check that `GET /info` lists
 `grant-delegation` before you use this API, or use the SDK's
@@ -16,20 +15,20 @@ types.
 
 One Ring approval works for every first-party app while the parent is valid:
 
-1. Accounts asks Ring for a parent grant, and the user approves it once.
-2. An app redirects the user to Accounts.
-3. Accounts checks the app against its catalog, issues a child grant and redirects
-   back with an encrypted approval.
+1. The parent app asks Ring for a parent grant, and the user approves it once.
+2. An app redirects the user to the parent app.
+3. The parent app checks the app against its catalog, issues a child grant
+   and redirects back with an encrypted approval.
 4. The app verifies the approval and exchanges the child grant for its own session.
 
-The SDK supports Ring and Accounts, which handle steps 1 and 3. Apps build the
+The SDK supports both Ring and the parent app in steps 1 and 3. Apps build the
 request and read the response using the [approval formats](#approval-formats).
 
 > [!WARNING]
-> Approving `e` makes Accounts a holder of the user's keys. It can decrypt existing
+> Approving `e` gives the parent app the user's scoped keys. It can decrypt existing
 > and future data under the approved scopes, and it can give narrower keys to apps.
 > Signing out or revoking a grant doesn't take back delivered keys, and there's no
-> key rotation. Serve Accounts from its own origin, without third-party scripts,
+> key rotation. Serve the parent app from its own origin, without third-party scripts,
 > and read the [scoped encryption keys guide](scoped-encryption-keys.md).
 
 The examples below use the JS SDK. For Rust, see
@@ -50,17 +49,17 @@ homeserver record, so offer a retry. `pubky.getHomeserverOf(userPublicKey)`
 returns nothing for a user without a homeserver.
 The check covers only the homeserver: Ring must also support `parent_grant` links.
 
-### Get a parent grant in Accounts
+### Get a parent grant
 
-Request the parent with `parentGrant: true` and your exact HTTPS callback as
-the client ID. The browser must support non-extractable signing keys. Saving
+Request the parent with `parentGrant: true` and the client ID.
+The browser must support non-extractable signing keys. Saving
 or removing a parent also requires Web Locks.
 
 ```js
 const flow = await pubky.startGrantAuthFlow(
   "/pub/:rwe,/priv/:rwe",
   AuthFlowKind.signin(),
-  { clientId: "https://accounts.example/auth/callback", parentGrant: true },
+  { clientId: "suite", parentGrant: true },
 );
 renderQr(flow.authorizationUrl);
 
@@ -70,7 +69,7 @@ const { id } = await pubky.parentGrantStore.save(parent);
 
 `save()` encrypts the signed approval with a non-extractable AES-GCM key in
 a separate IndexedDB store. Copying the parent record alone won't reveal its
-scoped keys. Scripts on the Accounts origin can still decrypt it.
+scoped keys. Scripts on the parent app's origin can still decrypt it.
 
 To finish a pending sign-in after a reload, use `flow.saveDelegated()` and
 `pubky.resumeDelegatedGrantAuthFlow()`.
@@ -79,26 +78,29 @@ To finish a pending sign-in after a reload, use `flow.saveDelegated()` and
 
 The request is a `pubkyauth://parent_grant` link. `approve_auth_with_capabilities`
 approves it like any other request and can remove actions. Ask for encryption
-consent separately from storage consent, and explain that Accounts can decrypt
+consent separately from storage consent, and explain that the parent app can decrypt
 existing and future data under those scopes and share narrower keys with suite
 apps. If the user declines, approve the capabilities without `e`, such as
-`/pub/:rw,/priv/:rw`. Accounts then holds no keys.
+`/pub/:rw,/priv/:rw`. The parent app then holds no keys.
 
-### Issue a child grant in Accounts
+### Issue a child grant
 
-Parse the app's request and check it against your catalog first. The SDK only
-checks the request against the parent's limits. Accounts decides which apps exist
-and what each one may ask for.
-
-Redirect only to a callback that's in your catalog. `declinedUrl()` points at the
-callback the request named, so redirecting for an unknown app would make Accounts
-an open redirect. Show an error page instead.
+In the `/authorize` handler, look up the requested `cid` in your catalog. Each
+entry has a unique client ID, an exact HTTPS callback and the capabilities the
+app may request. Check the ID and callback before issuing a grant or returning
+a denial or cancellation.
 
 ```js
-const request = ChildGrantRequest.parse(location.href);
-const app = catalog.get(request.clientId);
+const app = catalog.get(new URL(location.href).searchParams.get("cid"));
 if (!app) {
   showUnknownAppError();
+  return;
+}
+let request;
+try {
+  request = ChildGrantRequest.parse(location.href, app.clientId, app.callbackUrl);
+} catch {
+  showInvalidRequestError();
   return;
 }
 if (!app.allows(request.capabilities)) {
@@ -125,11 +127,11 @@ another Ring approval automatically.
 
 ### Sign in an app
 
-Pass your Accounts authorization URL and registered HTTPS callback. The callback
-must be on the app's origin. Accounts checks the callback against its catalog.
+Pass the app's registered ID and HTTPS callback, and the parent app's authorization
+URL. The callback must be on the app's origin.
 
 ```js
-const request = await pubky.startRedirectAuthFlow(capabilities, { accountsUrl, callbackUrl });
+const request = await pubky.startRedirectAuthFlow(capabilities, { clientId: "chat", parentAppUrl, callbackUrl });
 location.assign(request.authorizationUrl);
 ```
 
@@ -148,7 +150,7 @@ the session before returning it. Invalid callbacks leave the request open.
 - Starting again replaces an unanswered request, including one started in another tab.
   Its old callback is rejected. An accepted exchange must be resumed or cancelled.
 - Retry an interrupted exchange with `resumeRedirectAuthFlow(callbackUrl)`.
-  It uses the accepted child again, without another Accounts approval.
+  It reuses the accepted child without asking the parent app for another approval.
 - `cancelRedirectAuthFlow(callbackUrl)` deletes the request's secrets and revokes
   the child if an exchange may have reached the homeserver.
   Failed revocation keeps a logout-only session without blocking new sign-ins.
@@ -167,26 +169,34 @@ Child exchanges, refreshes, and proof-based sign-out include the public parent.
 ### Sign out of an app
 
 `session.signout()` deletes the stored child approval and encryption keys before
-revoking the child. Other apps and the parent keep working. If revocation fails,
-retry with `signout()` or `browserSessionStore.restore(id)`; neither reopens the
-session. Signing in again returns the same keys for the same scopes.
+revoking the child. On the same browser origin, it cancels accepted sign-ins
+with the same app ID and signed parent grant, even if the callback or the
+parent's authorization URL changed.
+For requests still awaiting approval, it matches the app ID and parent
+authorization URL. At the session's own callback, the parent URL can differ
+in its query, such as `?lang=en` and `?lang=es`.
+
+Sign-out attempts every pending revocation. If any fail, it returns the first
+error and keeps the failed logout records for retry. Call `signout()` again or
+`browserSessionStore.restore(id)` on a pending record. Signing in again returns
+the same keys for the same scopes.
 
 The SDK cannot delete keys the app copied elsewhere.
 
 ### Reconnect an app
 
 When the user removes an app, for example in Ring, the homeserver blocks new
-children for that app under this parent. After the user confirms in Accounts that
-they want the app back, clear the block, then issue a new child:
+children for that app under this parent. Once the user confirms in the parent
+app, clear the block and issue a new child:
 
 ```js
-await pubky.parentGrantStore.reconnectApp(id, "https://chat.example/auth/callback");
+await pubky.parentGrantStore.reconnectApp(id, "chat");
 ```
 
 Reconnecting doesn't need Ring. Clearing a block that doesn't exist succeeds, so
 you can retry the call.
 
-### Sign out of Accounts
+### Sign out of the parent app
 
 `pubky.parentGrantStore.signOut(id)` stops issuance and deletes the saved keys,
 then revokes the parent, all its children and their sessions. If the request fails,
@@ -218,11 +228,12 @@ The requests and responses look like this:
 
 | Step | URL |
 | --- | --- |
-| Accounts to Ring | `pubkyauth://parent_grant?caps=…&relay=…&cid=…&cpk=…&epk=…` |
-| App to Accounts | `<accounts URL>?cid=…&caps=…&cpk=…&epk=…&state=…` |
-| Accounts to app, approved | `<callback>#approval=<base64url HPKE message>&state=…` |
-| Accounts to app, declined | `<callback>#error=<code>&state=…` |
+| Parent app to Ring | `pubkyauth://parent_grant?caps=…&relay=…&cid=…&cpk=…&epk=…` |
+| App to parent app | `<parent app authorization URL>?cid=…&redirect_uri=…&caps=…&cpk=…&epk=…&state=…` |
+| Parent app to app, approved | `<callback>#approval=<base64url HPKE message>&state=…` |
+| Parent app to app, declined | `<callback>#error=<code>&state=…` |
 
+`cid` is the registered app ID and `redirect_uri` is its exact registered callback.
 The error code is `access_denied`, `cancelled` or `insufficient_permissions`.
 
 The receiver rejects an approval unless all of these are true:
@@ -257,21 +268,21 @@ Decoded parent, signed by `<user-key>`:
 ```json
 {
   "iss": "<user-key>",
-  "client_id": "https://accounts.example/auth/callback",
+  "client_id": "suite",
   "caps": ["/pub/:rwe", "/priv/:rwe"],
-  "cnf": "<accounts-key>",
+  "cnf": "<parent-app-key>",
   "jti": "parent_a",
   "iat": 1793664000,
   "exp": 1856736000
 }
 ```
 
-Decoded child, signed by `<accounts-key>`:
+Decoded child, signed by `<parent-app-key>`:
 
 ```json
 {
   "iss": "<user-key>",
-  "client_id": "https://chat.example/auth/callback",
+  "client_id": "chat",
   "caps": ["/pub/chat/v1/:rw", "/priv/chat/v1/:rwe"],
   "cnf": "<chat-key>",
   "jti": "chat_a",
@@ -291,25 +302,19 @@ The homeserver accepts a chain only when all of these are true:
 - The parent stays within `/pub/:rwe` and `/priv/:rwe`, so it can't grant `/:rw`.
 - Each child scope and action is within the parent, compared by path rather than
   by string prefix.
-- Both `client_id` values are exact HTTPS callback URLs in canonical form. They
-  can't contain credentials or a fragment.
+- Each `client_id` is a non-empty string of at most 253 UTF-8 bytes and excludes NUL (U+0000).
 
 The `e` action only covers encryption keys. It gives no storage access. The
-homeserver doesn't look up an app catalog: Accounts decides which apps and
-permissions to allow within the parent's limit.
+parent app uses its catalog to decide which apps and permissions to allow.
+The homeserver enforces the parent grant's limits.
 
 ## App identity
 
-Accounts must use each app's fixed, registered HTTPS callback in canonical form
-as `client_id` for child grants and reconnect proofs. Before signing, it must
-verify that callbacks from requests or redirecting pages match the registration
-and pending sign-in flow exactly, with no wildcards or prefix matching. Keep
-navigation destinations in separate, single-use sign-in state.
-
-The homeserver keys app replacement and blocks on the exact callback. Canonical
-URLs with different paths (such as `/cb` and `/cb/`), query strings or non-default
-ports remain distinct identities. Signing a variant for the same app can bypass
-its block.
+The parent app signs the registered ID into child grants and reconnect proofs.
+Changing the registered callback while keeping the same ID preserves grant
+replacement and blocks under the same parent. The callback must match the
+registration exactly, including the path and query. The SDK accepts canonical
+HTTPS callback URLs of at most 253 bytes, without credentials or a fragment.
 
 ## Exchange a child grant for a session
 
@@ -330,7 +335,7 @@ outlives the child or the parent.
 
 | Status | Meaning |
 | --- | --- |
-| `400` | The format, grant type, parent reference, timestamps or callback is invalid, or the parent lifetime exceeds 730 days |
+| `400` | The format, grant type, parent reference or timestamps are invalid, or the parent lifetime exceeds 730 days |
 | `401` | A signature or PoP is invalid, a nonce was replayed, or a grant has expired or been revoked |
 | `403` | The capabilities exceed the limit, the app is blocked and must be reconnected, or a grant ID is already stored for another user or with different claims |
 | `404` | The user doesn't exist on this homeserver |
@@ -342,7 +347,7 @@ Grant signatures are checked before `typ`. If both are invalid, the response is
 
 ## One active child per app
 
-Each `(user, parent, app callback)` has at most one active child. Devices with
+Each `(user, parent, client_id)` has at most one active child. Devices with
 separate parents don't affect each other.
 
 - The first exchange of a new child records it, revokes the app's previous child
@@ -360,8 +365,8 @@ The operation you use states your intent, so the effects differ.
 | --- | --- | --- |
 | App signs out | `DELETE /auth/grant/session` with the child's bearer, or with `parent`, `grant` and `pop` from the child's key | Revokes the child and its sessions. The parent and other apps keep working, and a new child can sign in. |
 | User removes an app | `DELETE /auth/grant/session/{gid}` with the child's ID and a root session | Revokes the app's current child and sessions, and blocks the app under that parent. |
-| Accounts signs out | `DELETE /auth/grant/session` with the parent JWS in `grant` and `pop` from the parent's key | Revokes the parent and all its children, and deletes their sessions. |
-| User removes a parent | `DELETE /auth/grant/session/{gid}` with the parent's ID and a root session | Same as Accounts signing out. |
+| The parent app signs out | `DELETE /auth/grant/session` with the parent JWS in `grant` and `pop` from the parent's key | Revokes the parent and all its children, and deletes their sessions. |
+| User removes a parent | `DELETE /auth/grant/session/{gid}` with the parent's ID and a root session | Same as signing out of the parent app. |
 
 Revoking a parent also stops children that were never exchanged. Other parents
 aren't affected. To sign in again after that, the user needs a new parent from
@@ -377,8 +382,8 @@ parent is revoked, or its app is blocked.
 
 ## Reconnect a blocked app
 
-After the user removes an app, its exchanges return `403` until Accounts clears
-the block. Ask the user to confirm in Accounts first, then call
+After the user removes an app, its exchanges return `403`. To clear the block,
+ask the user to confirm in the parent app, then call
 `POST /auth/grant/reconnect`:
 
 ```json
@@ -397,7 +402,7 @@ ordinary PoP or a child's key can't authorize it.
   "gid": "parent_a",
   "nonce": "<random nonce>",
   "iat": 1793665000,
-  "client_id": "https://chat.example/auth/callback"
+  "client_id": "chat"
 }
 ```
 
@@ -441,7 +446,7 @@ order:
 1. Upgrade homeservers.
 2. Release the SDK and native bindings, then Ring. Older signers reject
    `parent_grant` links with an error instead of signing anything.
-3. Enable key delivery in Accounts, and release apps that request `e`.
+3. Enable key delivery in the parent app, and release apps that request `e`.
 
 A parent approval for `/pub/:rwe,/priv/:rwe` fits the relay's default 2 KiB body
 limit. If you add more or longer scopes, check the

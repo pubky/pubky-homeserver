@@ -37,7 +37,7 @@ pub struct PopProofClaims {
 /// Proof that the holder of a parent grant's `cnf` key confirmed
 /// reconnecting a blocked app.
 ///
-/// `gid` is the parent's `jti` and `client_id` is the app's exact callback. The
+/// `gid` is the parent's `jti` and `client_id` identifies the app to reconnect. The
 /// `pubky-reconnect` JWS type binds the operation, so an ordinary PoP proof
 /// cannot authorize it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +45,7 @@ pub struct ReconnectProofClaims {
     /// Homeserver, parent, nonce and timestamp bindings.
     #[serde(flatten)]
     pub pop: PopProofClaims,
-    /// The app callback to unblock.
+    /// The app ID to unblock.
     pub client_id: ClientId,
 }
 

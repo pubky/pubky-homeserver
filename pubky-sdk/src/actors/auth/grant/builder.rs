@@ -82,8 +82,7 @@ impl GrantAuthFlowBuilder {
     ///
     /// Complete the flow with
     /// [`await_parent_credential`](PubkyGrantAuthFlow::await_parent_credential).
-    /// The capabilities must stay within `/pub/:rwe` and `/priv/:rwe`, and the
-    /// client ID must be an exact HTTPS callback URL. Signers that predate
+    /// The capabilities must stay within `/pub/:rwe` and `/priv/:rwe`. Signers that predate
     /// delegation reject the request. This ignores [`Self::approval_format`] and
     /// only supports sign-in flows.
     #[must_use]

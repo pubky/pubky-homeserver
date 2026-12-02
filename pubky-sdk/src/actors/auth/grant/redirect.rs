@@ -1,11 +1,11 @@
-//! Redirect sign-in through a parent grant holder, such as Pubky Accounts.
+//! Redirect sign-in through a parent app, such as Pubky Suite.
 
 use std::{fmt, str::FromStr, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use pubky_common::{
     auth::{
-        grant::{GrantClaims, caps_within, is_exact_callback, parent_grant_ceiling},
+        grant::{GrantClaims, caps_within, parent_grant_ceiling, parse_exact_callback},
         jws::ClientId,
     },
     crypto::{Keypair, PublicKey, random_bytes},
@@ -35,9 +35,6 @@ const MAX_REDIRECT_FLOW_LIFETIME: Duration = Duration::from_hours(1);
 /// The largest callback fragment accepted. Approvals are far smaller.
 const MAX_CALLBACK_FRAGMENT_BYTES: usize = 16 * 1024;
 
-/// Query parameters the request adds to the Accounts URL.
-const REQUEST_PARAMETERS: [&str; 5] = ["cid", "caps", "cpk", "epk", "state"];
-
 fn invalid(message: &str) -> crate::Error {
     AuthError::Validation(message.to_owned()).into()
 }
@@ -46,8 +43,9 @@ fn invalid(message: &str) -> crate::Error {
 #[derive(Clone)]
 pub struct RedirectAuthFlowBuilder {
     caps: Capabilities,
-    callback: ClientId,
-    accounts_url: Url,
+    client_id: ClientId,
+    callback: String,
+    parent_app_url: Url,
     client: Option<PubkyHttpClient>,
     client_signer: GrantPopSigner,
     lifetime: Duration,
@@ -57,8 +55,9 @@ impl fmt::Debug for RedirectAuthFlowBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RedirectAuthFlowBuilder")
             .field("caps", &self.caps)
+            .field("client_id", &self.client_id)
             .field("callback", &self.callback)
-            .field("accounts_url", &self.accounts_url)
+            .field("parent_app_url", &self.parent_app_url)
             .field("client_signer", &self.client_signer)
             .field("lifetime", &self.lifetime)
             .finish_non_exhaustive()
@@ -105,24 +104,23 @@ impl RedirectAuthFlowBuilder {
     ///
     /// # Errors
     /// Returns [`AuthError::Validation`] if the callback isn't an exact HTTPS URL,
-    /// the Accounts URL isn't HTTPS, has credentials or a fragment, or already
-    /// carries a request parameter, the capabilities reach beyond `/pub/` and
+    /// the parent app's URL isn't HTTPS, has credentials or a fragment, or
+    /// already carries a request parameter, the capabilities reach beyond `/pub/` and
     /// `/priv/`, or the lifetime is zero or over an hour.
     pub fn start(self) -> Result<PubkyRedirectAuthFlow> {
         let Self {
             caps,
+            client_id,
             callback,
-            accounts_url,
+            parent_app_url,
             client,
             client_signer,
             lifetime,
         } = self;
-        if !is_exact_callback(&callback) {
-            return Err(invalid(
-                "the callback must be an exact HTTPS URL without credentials or a fragment",
-            ));
-        }
-        validate_accounts_url(&accounts_url)?;
+        let callback = parse_exact_callback(&callback).ok_or_else(|| {
+            invalid("the callback must be an exact HTTPS URL without credentials or a fragment")
+        })?;
+        validate_parent_app_url(&parent_app_url)?;
         // Children can't exceed a parent, and no parent exceeds this ceiling.
         if !caps_within(&parent_grant_ceiling(), caps.as_slice()) {
             return Err(invalid(
@@ -143,6 +141,7 @@ impl RedirectAuthFlowBuilder {
         let state = URL_SAFE_NO_PAD.encode(random_bytes::<32>());
         let request = ChildGrantRequest::new(
             caps,
+            client_id,
             callback,
             client_signer.public_key(),
             ephemeral_public_key,
@@ -151,7 +150,7 @@ impl RedirectAuthFlowBuilder {
         let created_at = now_unix();
         Ok(PubkyRedirectAuthFlow {
             client,
-            authorization_url: request_url(&accounts_url, &request),
+            authorization_url: request.authorization_url(&parent_app_url),
             request,
             client_signer,
             recipient,
@@ -161,40 +160,25 @@ impl RedirectAuthFlowBuilder {
     }
 }
 
-fn validate_accounts_url(url: &Url) -> Result<()> {
+fn validate_parent_app_url(url: &Url) -> Result<()> {
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
     {
         return Err(invalid(
-            "the Accounts URL must be HTTPS, without credentials or a fragment",
+            "the parent app's authorization URL must be HTTPS, without credentials or a fragment",
         ));
     }
     if url
         .query_pairs()
-        .any(|(key, _)| REQUEST_PARAMETERS.contains(&key.as_ref()))
+        .any(|(key, _)| ChildGrantRequest::QUERY_PARAMETERS.contains(&key.as_ref()))
     {
         return Err(invalid(
-            "the Accounts URL can't set cid, caps, cpk, epk or state",
+            "the parent app's authorization URL can't set cid, redirect_uri, caps, cpk, epk or state",
         ));
     }
     Ok(())
-}
-
-/// The Accounts URL with the request appended to its existing query.
-fn request_url(accounts_url: &Url, request: &ChildGrantRequest) -> Url {
-    let mut url = accounts_url.clone();
-    url.query_pairs_mut()
-        .append_pair("cid", request.callback().as_str())
-        .append_pair("caps", &request.capabilities().to_string())
-        .append_pair("cpk", &request.client_pk().z32())
-        .append_pair(
-            "epk",
-            &URL_SAFE_NO_PAD.encode(request.ephemeral_public_key()),
-        )
-        .append_pair("state", request.state());
-    url
 }
 
 /// Saved state of a pending redirect sign-in whose signing key the SDK holds.
@@ -260,7 +244,7 @@ impl fmt::Debug for DelegatedRedirectAuthFlowState {
     }
 }
 
-/// A redirect sign-in using caller-provided Accounts and callback URLs.
+/// A redirect sign-in using the parent app's authorization URL and the app's callback URL.
 /// Save its state before navigating; it contains secret keys.
 pub struct PubkyRedirectAuthFlow {
     client: PubkyHttpClient,
@@ -284,21 +268,21 @@ impl fmt::Debug for PubkyRedirectAuthFlow {
 }
 
 impl PubkyRedirectAuthFlow {
-    /// Build a request for `caps`, answered at `callback` by the holder at `accounts_url`.
+    /// Build a request for `caps`, answered at `callback` by the parent app at `parent_app_url`.
     ///
-    /// `callback` must be the app's exact registered HTTPS callback: it becomes
-    /// the child grant's `client_id`. Existing query parameters of `accounts_url`
-    /// are kept.
+    /// Supply the app's registered client ID and exact HTTPS return URL.
     #[must_use]
     pub fn builder(
         caps: &Capabilities,
-        callback: ClientId,
-        accounts_url: Url,
+        client_id: ClientId,
+        callback: &str,
+        parent_app_url: Url,
     ) -> RedirectAuthFlowBuilder {
         RedirectAuthFlowBuilder {
             caps: caps.clone(),
-            callback,
-            accounts_url,
+            client_id,
+            callback: callback.to_owned(),
+            parent_app_url,
             client: None,
             client_signer: GrantPopSigner::local(Keypair::random()),
             lifetime: DEFAULT_REDIRECT_FLOW_LIFETIME,
@@ -311,15 +295,9 @@ impl PubkyRedirectAuthFlow {
         &self.authorization_url
     }
 
-    /// The app's exact callback, which becomes the child grant's `client_id`.
-    #[must_use]
-    pub const fn callback(&self) -> &ClientId {
-        self.request.callback()
-    }
-
-    /// The requested capabilities.
-    pub const fn capabilities(&self) -> &Capabilities {
-        self.request.capabilities()
+    /// The public request sent to the parent app.
+    pub const fn request(&self) -> &ChildGrantRequest {
+        &self.request
     }
 
     /// When the request started, in Unix seconds.
@@ -427,7 +405,7 @@ impl PubkyRedirectAuthFlow {
             .ok()
             .filter(|url| url.scheme() == "https")
             .ok_or_else(|| invalid("invalid saved redirect request"))?;
-        let request = ChildGrantRequest::parse(&authorization_url)
+        let request = ChildGrantRequest::from_url(&authorization_url)
             .map_err(|_error| invalid("invalid saved redirect request"))?;
         let recipient = ApprovalRecipientSecret::from_bytes(approval_key_secret);
         if &client_signer.public_key() != request.client_pk()
@@ -494,7 +472,7 @@ impl PubkyRedirectAuthFlow {
     ///
     /// Verifies the parent, child and approval signatures, the chain's delegation
     /// rules, that the approval names this request's recipient key, state, signing
-    /// key and callback, that the child stays within the requested capabilities,
+    /// key and client ID, that the child stays within the requested capabilities,
     /// and that the keys cover exactly the child's `e` scopes.
     ///
     /// # Errors
@@ -506,7 +484,7 @@ impl PubkyRedirectAuthFlow {
         if approval.recipient != URL_SAFE_NO_PAD.encode(request.ephemeral_public_key())
             || approval.state != request.state()
             || &child.cnf != request.client_pk()
-            || &child.client_id != request.callback()
+            || &child.client_id != request.client_id()
         {
             return Err(invalid("the approval doesn't match the pending sign-in"));
         }
@@ -531,7 +509,10 @@ impl PubkyRedirectAuthFlow {
     pub async fn exchange(&self, approval: &ChildGrantApproval) -> Result<GrantCredential> {
         let approval = &approval.0;
         let claims = approval.child_claims.grant.clone();
-        if approval.state != self.request.state() || claims.cnf != self.client_signer.public_key() {
+        if approval.state != self.request.state()
+            || claims.cnf != self.client_signer.public_key()
+            || &claims.client_id != self.request.client_id()
+        {
             return Err(invalid("the approval belongs to another sign-in"));
         }
         let homeserver = Pkdns::with_client(self.client.clone())

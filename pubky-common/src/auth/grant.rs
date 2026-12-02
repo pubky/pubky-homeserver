@@ -28,15 +28,12 @@ pub fn parent_grant_ceiling() -> Capabilities {
         .expect("invariant: the parent ceiling is a valid capability list")
 }
 
-/// Whether `client_id` is an exact HTTPS callback URL in canonical form.
-///
-/// Requiring the canonical form gives each app one identity, so a spelling
-/// variant can't create a second child under the same parent.
-pub fn is_exact_callback(client_id: &ClientId) -> bool {
-    let client_id = client_id.as_str();
-    Url::parse(client_id).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.as_str() == client_id
+/// Parse a redirect callback that is a canonical HTTPS URL without credentials or a fragment.
+pub fn parse_exact_callback(callback: &str) -> Option<Url> {
+    Url::parse(callback).ok().filter(|url| {
+        callback.len() <= 253
+            && url.scheme() == "https"
+            && url.as_str() == callback
             && url.username().is_empty()
             && url.password().is_none()
             && url.fragment().is_none()
@@ -75,7 +72,7 @@ pub fn caps_within(limit: &Capabilities, caps: &[Capability]) -> bool {
 pub struct GrantClaims {
     /// User public key (grant signer).
     pub iss: PublicKey,
-    /// Application identifier (domain string).
+    /// Application identifier chosen by the app.
     pub client_id: ClientId,
     /// Authorized capabilities.
     pub caps: Vec<Capability>,
@@ -109,14 +106,13 @@ impl GrantClaims {
 /// Child grant JWS claims: [`GrantClaims`] plus a reference to the parent.
 ///
 /// `iss` names the authorized user, but the signature is verified against the
-/// parent's `cnf` key rather than `iss`. `client_id` is the app's exact HTTPS
-/// callback URL.
+/// parent's `cnf` key. `client_id` is the app's stable identifier.
 ///
 /// # JSON representation
 /// ```json
 /// {
 ///   "iss": "{user_pubky_z32}",
-///   "client_id": "https://chat.example/auth/callback",
+///   "client_id": "chat",
 ///   "caps": ["/pub/chat/v1/:rw", "/priv/chat/v1/:rwe"],
 ///   "cnf": "{app_pubky_z32}",
 ///   "jti": "{grant_id}",

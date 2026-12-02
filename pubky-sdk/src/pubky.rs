@@ -232,22 +232,22 @@ impl Pubky {
             .start()
     }
 
-    /// Start a redirect sign-in answered by a parent grant holder such as Pubky Accounts.
+    /// Start a redirect sign-in answered by a parent app such as Pubky Suite.
     ///
-    /// `callback` is the app's exact registered HTTPS callback, and `accounts_url`
-    /// the holder's authorization endpoint. Save the flow's state, then send the
+    /// `callback` is the app's exact registered HTTPS callback, and `parent_app_url`
+    /// is the parent app's authorization endpoint. Save the flow's state, then send the
     /// user to its [`authorization_url`](PubkyRedirectAuthFlow::authorization_url).
-    /// See [`PubkyRedirectAuthFlow`].
     ///
     /// # Errors
     /// Fails like [`RedirectAuthFlowBuilder::start`](crate::RedirectAuthFlowBuilder::start).
     pub fn start_redirect_auth_flow(
         &self,
         caps: &Capabilities,
-        callback: ClientId,
-        accounts_url: url::Url,
+        client_id: ClientId,
+        callback: &str,
+        parent_app_url: url::Url,
     ) -> Result<PubkyRedirectAuthFlow> {
-        PubkyRedirectAuthFlow::builder(caps, callback, accounts_url)
+        PubkyRedirectAuthFlow::builder(caps, client_id, callback, parent_app_url)
             .client(self.client.clone())
             .start()
     }

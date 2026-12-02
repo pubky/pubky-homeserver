@@ -246,10 +246,9 @@ paths:
         bearer that lasts at most one hour and never outlives the grants.
         A parent's lifetime (`exp - iat`) must not exceed 730 days (63,072,000 seconds).
 
-        Accounts must use each app's fixed, registered HTTPS callback as the child's
-        `client_id` and verify requested callbacks against it and the pending
-        sign-in flow. The homeserver keys replacement and blocks on the exact value;
-        it doesn't verify app registration.
+        The child's `client_id` is the app's stable identifier (1 to 253 UTF-8 bytes, excluding U+0000).
+        The homeserver uses this ID for replacement, blocking and reconnect under
+        the same parent. The parent app checks the app's registered HTTPS callback before redirecting.
 
         The first exchange of a new child revokes the app's previous child under
         that parent and deletes its sessions. Repeating an exchange only replaces
@@ -283,7 +282,7 @@ paths:
                 "$ref": "#/components/schemas/GrantSessionResponse"
         '400':
           description: Invalid grant format, grant type, parent reference, timestamps,
-            callback, or signup grant, or parent lifetime exceeds 730 days
+            or signup grant, or parent lifetime exceeds 730 days
         '401':
           description: Invalid grant signature, expired grant, PoP verification failed,
             nonce replay, or grant revoked/expired. A replaced child is revoked.
@@ -342,8 +341,7 @@ paths:
         '200':
           description: Session revoked (idempotent)
         '400':
-          description: Invalid grant format, grant type, parent reference, timestamps,
-            or callback
+          description: Invalid grant format, grant type, parent reference, or timestamps
         '401':
           description: Invalid grant signature, PoP verification failed, or nonce replay
         '403':
@@ -374,7 +372,7 @@ paths:
         '204':
           description: The app is not blocked under this parent
         '400':
-          description: Invalid parent format, grant type, timestamps, or callback,
+          description: Invalid parent format, grant type, or timestamps,
             or parent lifetime exceeds 730 days
         '401':
           description: Invalid signature or proof, nonce replay, or parent revoked/expired
@@ -1432,7 +1430,7 @@ components:
           type: string
           description: Reconnect proof JWS in compact form (`pubky-reconnect`), signed
             by the parent's `cnf` key. Its claims are `aud`, `gid` (the parent's
-            `jti`), `nonce`, `iat`, and `client_id` (the app's exact callback).
+            `jti`), `nonce`, `iat`, and `client_id` (the app's stable identifier).
     GrantSessionResponse:
       type: object
       required:
@@ -1464,8 +1462,7 @@ components:
           description: z-base-32 encoded user public key.
         client_id:
           type: string
-          description: Application identifier. A domain string, or a child grant's
-            exact callback URL.
+          description: Application identifier chosen by the app (1 to 253 UTF-8 bytes, excluding U+0000).
         capabilities:
           type: array
           items:
@@ -1504,8 +1501,7 @@ components:
           description: Grant identifier (revocation target).
         client_id:
           type: string
-          description: Application identifier. A domain string, or a child grant's
-            exact callback URL.
+          description: Application identifier chosen by the app (1 to 253 UTF-8 bytes, excluding U+0000).
         capabilities:
           type: string
           description: Comma-separated capability string.

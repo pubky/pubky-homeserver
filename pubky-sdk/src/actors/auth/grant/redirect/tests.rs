@@ -7,14 +7,14 @@ use super::super::{
 use super::*;
 
 const CHAT: &str = "https://chat.example/auth/callback";
-const ACCOUNTS: &str = "https://accounts.example/authorize?tenant=a";
+const PARENT_APP_URL: &str = "https://parent.example/authorize?tenant=a";
 
 fn holder(user: &Keypair, caps: &str) -> ParentGrantCredential {
     let key = Keypair::random();
     let now = now_unix();
     let claims = GrantClaims {
         iss: user.public_key(),
-        client_id: ClientId::new("https://accounts.example/auth/callback").unwrap(),
+        client_id: ClientId::new("suite").unwrap(),
         caps: caps.parse::<Capabilities>().unwrap().to_vec(),
         cnf: key.public_key(),
         jti: GrantId::generate(),
@@ -32,8 +32,9 @@ fn holder(user: &Keypair, caps: &str) -> ParentGrantCredential {
 fn builder(caps: &str) -> RedirectAuthFlowBuilder {
     PubkyRedirectAuthFlow::builder(
         &caps.parse().unwrap(),
-        ClientId::new(CHAT).unwrap(),
-        Url::parse(ACCOUNTS).unwrap(),
+        ClientId::new("chat").unwrap(),
+        CHAT,
+        Url::parse(PARENT_APP_URL).unwrap(),
     )
     .client(PubkyHttpClient::new().unwrap())
 }
@@ -44,7 +45,7 @@ fn flow(caps: &str) -> PubkyRedirectAuthFlow {
 
 /// What the holder receives: the request parsed from the authorization URL.
 fn received(flow: &PubkyRedirectAuthFlow) -> ChildGrantRequest {
-    ChildGrantRequest::parse(flow.authorization_url()).unwrap()
+    ChildGrantRequest::parse(flow.authorization_url(), "chat", CHAT).unwrap()
 }
 
 async fn approved(flow: &PubkyRedirectAuthFlow, holder: &ParentGrantCredential) -> Url {
@@ -62,10 +63,10 @@ fn with_fragment(url: &Url, fragment: &str) -> Url {
 }
 
 #[test]
-fn the_request_keeps_accounts_configuration_and_only_public_values() {
+fn the_request_keeps_parent_app_query_and_only_public_values() {
     let flow = flow("/pub/chat/:rw,/priv/chat/:rwe");
     let url = flow.authorization_url();
-    assert_eq!(url.host_str(), Some("accounts.example"));
+    assert_eq!(url.host_str(), Some("parent.example"));
     assert_eq!(url.path(), "/authorize");
     assert_eq!(
         url.query_pairs()
@@ -75,8 +76,9 @@ fn the_request_keeps_accounts_configuration_and_only_public_values() {
         "a"
     );
     let request = received(&flow);
+    assert_eq!(request.client_id().as_str(), "chat");
     assert_eq!(request.callback().as_str(), CHAT);
-    assert_eq!(request.capabilities(), flow.capabilities());
+    assert_eq!(&request, flow.request());
     assert_eq!(request.state().len(), 43, "32 random bytes, base64url");
     assert_eq!(flow.expires_at() - flow.created_at(), 600);
 
@@ -95,48 +97,58 @@ fn the_request_keeps_accounts_configuration_and_only_public_values() {
 
 #[test]
 fn start_rejects_inexact_urls_conflicts_and_wide_capabilities() {
-    let start = |callback: &str, accounts: &str, caps: &str| {
+    let start = |callback: &str, parent_app_url: &str, caps: &str| {
         PubkyRedirectAuthFlow::builder(
             &caps.parse().unwrap(),
-            ClientId::new(callback).unwrap(),
-            Url::parse(accounts).unwrap(),
+            ClientId::new("chat").unwrap(),
+            callback,
+            Url::parse(parent_app_url).unwrap(),
         )
         .client(PubkyHttpClient::new().unwrap())
         .start()
     };
-    for (callback, accounts, caps) in [
-        ("http://chat.example/cb", ACCOUNTS, "/pub/chat/:r"),
-        ("https://CHAT.example/cb", ACCOUNTS, "/pub/chat/:r"),
-        ("https://user@chat.example/cb", ACCOUNTS, "/pub/chat/:r"),
-        ("chat.example", ACCOUNTS, "/pub/chat/:r"),
-        (CHAT, "http://accounts.example/authorize", "/pub/chat/:r"),
+    for (callback, parent_app_url, caps) in [
+        ("http://chat.example/cb", PARENT_APP_URL, "/pub/chat/:r"),
+        ("https://CHAT.example/cb", PARENT_APP_URL, "/pub/chat/:r"),
         (
-            CHAT,
-            "https://user:pw@accounts.example/authorize",
+            "https://user@chat.example/cb",
+            PARENT_APP_URL,
             "/pub/chat/:r",
         ),
-        (CHAT, "https://accounts.example/authorize#x", "/pub/chat/:r"),
+        ("chat.example", PARENT_APP_URL, "/pub/chat/:r"),
+        (CHAT, "http://parent.example/authorize", "/pub/chat/:r"),
         (
             CHAT,
-            "https://accounts.example/authorize?state=x",
+            "https://user:pw@parent.example/authorize",
+            "/pub/chat/:r",
+        ),
+        (CHAT, "https://parent.example/authorize#x", "/pub/chat/:r"),
+        (
+            CHAT,
+            "https://parent.example/authorize?state=x",
             "/pub/chat/:r",
         ),
         (
             CHAT,
-            "https://accounts.example/authorize?cid=x",
+            "https://parent.example/authorize?cid=x",
             "/pub/chat/:r",
         ),
         (
             CHAT,
-            "https://accounts.example/authorize?epk=x",
+            "https://parent.example/authorize?redirect_uri=x",
             "/pub/chat/:r",
         ),
-        (CHAT, ACCOUNTS, "/:rw"),
-        (CHAT, ACCOUNTS, "/other/:r"),
+        (
+            CHAT,
+            "https://parent.example/authorize?epk=x",
+            "/pub/chat/:r",
+        ),
+        (CHAT, PARENT_APP_URL, "/:rw"),
+        (CHAT, PARENT_APP_URL, "/other/:r"),
     ] {
         assert!(
-            start(callback, accounts, caps).is_err(),
-            "{callback} {accounts} {caps}"
+            start(callback, parent_app_url, caps).is_err(),
+            "{callback} {parent_app_url} {caps}"
         );
     }
     for lifetime in [Duration::ZERO, Duration::from_secs(3601)] {
@@ -172,6 +184,22 @@ fn saved_state_restores_the_same_request_and_rejects_other_keys() {
     for state in [other_key, other_recipient, bad_times, bad_url] {
         PubkyRedirectAuthFlow::restore(state, client.clone()).unwrap_err();
     }
+}
+
+#[tokio::test]
+async fn rejects_an_approval_signed_for_another_app_id() {
+    let flow = flow("/pub/chat/:rw");
+    let url = Url::parse(
+        &flow
+            .authorization_url()
+            .as_str()
+            .replace("cid=chat", "cid=shop"),
+    )
+    .unwrap();
+    let other = ChildGrantRequest::parse(&url, "shop", CHAT).unwrap();
+    let holder = holder(&Keypair::random(), "/pub/:rwe,/priv/:rwe");
+    let callback = holder.issue_child(&other, None).await.unwrap();
+    accept(&flow, &callback).unwrap_err();
 }
 
 #[test]
@@ -224,7 +252,7 @@ async fn an_issued_child_is_accepted_with_exactly_its_keys() {
     let approval = accept(&flow, &approved(&flow, &holder).await).unwrap();
 
     assert_eq!(approval.claims().iss, user.public_key());
-    assert_eq!(approval.claims().client_id.as_str(), CHAT);
+    assert_eq!(approval.claims().client_id.as_str(), "chat");
     assert_eq!(approval.parent_claims(), holder.claims());
     let scope = StoragePath::new("/priv/chat/").unwrap();
     assert!(approval.0.encryption_keys.scopes().eq([&scope]));
@@ -359,6 +387,7 @@ async fn approvals_must_bind_this_requests_key_state_and_capabilities() {
     ] {
         let changed = ChildGrantRequest::new(
             caps.parse().unwrap(),
+            request.client_id().clone(),
             request.callback().clone(),
             cpk,
             epk,
@@ -380,6 +409,7 @@ async fn approvals_must_bind_this_requests_key_state_and_capabilities() {
     // A narrower approval is fine.
     let narrower = ChildGrantRequest::new(
         "/pub/chat/:r".parse().unwrap(),
+        request.client_id().clone(),
         request.callback().clone(),
         request.client_pk().clone(),
         *request.ephemeral_public_key(),

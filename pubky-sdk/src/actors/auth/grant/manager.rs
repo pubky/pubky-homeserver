@@ -76,7 +76,7 @@ impl GrantManager {
     /// Revoke a specific grant by id, killing all of its sessions.
     ///
     /// Revoking a parent grant also revokes its children. Revoking a child
-    /// also blocks that app under its parent until Accounts reconnects it.
+    /// also blocks that app under its parent until the parent app reconnects it.
     ///
     /// Calls `DELETE /auth/grant/session/{gid}`. Requires a root-capability
     /// session.

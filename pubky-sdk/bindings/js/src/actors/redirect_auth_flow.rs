@@ -7,6 +7,7 @@ use pubky::{
     ClientId, DelegatedRedirectAuthFlowState, PubkyRedirectAuthFlow, RedirectCallback,
     errors::{AuthError, RedirectDenial},
 };
+use pubky_common::auth::grant::parse_exact_callback;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tsify::Tsify;
@@ -22,8 +23,9 @@ use super::{
     session_store::{
         SessionMetadata, StoredSessionInfo, StoredSessionRecord,
         browser::{
-            js_redirect_acquire, js_redirect_commit, js_redirect_get, js_redirect_release,
-            js_redirect_transition, js_redirect_wait, store_error,
+            js_redirect_acquire, js_redirect_cancelled_sessions, js_redirect_commit,
+            js_redirect_get, js_redirect_release, js_redirect_transition, js_redirect_wait,
+            store_error,
         },
         finish_child_signout,
     },
@@ -39,10 +41,12 @@ const FLOW_VERSION: &str = "pubky-redirect-flow-v1";
 #[derive(Tsify, Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct RedirectAuthFlowOptions {
-    /// Accounts HTTPS authorization URL, without credentials or a fragment.
-    pub(crate) accounts_url: String,
-    /// Registered HTTPS callback on this page's origin; also the child's client ID.
+    /// Parent app's HTTPS authorization URL, without credentials or a fragment.
+    pub(crate) parent_app_url: String,
+    /// Registered HTTPS callback on this page's origin.
     pub(crate) callback_url: String,
+    /// Registered app ID to include in the child grant.
+    pub(crate) client_id: String,
     /// Request lifetime in seconds: default 600, maximum 3600.
     #[tsify(optional)]
     pub(crate) lifetime_seconds: Option<u32>,
@@ -81,6 +85,9 @@ impl FlowStatus {
 #[serde(rename_all = "camelCase")]
 struct FlowRecord {
     callback_url: String,
+    client_id: String,
+    /// The configured catalog endpoint, before adding request parameters.
+    parent_app_url: String,
     version: String,
     status: FlowStatus,
     /// The request's public single-use state, which names this flow.
@@ -100,6 +107,9 @@ struct FlowRecord {
     /// The verified child approval, saved before the exchange.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signed_approval: Option<String>,
+    /// The verified parent of an accepted request, used to scope sign-out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_jws: Option<String>,
     /// Public revocation material, saved before the first exchange request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     logout_record: Option<StoredSessionRecord>,
@@ -125,15 +135,20 @@ struct FlowRef<'a> {
 }
 
 impl FlowRecord {
-    fn awaiting(flow: &PubkyRedirectAuthFlow, saved: &DelegatedRedirectAuthFlowState) -> Self {
-        let request = pubky::deep_links::ChildGrantRequest::parse(flow.authorization_url())
-            .expect("invariant: the flow built this request");
+    fn awaiting(
+        flow: &PubkyRedirectAuthFlow,
+        saved: &DelegatedRedirectAuthFlowState,
+        parent_app_url: Url,
+    ) -> Self {
+        let request = flow.request();
         Self {
-            callback_url: flow.callback().to_string(),
+            callback_url: request.callback().to_string(),
+            client_id: request.client_id().to_string(),
+            parent_app_url: parent_app_url.into(),
             version: FLOW_VERSION.into(),
             status: FlowStatus::AwaitingCallback,
             state: request.state().to_owned(),
-            capabilities: flow
+            capabilities: request
                 .capabilities()
                 .iter()
                 .map(ToString::to_string)
@@ -145,16 +160,18 @@ impl FlowRecord {
             client_public_key: Some(saved.client_pk.z32()),
             approval_key_secret: Some(URL_SAFE_NO_PAD.encode(saved.approval_key_secret)),
             signed_approval: None,
+            parent_jws: None,
             logout_record: None,
             session_id: None,
             finished_at: None,
         }
     }
 
-    fn exchange_pending(&self, signed_approval: &str) -> Self {
+    fn exchange_pending(&self, approval: &pubky::ChildGrantApproval) -> Self {
         let mut next = self.clone();
         next.status = FlowStatus::ExchangePending;
-        next.signed_approval = Some(signed_approval.to_owned());
+        next.signed_approval = Some(approval.signed_approval().to_owned());
+        next.parent_jws = Some(approval.parent_grant().to_owned());
         next
     }
 
@@ -162,6 +179,8 @@ impl FlowRecord {
     fn finished(&self, status: FlowStatus, session_id: Option<String>) -> Self {
         Self {
             callback_url: self.callback_url.clone(),
+            client_id: self.client_id.clone(),
+            parent_app_url: self.parent_app_url.clone(),
             version: FLOW_VERSION.into(),
             status,
             state: self.state.clone(),
@@ -173,6 +192,7 @@ impl FlowRecord {
             client_public_key: None,
             approval_key_secret: None,
             signed_approval: None,
+            parent_jws: None,
             logout_record: None,
             session_id,
             finished_at: Some(js_sys::Date::now() / 1000.0),
@@ -384,7 +404,7 @@ impl RedirectAuthRequest {
         self.expires_at
     }
 
-    /// `awaitingCallback` until Accounts answers. `exchangePending` once a
+    /// `awaitingCallback` until the parent app answers. `exchangePending` once a
     /// callback was accepted but the session isn't saved yet: finish it with
     /// `resumeRedirectAuthFlow()`.
     #[wasm_bindgen(
@@ -431,11 +451,11 @@ impl RedirectAuthResult {
     }
 }
 
-fn parse_callback(callback_url: &str) -> JsResult<ClientId> {
-    ClientId::new(callback_url).map_err(|error| {
+fn parse_callback(callback_url: &str) -> JsResult<Url> {
+    parse_exact_callback(callback_url).ok_or_else(|| {
         PubkyError::new(
             PubkyErrorName::InvalidInput,
-            format!("Invalid callback URL: {error}"),
+            "Expected an exact HTTPS callback URL without credentials or a fragment.",
         )
     })
 }
@@ -449,11 +469,11 @@ pub(crate) async fn start(
 ) -> JsResult<RedirectAuthRequest> {
     let caps = parse_capabilities(capabilities)?;
     let callback = parse_callback(&options.callback_url)?;
-    let accounts_url = Url::parse(&options.accounts_url)?;
+    let client_id = ClientId::new(&options.client_id)
+        .map_err(|error| PubkyError::new(PubkyErrorName::InvalidInput, error.to_string()))?;
+    let parent_app_url = Url::parse(&options.parent_app_url)?;
     // The callback page has to find the pending state this page saves.
-    let callback_origin = Url::parse(callback.as_str())?
-        .origin()
-        .ascii_serialization();
+    let callback_origin = callback.origin().ascii_serialization();
     if origin.as_deref() != Some(callback_origin.as_str()) {
         return Err(PubkyError::new(
             PubkyErrorName::InvalidInput,
@@ -482,8 +502,9 @@ pub(crate) async fn start(
     // Cancelled children keep their logout-only session for separate revocation retries.
     let previous_key = existing.as_ref().and_then(|record| record.key_id.clone());
 
-    let mut builder = PubkyRedirectAuthFlow::builder(&caps, callback, accounts_url)
-        .client(pubky.client().clone());
+    let mut builder =
+        PubkyRedirectAuthFlow::builder(&caps, client_id, callback.as_str(), parent_app_url.clone())
+            .client(pubky.client().clone());
     if let Some(seconds) = options.lifetime_seconds {
         builder = builder.lifetime(std::time::Duration::from_secs(u64::from(seconds)));
     }
@@ -496,7 +517,7 @@ pub(crate) async fn start(
         .map_err(PubkyError::from)
         .map(|flow| {
             let saved = flow.save_delegated().expect("the flow holds a browser key");
-            FlowRecord::awaiting(&flow, &saved)
+            FlowRecord::awaiting(&flow, &saved, parent_app_url)
         });
     let record = match saved {
         Ok(record) => record,
@@ -654,7 +675,7 @@ async fn accept(
     };
     // Checkpoint the child before exchanging it: from now on this request can
     // only finish with this child.
-    let accepted = record.exchange_pending(approval.signed_approval());
+    let accepted = record.exchange_pending(&approval);
     lease.replace(Some(record), Some(&accepted), None).await?;
     exchange(pubky, lease, &accepted).await
 }
@@ -765,11 +786,29 @@ async fn finish_cancelled(client: &pubky::PubkyHttpClient, record: &FlowRecord) 
 
 pub(crate) async fn finish_signout(
     client: &pubky::PubkyHttpClient,
-    callback: &str,
+    client_id: &str,
+    parent_jws: &str,
+    restore_id: Option<&str>,
 ) -> JsResult<()> {
-    let lease = RedirectLease::acquire(callback).await?;
-    if let Some(record) = lease.load().await? {
-        finish_cancelled(client, &record).await?;
+    let pending = JsFuture::from(js_redirect_cancelled_sessions(client_id, parent_jws))
+        .await
+        .map_err(store_error)?;
+    let pending: Vec<(String, String)> =
+        serde_wasm_bindgen::from_value(pending).map_err(|_| invalid_flow())?;
+    let mut result = Ok(());
+    if let Some(id) = restore_id
+        && !pending.iter().any(|(_, session)| session == id)
+    {
+        result = finish_child_signout(client, id).await;
     }
-    Ok(())
+    for (callback, session_id) in pending {
+        let attempt = async {
+            // An in-flight exchange must release its callback before revocation.
+            let _lease = RedirectLease::acquire(&callback).await?;
+            finish_child_signout(client, &session_id).await
+        }
+        .await;
+        result = result.and(attempt);
+    }
+    result
 }

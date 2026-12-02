@@ -2365,13 +2365,13 @@ mod tests {
         };
 
         let user = Keypair::random();
-        let accounts = Keypair::random();
+        let parent_key = Keypair::random();
         let app = Keypair::random();
         let parent = GrantClaims {
             iss: user.public_key(),
-            client_id: ClientId::new("https://accounts.example/auth/callback").unwrap(),
+            client_id: ClientId::new("https://parent.example/auth/callback").unwrap(),
             caps: vec!["/pub/:rwe".parse().unwrap(), "/priv/:rwe".parse().unwrap()],
-            cnf: accounts.public_key(),
+            cnf: parent_key.public_key(),
             jti: GrantId::generate(),
             iat: exp.saturating_sub(7200),
             exp,
@@ -2392,7 +2392,7 @@ mod tests {
             parent_jti: parent.jti.clone(),
         };
         let parent_jws = sign_jws(&user, PARENT_GRANT_JWS_TYP, &parent);
-        let child_jws = sign_jws(&accounts, CHILD_GRANT_JWS_TYP, &child);
+        let child_jws = sign_jws(&parent_key, CHILD_GRANT_JWS_TYP, &child);
         let envelope = ChildApprovalEnvelope {
             parent: parent_jws.clone(),
             child: child_jws.clone(),
@@ -2403,7 +2403,7 @@ mod tests {
                 key_scopes(&child.grant.caps),
             ),
         };
-        let approval = Zeroizing::new(sign_jws(&accounts, CHILD_APPROVAL_JWS_TYP, &envelope));
+        let approval = Zeroizing::new(sign_jws(&parent_key, CHILD_APPROVAL_JWS_TYP, &envelope));
         ChildMaterial {
             user,
             app,
