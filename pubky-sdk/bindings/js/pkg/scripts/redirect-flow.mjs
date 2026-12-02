@@ -171,6 +171,22 @@ async function ring() {
  * server error keeps the accepted child for `resumeRedirectAuthFlow()`.
  */
 async function checkExchangeRefusals(user, parentApp, chat) {
+  // A verified ID conflict gets 403 on exchange and 204 on proof logout.
+  const collision = await call(chat, "app.start", CHAT_CAPS);
+  const { keyId } = await call(chat, "app.rawFlow");
+  const sessionRoute = "**/testnet/6286/auth/grant/session";
+  await chat.route(sessionRoute, route =>
+    route.fulfill({ status: route.request().method() === "DELETE" ? 204 : 403 }));
+  try {
+    const result = await complete(chat, collision.authorizationUrl);
+    assert.equal(result.error?.data?.statusCode, 403);
+    await call(chat, "app.cancel"); // Wait for the background logout under the session lock.
+    assert.ok(!(await call(chat, "app.rawKeyIds")).includes(keyId));
+    assert.ok(!(await call(chat, "app.rawSession", keyId)));
+  } finally {
+    await chat.unroute(sessionRoute);
+  }
+
   // 503: the request stays pending and resumes with the same child.
   await call(chat, "app.arm", "unavailableExchange");
   const unavailable = await complete(chat, (await call(chat, "app.start", CHAT_CAPS)).authorizationUrl);

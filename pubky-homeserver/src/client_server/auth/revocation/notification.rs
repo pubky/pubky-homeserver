@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::client_server::auth::AuthSession;
 use crate::persistence::sql::UnifiedExecutor;
 
-use super::PG_AUTH_REVOCATION_CHANNEL;
+use super::{PG_AUTH_REVOCATION_CHANNEL, PG_UNSEEN_GRANT_CHANNEL};
 
 /// A committed authentication revocation forwarded to active private streams.
 ///
@@ -84,7 +84,10 @@ impl AuthRevocation {
             serde_json::to_string(self).expect("auth revocation payload is always serializable");
         let con = executor.get_con().await?;
         sqlx::query("SELECT pg_notify($1, $2)")
-            .bind(PG_AUTH_REVOCATION_CHANNEL)
+            .bind(match self {
+                Self::UnseenGrant { .. } => PG_UNSEEN_GRANT_CHANNEL,
+                Self::CookieSession(_) | Self::Grant(_) => PG_AUTH_REVOCATION_CHANNEL,
+            })
             .bind(payload)
             .execute(con)
             .await?;

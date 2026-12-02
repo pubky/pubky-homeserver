@@ -411,6 +411,8 @@ Proof-based signout accepts expired grants and parents above the 730-day limit.
 It can be retried with a fresh nonce. Before first use, the homeserver records
 the revoked ID for that user without storing the grant's capabilities. For an
 unseen child, it also records the parent ID and leaves the app's current child in place.
+If a grant ID conflicts with the verified child chain, signout returns `204`.
+The browser then removes the rejected flow's saved session and signing key.
 
 Revocation closes the private event streams of every affected child, across
 homeserver instances. A child's bearer stops working as soon as the child or its
@@ -459,8 +461,9 @@ unseen child records its revocation under that parent without registering either
 HTTP clients can request a page of 1 to 64 grants in ascending grant ID order,
 for example with `?limit=64`. If the response
 includes `Pubky-Next-Cursor`, pass its value as `cursor` on the next request.
-The SDK follows these pages automatically and applies its 1 MiB limit to each
-page. Requests without pagination return the full array.
+Each page includes `Pubky-Page-Limit`, even the last. Requests without pagination
+return the full array. The SDK collects up to 1 MiB per page and 16 MiB in total.
+For larger lists, read pages directly from the HTTP endpoint.
 
 The SDK exposes these fields through `GrantManager.list()`: `kind` and `parent_id`
 in Rust, and `kind` and `parentId` in JavaScript.
@@ -479,10 +482,10 @@ Parents with lifetimes above 730 days can no longer exchange or reconnect.
 Revoke them and obtain new parents from Ring. Existing bearers remain valid
 until expiry or revocation.
 
-Upgrade every homeserver node before relying on `grant-delegation`. A node that
-hasn't been upgraded rejects the new token types and won't enforce blocks. Older
-SDKs ignore the new listing fields, and newer SDKs treat a missing `kind` as
-`direct`.
+Upgrade every homeserver node before relying on revocation of unused grant IDs
+or `grant-delegation`. Older nodes reject the new token types and won't enforce
+blocks. Older SDKs ignore the new listing fields, and newer SDKs treat a missing
+`kind` as `direct`.
 
 ## Roll out key delivery
 

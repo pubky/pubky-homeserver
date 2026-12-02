@@ -265,6 +265,55 @@ test("Session: cookie sessions expose cookie-only view", async (t) => {
   t.end();
 });
 
+test("GrantManager handles mixed homeservers and bounds the collected list", async (t) => {
+  const signer = Pubky.testnet().signer(Keypair.random());
+  await signer.signup(HOMESERVER_PUBLICKEY, await createSignupToken());
+  const manager = new GrantManager(await signer.signin("list.test"));
+  const mib = 1024 * 1024;
+  const grant = (grant_id: string) => ({ grant_id, client_id: "app", capabilities: "/:r", issued_at: 1, expires_at: 2 });
+  const queries: string[] = [];
+  let reply = (query: URLSearchParams) => {
+    if (query.has("cursor")) return Response.json([grant("a"), grant("b")]); // legacy full list
+    const limit = query.get("limit")!;
+    const headers = { "Pubky-Page-Limit": limit };
+    if (limit === "64") return new Response(" ".repeat(mib + 1), { headers });
+    return Response.json([grant("a")], { headers: { ...headers, "Pubky-Next-Cursor": "a" } });
+  };
+  const realFetch = globalThis.fetch;
+  t.teardown(() => { globalThis.fetch = realFetch; });
+  globalThis.fetch = async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(request.url);
+    if (url.pathname !== "/auth/grant/sessions") return realFetch(input, init);
+    queries.push(url.searchParams.toString());
+    const response = reply(url.searchParams);
+    Object.defineProperty(response, "url", { value: request.url });
+    return response;
+  };
+
+  t.deepEqual((await manager.list()).map(g => g.grantId), ["a", "b"]);
+  t.deepEqual(queries, ["limit=64", "limit=32", "limit=32&cursor=a"]);
+  for (const paginated of [false, true]) {
+    queries.length = 0;
+    reply = () => {
+      if (!paginated) return new Response(" ".repeat(mib + 1));
+      const id = String(queries.length).padStart(2, "0");
+      const headers = new Headers({ "Pubky-Page-Limit": "64" });
+      if (queries.length < 17) headers.set("Pubky-Next-Cursor", id);
+      return new Response(JSON.stringify([grant(id)]).padEnd(mib), { headers });
+    };
+    try {
+      await manager.list();
+      t.fail("oversized grant list succeeded");
+    } catch (error) {
+      assertPubkyError(t, error);
+      t.deepEqual(error.data, { reason: "Oversized" });
+    }
+    t.equal(queries.length, paginated ? 17 : 1);
+  }
+  t.end();
+});
+
 test("Session: non-root grant management calls return homeserver 403", async (t) => {
   const sdk = Pubky.testnet();
   const signer = sdk.signer(Keypair.random());

@@ -23,7 +23,8 @@ impl GrantManager {
     ///
     /// Requires a root-capability session. Non-root sessions surface the
     /// homeserver `403` as the standard request error. Each entry's `kind` and
-    /// `parentId` group child grants under their parent grant.
+    /// `parentId` group child grants under their parent grant. The SDK reads up
+    /// to 1 MiB per response and 16 MiB in total. Use HTTP pagination for larger lists.
     ///
     /// @returns {Promise<GrantInfo[]>}
     #[wasm_bindgen]

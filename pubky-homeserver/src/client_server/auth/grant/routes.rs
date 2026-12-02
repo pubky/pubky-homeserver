@@ -9,7 +9,9 @@ use axum::{
     Json,
 };
 use pubky_common::auth::{
-    grant_session_responses::{GrantInfo, GRANT_LIST_CURSOR_HEADER, MAX_GRANT_LIST_PAGE_SIZE},
+    grant_session_responses::{
+        GrantInfo, GRANT_LIST_CURSOR_HEADER, GRANT_LIST_LIMIT_HEADER, MAX_GRANT_LIST_PAGE_SIZE,
+    },
     jws::GrantId,
 };
 use serde::Deserialize;
@@ -17,6 +19,7 @@ use serde::Deserialize;
 use super::crypto::jws_crypto::JwsCompact;
 use super::persistence::grant::GrantEntity;
 use super::service::GrantAuthService;
+use super::service_error::AuthServiceError;
 use crate::client_server::auth::AuthSession;
 use crate::client_server::auth::AuthState;
 use crate::persistence::sql::signup_code::SignupCode;
@@ -156,16 +159,18 @@ pub async fn signout(
 ) -> HttpResult<impl IntoResponse> {
     if let Some(Json(proof)) = proof {
         let service = &state.grant_auth_service;
-        match &proof.parent {
-            Some(parent) => {
-                service
-                    .signout_child_with_proof(parent, &proof.grant, &proof.pop)
-                    .await?;
-            }
-            None => {
-                service.signout_with_proof(&proof.grant, &proof.pop).await?;
-            }
+        if let Some(parent) = &proof.parent {
+            return match service
+                .signout_child_with_proof(parent, &proof.grant, &proof.pop)
+                .await
+            {
+                Ok(()) => Ok(StatusCode::OK),
+                // The verified chain cannot own a session under the conflicting ID.
+                Err(AuthServiceError::GrantClaimsMismatch) => Ok(StatusCode::NO_CONTENT),
+                Err(error) => Err(error.into()),
+            };
         }
+        service.signout_with_proof(&proof.grant, &proof.pop).await?;
     } else if let Some(AuthSession::Grant(session)) = auth {
         state
             .grant_auth_service
@@ -208,6 +213,7 @@ pub async fn list_grants(
         .await?;
     let mut headers = HeaderMap::new();
     let grants = if let Some(limit) = limit {
+        headers.insert(GRANT_LIST_LIMIT_HEADER, limit.into());
         let (page, next) = split_list_page(grants, limit, |grant| grant.id.clone());
         if let Some(id) = next {
             headers.insert(

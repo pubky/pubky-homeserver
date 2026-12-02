@@ -355,14 +355,17 @@ paths:
       responses:
         '200':
           description: Session revoked (idempotent)
+        '204':
+          description: A verified child chain has conflicting grant IDs and cannot own a session.
+            The stored grant is unaffected and the caller can discard this child's key.
         '400':
           description: Invalid grant format, grant type, parent reference, or timestamps
         '401':
           description: Invalid grant signature, PoP verification failed, or nonce replay
         '403':
           description: Capabilities exceed the parent or the limit for parent grants, the
-            direct grant does not match the stored owner, or a grant ID is already stored
-            with different claims
+            direct grant does not match the stored owner, or a direct or parent grant ID
+            is already stored with different claims
         '404':
           description: User not found, or an unseen direct grant
   "/auth/grant/reconnect":
@@ -433,6 +436,12 @@ paths:
         '200':
           description: List of active grants
           headers:
+            Pubky-Page-Limit:
+              description: Applied page size. Present on every paginated response, including the last.
+              schema:
+                type: integer
+                minimum: 1
+                maximum: 64
             Pubky-Next-Cursor:
               description: Last grant ID in this page. Present only when more grants are available.
               schema:

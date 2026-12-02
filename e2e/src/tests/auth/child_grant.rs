@@ -283,10 +283,19 @@ async fn rejected_chains_return_their_documented_statuses() {
     );
 
     // A changed child under an ID that is already recorded.
-    d.exchange(&app).await;
+    let active = d.exchange(&app).await;
     let mut changed = d.app(CHAT, "/priv/chat/:r");
     changed.child.grant.jti = app.child.grant.jti.clone();
     assert_eq!(d.exchange_status(&changed).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        d.delete_session(&d.chain_body(&changed)).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        d.storage_status(Method::PUT, "/priv/chat/after-signout", &active.token)
+            .await,
+        StatusCode::CREATED
+    );
 }
 
 #[tokio::test]

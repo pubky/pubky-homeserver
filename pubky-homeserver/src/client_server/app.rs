@@ -22,6 +22,9 @@ use axum_server::{
     tls_rustls::{RustlsAcceptor, RustlsConfig},
     Handle,
 };
+use pubky_common::auth::grant_session_responses::{
+    GRANT_LIST_CURSOR_HEADER, GRANT_LIST_LIMIT_HEADER,
+};
 use std::{net::SocketAddr, sync::Arc};
 use tower::ServiceBuilder;
 use tower_cookies::CookieManagerLayer;
@@ -315,9 +318,8 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
         .layer(axum_middleware::from_fn(RequestTenant::resolve))
         .layer(CorsLayer::very_permissive().expose_headers([
             RETRY_AFTER,
-            HeaderName::from_static(
-                pubky_common::auth::grant_session_responses::GRANT_LIST_CURSOR_HEADER,
-            ),
+            HeaderName::from_static(GRANT_LIST_CURSOR_HEADER),
+            HeaderName::from_static(GRANT_LIST_LIMIT_HEADER),
             // Browsers must be able to read a granted lock.
             HeaderName::from_static("lock-token"),
             HeaderName::from_static("timeout"),
@@ -604,7 +606,7 @@ mod tests {
         // Browsers also read grant cursors and the lifetime of a granted lock.
         response.assert_header(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            "retry-after,pubky-next-cursor,lock-token,timeout",
+            "retry-after,pubky-next-cursor,pubky-page-limit,lock-token,timeout",
         );
     }
 

@@ -21,6 +21,12 @@ impl MigrationTrait for M20261202CreateChildGrantRevocationsMigration {
         )
         .execute(&mut **tx)
         .await?;
+        sqlx::query(
+            r#"CREATE INDEX idx_grants_active_user_id ON grants ("user", id COLLATE "C")
+               WHERE revoked_at IS NULL"#,
+        )
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
 
