@@ -5,13 +5,16 @@
 //! at most 512 bytes, usually pointing to new content elsewhere; the inbox
 //! never reads it, so encrypt payloads before you send them.
 //!
-//! Every ping has a path in the recipient's namespace, such as
-//! `/pub/example.com/inbox/chat`, which scopes it like a file at that path:
-//! sending needs write capability on it, fetching read capability, and
-//! acknowledging write capability. So each app sees only its own pings.
+//! An app opens an inbox in a directory of the user's storage with
+//! [`Inbox::open`], for example `/pub/example.com/`, which writes a `.inbox`
+//! file there. Senders then ping that directory. The inbox is scoped like the
+//! file: sending needs write capability on it, fetching read capability, and
+//! acknowledging write capability, so each app sees only its own pings. Each
+//! sender holds at most one pending ping per inbox; a newer one replaces it.
 //!
 //! - **Receive** with your own session: [`PubkySession::inbox`] returns an
-//!   [`Inbox`] that fetches and acknowledges the pings your capabilities cover.
+//!   [`Inbox`] that opens and closes inboxes, and fetches and acknowledges the
+//!   pings your capabilities cover.
 //! - **Send** with [`Inbox::send`]. It finds the recipient's homeserver, signs
 //!   in there as a sender with a proof from your grant, and sends. You don't
 //!   need an account there. Sender sessions are kept in memory, one per
@@ -54,15 +57,18 @@ const MAX_SMALL_RESPONSE_BYTES: usize = 4 * 1024;
 /// it, or leave the timeout disabled, as it is by default.
 pub const MAX_FETCH_WAIT: Duration = Duration::from_secs(25);
 
+/// The file that opens an inbox in its directory.
+const MARKER_FILE_NAME: &str = ".inbox";
+
 /// A pending ping, as its recipient receives it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceivedPing {
     /// The sender's public key in z-base-32, from the sender's session.
     pub sender: String,
-    /// The path the sender chose. A newer ping from the same sender at the
-    /// same path replaces this one.
-    pub path: String,
-    /// The version of the ping in its slot. Acknowledge with it.
+    /// The inbox the ping arrived in: the directory an app opened, such as
+    /// `/pub/example.com/`.
+    pub inbox: String,
+    /// The version of the ping in its inbox. Acknowledge with it.
     pub revision: String,
     /// When the homeserver accepted the ping, as RFC 3339.
     pub received_at: String,
@@ -77,13 +83,13 @@ pub struct ReceivedPing {
 pub struct OutgoingPing {
     /// The recipient.
     pub recipient: PublicKey,
-    /// A canonical file path under `/pub/` or `/priv/` of at most 255 bytes,
-    /// such as `/pub/example.com/inbox/chat`. Your grant needs write
-    /// capability on it, and the recipient's app read capability. A newer ping
-    /// at the same path to the same recipient replaces the pending one.
-    pub path: String,
+    /// The recipient's inbox: a directory an app of theirs opened, such as
+    /// `/pub/example.com/`, ending in `/`. Your grant needs write capability
+    /// on its `.inbox` file. A newer ping to the same inbox replaces your
+    /// pending one.
+    pub inbox: String,
     /// 1 to 512 UTF-8 bytes, without NUL characters. Encrypt and encode it
-    /// first. `None` sends a ping whose path alone says what's new.
+    /// first. `None` sends a ping whose inbox alone says what's new.
     pub payload: Option<String>,
     /// How long the ping stays pending. `None` uses the homeserver's default;
     /// longer requests are capped at its maximum.
@@ -112,7 +118,52 @@ pub struct FetchOptions {
 
 #[derive(Deserialize)]
 struct FetchResponse {
-    pings: Vec<ReceivedPing>,
+    pings: Vec<WirePing>,
+}
+
+/// A ping as the homeserver sends it: the inbox is the marker file's path.
+#[derive(Deserialize)]
+struct WirePing {
+    sender: String,
+    path: String,
+    revision: String,
+    received_at: String,
+    expires_at: String,
+    payload: Option<String>,
+}
+
+impl From<WirePing> for ReceivedPing {
+    fn from(ping: WirePing) -> Self {
+        let inbox = ping
+            .path
+            .strip_suffix(MARKER_FILE_NAME)
+            .unwrap_or(&ping.path)
+            .to_owned();
+        Self {
+            sender: ping.sender,
+            inbox,
+            revision: ping.revision,
+            received_at: ping.received_at,
+            expires_at: ping.expires_at,
+            payload: ping.payload,
+        }
+    }
+}
+
+/// The path of the `.inbox` file that opens the inbox in the directory
+/// `inbox`.
+///
+/// # Errors
+/// [`RequestError::Validation`] unless `inbox` is a directory path: absolute
+/// and ending in `/`.
+fn marker_path(inbox: &str) -> Result<String> {
+    if !inbox.starts_with('/') || !inbox.ends_with('/') {
+        return Err(RequestError::Validation {
+            message: format!("an inbox is a directory such as /pub/example.com/, not {inbox:?}"),
+        }
+        .into());
+    }
+    Ok(format!("{inbox}{MARKER_FILE_NAME}"))
 }
 
 /// Your inbox through your grant session: receive the pings your
@@ -150,20 +201,55 @@ impl PubkySession {
 }
 
 impl Inbox {
+    /// Opens an inbox in the directory `inbox`, such as `/pub/example.com/` or
+    /// `/priv/example.com/`, by writing its `.inbox` file. Senders can then
+    /// ping that directory. Opening an open inbox keeps its pings.
+    ///
+    /// Anyone can tell whether an inbox exists by sending to it, also under
+    /// `/priv/`. For an inbox only your contacts should know of, use a
+    /// directory with a random name and share it with them.
+    ///
+    /// # Errors
+    /// - [`RequestError::Validation`] unless `inbox` ends in `/`.
+    /// - The storage errors of writing a file, for example `403` without write
+    ///   capability on the directory.
+    pub async fn open(&self, inbox: &str) -> Result<()> {
+        self.session
+            .storage()
+            .put(marker_path(inbox)?.as_str(), Vec::<u8>::new())
+            .await?;
+        Ok(())
+    }
+
+    /// Closes the inbox in the directory `inbox` by deleting its `.inbox`
+    /// file. The homeserver deletes the inbox's pending pings with it, and
+    /// rejects new ones.
+    ///
+    /// # Errors
+    /// - [`RequestError::Validation`] unless `inbox` ends in `/`.
+    /// - The storage errors of deleting a file, for example `404` if the
+    ///   inbox isn't open.
+    pub async fn close(&self, inbox: &str) -> Result<()> {
+        self.session
+            .storage()
+            .delete(marker_path(inbox)?.as_str())
+            .await?;
+        Ok(())
+    }
+
     /// Sends `ping` to its recipient: resolves the recipient's homeserver,
     /// signs in there as a sender unless this session already did, and sends.
     /// If the sender session has ended, signs in again once and retries.
     ///
-    /// Creating and replacing a ping look the same, so retrying with the same
-    /// path is safe.
+    /// Creating and replacing a ping look the same, so retrying is safe.
     ///
     /// # Errors
     /// - [`RequestError::Validation`] if the recipient has no published
     ///   homeserver, the session isn't grant-backed, or the grant can't sign
     ///   the sign-in proof, for example a child grant.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
-    ///   `403 path_not_permitted` when your grant can't write to the path,
-    ///   `404 inbox_not_found`, or `429 inbox_full`.
+    ///   `403 path_not_permitted` when your grant can't write to the inbox,
+    ///   `404 inbox_not_found` if the recipient has no such inbox, or `429 inbox_full`.
     /// - Pkarr and transport errors.
     pub async fn send(&self, ping: &OutgoingPing) -> Result<AcceptedPing> {
         let homeserver = Pkdns::with_client(self.session.client().clone())
@@ -237,13 +323,13 @@ impl Inbox {
         let response = self.request(Method::GET, url, None).await?;
         let body: FetchResponse =
             read_json_body(response, MAX_FETCH_RESPONSE_BYTES, "inbox fetch response").await?;
-        Ok(body.pings)
+        Ok(body.pings.into_iter().map(ReceivedPing::from).collect())
     }
 
     /// Removes `pings` from the inbox, but only in the revision you received:
     /// a ping its sender replaced since stays pending. Needs write capability
-    /// on each ping's path; pings outside it, unknown, and repeated entries are
-    /// ignored. Acknowledge at most 100 at once, and only pings you have
+    /// on each inbox's `.inbox` file; pings outside it, unknown, and repeated
+    /// entries are ignored. Acknowledge at most 100 at once, and only pings you have
     /// stored.
     ///
     /// # Errors
@@ -251,10 +337,16 @@ impl Inbox {
     ///   `400` for an empty or oversized batch.
     /// - Transport errors.
     pub async fn acknowledge(&self, pings: &[ReceivedPing]) -> Result<()> {
-        let entries: Vec<_> = pings
+        let entries = pings
             .iter()
-            .map(|ping| json!({ "sender": ping.sender, "path": ping.path, "revision": ping.revision }))
-            .collect();
+            .map(|ping| {
+                Ok(json!({
+                    "sender": ping.sender,
+                    "path": marker_path(&ping.inbox)?,
+                    "revision": ping.revision,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let url = self.endpoint("/inbox/pings/ack")?;
         let response = self
             .request(Method::POST, url, Some(json!({ "pings": entries })))
@@ -284,7 +376,7 @@ impl Inbox {
 }
 
 /// A sender session at one homeserver: it sends pings to that homeserver's
-/// users, to paths the grant it was signed in with may write.
+/// users, in inboxes the grant it was signed in with may write to.
 ///
 /// [`Inbox::send`] manages these for you. Use this type directly to control
 /// sign-ins, for example to persist sessions with [`Self::token`] and
@@ -373,19 +465,19 @@ impl InboxSender {
         &self.token
     }
 
-    /// Creates the ping at its path, or replaces the pending ping there.
-    /// Retrying with the same path is safe.
+    /// Creates the ping in its inbox, or replaces your pending ping there.
+    /// Retrying is safe.
     ///
     /// # Errors
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
     ///   `403 path_not_permitted`,
-    ///   `404 inbox_not_found` for a recipient without an inbox here,
+    ///   `404 inbox_not_found` if the recipient has no such inbox here,
     ///   `429 inbox_full`, or `401` when the session ended.
     /// - Transport errors.
     pub async fn send(&self, ping: &OutgoingPing) -> Result<AcceptedPing> {
         let mut body = json!({
             "recipient": ping.recipient.z32(),
-            "path": ping.path,
+            "path": marker_path(&ping.inbox)?,
         });
         if let Some(payload) = &ping.payload {
             body["payload"] = json!(payload);
@@ -443,4 +535,32 @@ fn is_unauthorized(error: &Error) -> bool {
 /// `_pubky` name: a sender talks to the recipient's homeserver.
 fn homeserver_endpoint(homeserver: &PublicKey, path: &str) -> Result<Url> {
     Ok(Url::parse(&format!("https://{}{path}", homeserver.z32()))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_inbox_directory_maps_to_its_marker_file_and_back() {
+        let marker = marker_path("/pub/example.com/chat/").unwrap();
+        assert_eq!(marker, "/pub/example.com/chat/.inbox");
+
+        let received = ReceivedPing::from(WirePing {
+            sender: "s".into(),
+            path: marker,
+            revision: "1".into(),
+            received_at: "t".into(),
+            expires_at: "t".into(),
+            payload: None,
+        });
+        assert_eq!(received.inbox, "/pub/example.com/chat/");
+    }
+
+    #[test]
+    fn an_inbox_must_be_an_absolute_directory() {
+        for inbox in ["/pub/example.com", "pub/example.com/", ""] {
+            assert!(marker_path(inbox).is_err(), "{inbox:?}");
+        }
+    }
 }

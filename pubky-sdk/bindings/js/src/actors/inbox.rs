@@ -17,10 +17,10 @@ use crate::wrappers::keys::PublicKey;
 pub struct ReceivedPing {
     /// The sender's public key in z-base-32.
     pub sender: String,
-    /// The path the sender chose. A newer ping from the same sender at the
-    /// same path replaces this one.
-    pub path: String,
-    /// The version of the ping in its slot. Acknowledge with it.
+    /// The inbox the ping arrived in: the directory an app opened, such as
+    /// `/pub/example.com/`.
+    pub inbox: String,
+    /// The version of the ping in its inbox. Acknowledge with it.
     pub revision: String,
     /// When the homeserver accepted the ping, as RFC 3339.
     pub received_at: String,
@@ -34,7 +34,7 @@ impl From<pubky::ReceivedPing> for ReceivedPing {
     fn from(ping: pubky::ReceivedPing) -> Self {
         Self {
             sender: ping.sender,
-            path: ping.path,
+            inbox: ping.inbox,
             revision: ping.revision,
             received_at: ping.received_at,
             expires_at: ping.expires_at,
@@ -47,7 +47,7 @@ impl From<ReceivedPing> for pubky::ReceivedPing {
     fn from(ping: ReceivedPing) -> Self {
         Self {
             sender: ping.sender,
-            path: ping.path,
+            inbox: ping.inbox,
             revision: ping.revision,
             received_at: ping.received_at,
             expires_at: ping.expires_at,
@@ -80,11 +80,13 @@ pub struct FetchOptions {
 pub struct OutgoingPing {
     /// The recipient's public key in z-base-32.
     pub recipient: String,
-    /// A file path under `/pub/` or `/priv/`, such as
-    /// `/pub/example.com/inbox/chat`. Your grant needs write capability on it.
-    pub path: String,
+    /// The recipient's inbox: a directory an app of theirs opened, such as
+    /// `/pub/example.com/`, ending in `/`. Your grant needs write capability
+    /// on its `.inbox` file. A newer ping to the same inbox replaces your
+    /// pending one.
+    pub inbox: String,
     /// 1 to 512 UTF-8 bytes, without NUL characters. Encrypt and encode it
-    /// first. Omit it to send a ping whose path alone says what's new.
+    /// first. Omit it to send a ping whose inbox alone says what's new.
     #[tsify(optional)]
     pub payload: Option<String>,
     /// Seconds the ping stays pending. Defaults to the homeserver's default and
@@ -103,8 +105,8 @@ pub struct AcceptedPing {
     pub expires_at: String,
 }
 
-/// Your inbox through your grant session: receive the pings your capabilities
-/// cover, and send pings to other users.
+/// Your inbox through your grant session: open and close inboxes, receive the
+/// pings your capabilities cover, and send pings to other users.
 ///
 /// Run one receive loop per app: fetch, store the pings durably, acknowledge
 /// them, then process them.
@@ -124,9 +126,28 @@ impl Session {
 
 #[wasm_bindgen]
 impl Inbox {
+    /// Opens an inbox in the directory `inbox`, such as `/pub/example.com/`,
+    /// by writing its `.inbox` file. Senders can then ping that directory.
+    /// Opening an open inbox keeps its pings.
+    ///
+    /// Anyone can tell whether an inbox exists by sending to it, also under
+    /// `/priv/`. For an inbox only your contacts should know of, use a
+    /// directory with a random name and share it with them.
+    pub async fn open(&self, inbox: String) -> JsResult<()> {
+        self.0.open(&inbox).await?;
+        Ok(())
+    }
+
+    /// Closes the inbox in the directory `inbox` by deleting its `.inbox`
+    /// file. The homeserver deletes its pending pings and rejects new ones.
+    pub async fn close(&self, inbox: String) -> JsResult<()> {
+        self.0.close(&inbox).await?;
+        Ok(())
+    }
+
     /// Sends a ping to its recipient: finds the recipient's homeserver, signs
     /// in there as a sender unless this session already did, and sends.
-    /// Retrying with the same path is safe.
+    /// Retrying is safe.
     pub async fn send(&self, ping: Ts<OutgoingPing>) -> JsResult<Ts<AcceptedPing>> {
         let accepted = self.0.send(&outgoing_ping(&ping)?).await?;
         serialize_ts(&AcceptedPing {
@@ -158,8 +179,8 @@ impl Inbox {
     }
 
     /// Removes the pings in the revision you received. A ping its sender
-    /// replaced since stays pending. Needs write capability on each ping's
-    /// path; others are ignored. Acknowledge only pings you have stored.
+    /// replaced since stays pending. Needs write capability on each inbox's
+    /// `.inbox` file; others are ignored. Acknowledge only pings you have stored.
     pub async fn acknowledge(&self, pings: Ts<ReceivedPings>) -> JsResult<()> {
         let ReceivedPings(pings) = deserialize_ts(&pings)?;
         let pings: Vec<pubky::ReceivedPing> = pings.into_iter().map(Into::into).collect();
@@ -209,8 +230,8 @@ impl InboxSender {
         PublicKey(self.0.homeserver().clone())
     }
 
-    /// Creates the ping at its path, or replaces the pending ping there.
-    /// Retrying with the same path is safe.
+    /// Creates the ping in its inbox, or replaces your pending ping there.
+    /// Retrying is safe.
     pub async fn send(&self, ping: Ts<OutgoingPing>) -> JsResult<Ts<AcceptedPing>> {
         let accepted = self.0.send(&outgoing_ping(&ping)?).await?;
         serialize_ts(&AcceptedPing {
@@ -234,7 +255,7 @@ fn outgoing_ping(ping: &Ts<OutgoingPing>) -> JsResult<pubky::OutgoingPing> {
         .map_err(|error| PubkyError::new(PubkyErrorName::InvalidInput, error))?;
     Ok(pubky::OutgoingPing {
         recipient,
-        path: ping.path,
+        inbox: ping.inbox,
         payload: ping.payload,
         ttl: ping
             .ttl_seconds

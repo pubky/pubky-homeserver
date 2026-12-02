@@ -10,21 +10,26 @@ use pubky_testnet::pubky::{
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
 
-/// Signs a new user up at `homeserver` and signs them in with a root grant
-/// session.
+/// The inbox every test user opens.
+const CHAT_INBOX: &str = "/pub/inbox.e2e/chat/";
+
+/// Signs a new user up at `homeserver`, signs them in with a root grant
+/// session, and opens their [`CHAT_INBOX`].
 async fn sign_up(testnet: &EphemeralTestnet, homeserver: &PublicKey) -> PubkySession {
     let signer = testnet.sdk().unwrap().signer(Keypair::random());
     signer.signup(homeserver, None).await.unwrap();
-    signer
+    let session = signer
         .signin(ClientId::new("inbox.e2e").unwrap())
         .await
-        .unwrap()
+        .unwrap();
+    session.inbox().open(CHAT_INBOX).await.unwrap();
+    session
 }
 
 fn chat_ping(recipient: &PubkySession, payload: &str) -> OutgoingPing {
     OutgoingPing {
         recipient: recipient.public_key(),
-        path: "/pub/inbox.e2e/chat".into(),
+        inbox: CHAT_INBOX.into(),
         payload: Some(payload.into()),
         ttl: None,
     }
@@ -78,7 +83,7 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
     let pings = waiting.await.unwrap().unwrap();
     assert_eq!(pings.len(), 1);
     assert_eq!(pings[0].sender, sender.public_key().z32());
-    assert_eq!(pings[0].path, "/pub/inbox.e2e/chat");
+    assert_eq!(pings[0].inbox, CHAT_INBOX);
     assert_eq!(pings[0].payload.as_deref(), Some("ciphertext"));
 
     recipient.inbox().acknowledge(&pings).await.unwrap();
@@ -151,6 +156,37 @@ async fn a_homeserver_only_accepts_pings_for_its_own_users() {
         .await
         .unwrap_err();
 
+    let (status, message) = server_error(error);
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(message.contains("inbox_not_found"), "{message}");
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let sender = sign_up(&testnet, &homeserver).await;
+    let recipient = sign_up(&testnet, &homeserver).await;
+    sender
+        .inbox()
+        .send(&chat_ping(&recipient, "x"))
+        .await
+        .unwrap();
+
+    recipient.inbox().close(CHAT_INBOX).await.unwrap();
+
+    let pings = recipient
+        .inbox()
+        .fetch(FetchOptions::default())
+        .await
+        .unwrap();
+    assert!(pings.is_empty());
+    let error = sender
+        .inbox()
+        .send(&chat_ping(&recipient, "y"))
+        .await
+        .unwrap_err();
     let (status, message) = server_error(error);
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(message.contains("inbox_not_found"), "{message}");

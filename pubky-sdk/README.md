@@ -286,21 +286,25 @@ signer.pkdns().get_homeserver().await?;
 
 ## Inbox
 
-Send small encrypted pings to other users, and receive your own. A ping's path
-scopes it to an app: sending needs write capability on it, receiving read
-capability. `Inbox::send` finds the recipient's homeserver and signs in there
-for you. See [the inbox guide](../docs/INBOX.md).
+Send small encrypted pings to other users, and receive your own. An app opens an
+inbox in a directory of its user's storage, and senders ping that directory.
+Sending needs write capability on the inbox, receiving read capability.
+`Inbox::send` finds the recipient's homeserver and signs in there for you. See
+[the inbox guide](../docs/INBOX.md).
 
 ```rust no_run
 use std::time::Duration;
 use pubky::{FetchOptions, OutgoingPing, PubkySession, PublicKey};
 # async fn run(session: PubkySession, recipient: PublicKey) -> pubky::Result<()> {
-// Send.
+// Open an inbox, so others can ping you there.
+session.inbox().open("/pub/my-app/chat/").await?;
+
+// Send to another user's inbox.
 session
     .inbox()
     .send(&OutgoingPing {
         recipient,
-        path: "/pub/my-app/inbox/chat".into(),
+        inbox: "/pub/my-app/chat/".into(),
         payload: Some("<encrypted, encoded payload>".into()),
         ttl: None,
     })
