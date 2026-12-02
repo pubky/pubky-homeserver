@@ -1,8 +1,8 @@
 # Inbox spam and abuse resistance
 
 This document explains how the inbox keeps spam from overwhelming recipients
-and the homeserver. It's for contributors who change the inbox's sessions,
-pings, or limits. Read it before you add an inbox route or change a limit, so
+and the homeserver. It's for contributors who change the inbox's pings or
+limits. Read it before you add an inbox route or change a limit, so
 the change keeps the protections described here.
 
 The defenses are sized for the attackers described in
@@ -13,8 +13,9 @@ The defenses are sized for the attackers described in
 ## The problem: senders are free
 
 Anyone can make a Pubky identity by generating a key pair, and senders don't
-need an account on the recipient's homeserver. A spammer can use thousands of
-identities as easily as one. This is a *Sybil attack*: one actor pretends to be
+need an account on the recipient's homeserver: a sender signs each ping with
+their own grant. A spammer can use a new identity for every ping as easily as
+one for all. This is a *Sybil attack*: one actor pretends to be
 many.
 
 So limits per sender don't stop a determined attacker on their own. The inbox
@@ -63,11 +64,11 @@ through.
 
 | Layer | What it limits | Where |
 | --- | --- | --- |
-| 1. Limits per IP | How fast one IP gets new sender sessions, how many of the pings it sends can wait at once, in total and in one inbox, and how fast it can send | `sender_session/sign_in_limit.rs`, `pings/send_rate.rs`, `pings/capacity.rs`, `rate_limit.rs` |
-| 2. Limits per identity | What one sender or recipient can hold and do: sender sessions, pending pings, waiting long polls, and sends per minute | `sender_session/limits.rs`, `pings/limits.rs`, `pings/capacity.rs`, `pings/long_polls.rs`, `pings/send_rate.rs` |
+| 1. Limits per IP | How many of the pings one IP sends can wait at once, in total and in one inbox, and how fast it can send | `pings/send_rate.rs`, `pings/capacity.rs`, `rate_limit.rs` |
+| 2. Limits per identity | What one sender or recipient can hold and do: pending pings, waiting long polls, and sends per minute | `pings/limits.rs`, `pings/capacity.rs`, `pings/long_polls.rs`, `pings/send_rate.rs` |
 | 3. Limits per recipient | How many pings can wait in one inbox | `pings/capacity.rs` |
-| 4. Homeserver-wide backstops | Total storage and memory, when everything else fails | `approximate_capacity.rs`, `sender_session/capacity.rs` |
-| 5. Request size and cost | The work one request can cause, and the connections requests can hold | `*/limits.rs`, `api/extract.rs`, `sender_session/sign_in_queue.rs`, `pings/send_queue.rs`, the reverse proxy |
+| 4. Homeserver-wide backstops | Total storage and memory, when everything else fails | `approximate_capacity.rs`, `rate_limit.rs` |
+| 5. Request size and cost | The work one request can cause, and the connections requests can hold | `pings/limits.rs`, `pings/ping_proof.rs`, `api/extract.rs`, `pings/send_queue.rs`, the reverse proxy |
 
 ### 1. Limits per IP
 
@@ -76,23 +77,6 @@ The client IP of a request comes from the listener's client identity settings,
 reverse proxy in `direct` mode, every client shares the proxy's IP, and these
 limits apply to all senders together. See
 [Client addresses and rate limits](DEPLOY.md#client-addresses-and-rate-limits).
-
-#### Sender sign-ins per IP
-
-A sender needs a sender session before it can send, and getting one counts
-against the client IP's sign-in limit, 500 attempts a day with a burst of 50 by
-default (`inbox.sign_ins_per_ip_per_day`, `inbox.sign_in_burst_per_ip`).
-Beyond that, clients get `429 rate_limited` with `Retry-After`.
-
-- **Every attempt counts, failed ones included.** The limit runs before the
-  request body is read, so a rejected attempt costs neither parsing nor a
-  signature check.
-- **The limit is generous on purpose.** Carrier NAT, companies, and VPNs put
-  many users behind one IPv4 address. Sender sessions last up to a year, so a
-  real user signs in rarely.
-- **Recipients don't count against it.** They use their grant session.
-- **Each sender session stores keyed hashes of the IP it came from.** No
-  tooling uses them yet.
 
 #### Two-level IPv6 limits
 
@@ -124,7 +108,7 @@ default (`inbox.max_pending_per_origin_ip`), and 16 times that per `/48`. A new
 ping beyond it gets `429 ip_limit`.
 
 - **It breaks the multiplication of identities and pings.** Without it, one IP
-  could create about 500 sender identities a day, each with 100 pending pings.
+  could use a new identity for every send, each with 100 pending pings.
 - **A replacement keeps the charge of the ping it replaces.** A replacement
   passes no capacity check. If it moved the charge to its own origin, new pings
   from one address and replacements from another would free the first
@@ -167,8 +151,16 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
 - **Every send counts, replacements and sends to unknown recipients included.**
   Replacing costs a database write and a notification, and probing for users
   costs a lookup.
-- **The sender's rate is checked first**, so a sender over its own rate can't
-  use up the rate its origin shares with others.
+- **Rejected requests count too.** Each send carries a proof whose signatures
+  the homeserver must check, and until they're checked, no sender is known. A
+  request with an invalid proof or an invalid ping therefore takes a send from
+  its origin. Otherwise a flood of invalid requests would cost the homeserver
+  two signature checks each and the attacker nothing.
+- **An origin without sends left is rejected before its body is read**, so it
+  costs neither parsing nor a signature check.
+- **The sender's rate is checked before a send is taken from the origin**, so
+  a sender over its own rate can't use up the rate its origin shares with
+  others.
 - **Its minimums are one sender's rate.** The homeserver refuses to start with
   lower values.
 
@@ -178,9 +170,6 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
   (`inbox.max_pending_per_sender`), and one per inbox: a new ping to the same
   inbox replaces the pending one.
 - At most 30 sends a minute and 10 at once per sender.
-- At most 10 sender sessions per identity. A new one evicts the oldest instead
-  of being rejected, so a client that loses its tokens never locks itself out.
-  A sender session ends after 30 days without use.
 - At most 16 waiting long polls per grant, that is per app on one device.
   Another one ends the app's oldest, once it has waited 5 seconds; until then,
   the new one gets `429 rate_limited`. Otherwise more receive loops than the
@@ -199,9 +188,8 @@ pending pings, in the same transaction. A send locks the file's row while it
 stores its ping, so a close waits for it and can't leave a ping behind.
 
 The file scopes the inbox's pings: sending needs `w` on it, fetching `r`, and
-acknowledging `w`. Sender sessions keep the capabilities of
-the grant they were signed in with. So a sender can only put pings into the
-namespaces its grant may write, a recipient's app only sees the pings its grant
+acknowledging `w`. A send has the capabilities of the grant that signed it. So
+a sender can only put pings into the namespaces its grant may write, a recipient's app only sees the pings its grant
 may read, and an app that can only read can't drop pings another app still has
 to process. Acknowledgments outside the scope are ignored like unknown ones, so
 they reveal nothing.
@@ -232,8 +220,6 @@ closing an inbox, which deletes its pings.
 | Cap | Default | When reached |
 | --- | --- | --- |
 | Pending pings | 10,000,000, `inbox.max_pending_total` | `503 service_capacity_exceeded` for new pings |
-| Unexpired replay records | 1,000,000 | `429 auth_capacity_exceeded` for sender sign-ins |
-| IPs tracked by the sign-in limiter | 1,000,000 | `429 rate_limited` for IPs not yet tracked |
 | Senders tracked by the send-rate limiter | 1,000,000 | `429 rate_limited` for senders not yet tracked |
 | IPs tracked by the send-rate limiter | 1,000,000 per level | `429 ip_rate_limited` for IPs not yet tracked |
 
@@ -243,39 +229,53 @@ which stops file storage for every user too. With it, only new pings fail.
 Recipients still fetch and acknowledge, senders still replace pending pings,
 and capacity returns by itself as pings expire or are acknowledged.
 
-The ping and replay-record caps are checked against a count that refreshes
-every 10 seconds, so they can be overshot slightly. Set the ping cap far above
-normal use, sized to the disk you provision.
+The ping cap is checked against a count that refreshes every 10 seconds, so it
+can be overshot slightly. Set it far above normal use, sized to the disk you
+provision.
 
-There's deliberately no cap on sender sessions. Anyone could fill it with free
-identities and lock every sender out. The sign-in limit and the idle expiry
-bound them instead.
+Senders hold no other state on the homeserver. A send is authenticated by the
+proof it carries, so there are no sender sessions to cap, store, or clean up.
 
 ### 5. Request size and cost
 
-- Request bodies are limited before they're parsed: 72 KiB for a sender
-  sign-in, 4 KiB for a send, and 32 KiB for an acknowledgment.
+- Request bodies are limited before they're parsed: about 24 KiB for a send,
+  which carries a grant of up to 16 KiB and a proof of up to 8 KiB, and 64 KiB
+  for an acknowledgment.
 - Payloads are at most 512 bytes, so a count of pings also bounds storage.
 - A fetch returns at most 100 pings, and an acknowledgment takes at most 100
   entries.
 - A long poll waits at most 25 seconds and doesn't hold a database connection
   while waiting.
-- A sign-in checks credential sizes before verifying signatures, and checks
-  capacity before consuming the proof.
+- A send checks credential sizes before verifying signatures, and verifies
+  them without a database query.
 
-#### Sends and sign-ins can't take the connection pool
+#### A send's proof is accepted for 120 seconds, and not recorded
 
-Every send takes the advisory locks of its sender and its recipient, and every
-sender sign-in takes its identity's. A request that waited for one in the
-database would hold a pooled connection while waiting, so a burst could take
-every connection the homeserver has. They wait for their turn in memory first:
+A sender signs each ping with a proof that names this homeserver and contains
+the ping. The homeserver accepts it for 120 seconds, as often as it arrives,
+and keeps no record of the proofs it has seen.
 
-- One send at a time runs per sender and per recipient, and one sign-in per
-  identity. The others wait without a connection, in arrival order.
-- At most 32 sends per sender and per recipient, and 8 sign-ins per identity,
-  can be in progress. The next one gets `429 rate_limited` right away.
-- All sends together use at most half the pool, so file storage, fetches, and
-  sign-ins always have connections left.
+- **A captured request can only send the same ping again.** That replaces the
+  pending ping with an equal one, or stores it again if the recipient
+  acknowledged it meanwhile.
+- **Capturing a request takes whoever ends its TLS connection:** the
+  homeserver or its reverse proxy, which can drop or delay pings anyway.
+- **Recording proofs would cost a database write per send**, and a table that
+  free identities could fill.
+
+#### Sends can't take the connection pool
+
+Every send takes the advisory locks of its sender and its recipient. A request
+that waited for one in the database would hold a pooled connection while
+waiting, so a burst could take every connection the homeserver has. Sends wait
+for their turn in memory first:
+
+- One send at a time runs per sender and per recipient. The others wait
+  without a connection, in arrival order.
+- At most 32 sends per sender and per recipient can be in progress. The next
+  one gets `429 rate_limited` right away.
+- All sends together use at most half the pool, so file storage and fetches
+  always have connections left.
 - A request that doesn't get its turn within 5 seconds fails with
   `503 storage_unavailable` instead of piling up.
 
@@ -283,8 +283,7 @@ The advisory locks stay, for correctness across replicas.
 
 #### The proxy limits requests per network
 
-The inbox doesn't limit fetches, acknowledgments, or session checks per
-network. Each costs a session lookup and usually a query, so one network that
+The inbox doesn't limit fetches or acknowledgments per network. Each costs a session lookup and usually a query, so one network that
 floods them could take the connection pool. The operator's reverse proxy
 limits requests per network instead, as for the rest of the homeserver. The
 operator's `drive.rate_limits` don't apply to the inbox routes.
@@ -296,7 +295,7 @@ operator's `drive.rate_limits` don't apply to the inbox routes.
 - **Tie limits to something that costs the attacker.** A limit per identity
   slows down only honest clients. Combine it with a limit on something scarce.
 - **Reject at a cap; don't evict what belongs to someone else.** Evicting
-  within one identity's own resources is fine, as with sessions and long polls.
+  within one identity's own resources is fine, as with long polls.
 - **Bound every in-memory structure.** Attackers choose keys freely.
 - **Count what exists, not what was allocated.** Capacity counts unexpired rows,
   so acknowledgment, expiry, and cleanup free capacity without bookkeeping.
@@ -333,19 +332,32 @@ limits per IP; raising the cap only raises the number of addresses needed.
 ### Many addresses can lock new senders out
 
 Each limiter tracks at most 1,000,000 keys. At the cap, keys that aren't
-tracked yet are rejected until tracked buckets fill up again. Keeping a cap full
-takes thousands of requests per second from a million distinct `/64`s or
-identities.
+tracked yet are rejected until tracked buckets fill up again.
+
+Identities are free, so the limiter of the send rate per sender is the easiest
+to fill: an attacker can use a new identity for every send. A new sender that
+finds the limiter full first drops the buckets that have filled up again, at
+most once a second, so an identity that sent once holds its place for 2 to 3
+seconds. Sends are limited per origin, so keeping the limiter full takes more
+than 4,000 `/48`s or 60,000 IPv4 addresses that all send at their full rate.
 
 ### Limits are per replica
 
 Rate-limit buckets, queues, and long-poll counts live in memory. A restart
 refills them, and each replica keeps its own, so N replicas allow N times the
-sign-ins and sends. The limits on pending pings count rows in PostgreSQL, so
+sends. The limits on pending pings count rows in PostgreSQL, so
 they hold across replicas.
 
 ### Invalid bearer tokens cost a database query
 
-Every authenticated request looks up the hash of its bearer token. A client can
-send random tokens without signing in. Each lookup is a single query on a
-unique index; the per-network limit at the reverse proxy stops a flood.
+A fetch or an acknowledgment looks up its bearer token as a grant session. A
+client can send random tokens without signing in. Each lookup is a single
+query on a unique index; the per-network limit at the reverse proxy stops a
+flood. Sends carry no bearer token.
+
+### A revoked grant can send until it expires
+
+A send is verified from its grant and proof alone. The sender's grant usually
+belongs to another homeserver, so this homeserver can't see whether it was
+revoked. A client that still holds the grant and its key can send until the
+grant expires, within the same limits as any sender.

@@ -120,10 +120,9 @@ Pings live on the **recipient's** homeserver:
 
 - **Receiving** uses your own homeserver and your normal grant session from the
   Pubky sign-in flow. Signing out or revoking the grant also ends inbox access.
-- **Sending** uses the recipient's homeserver, which usually isn't yours. The
-  SDK signs in there as a *sender*: your app signs a proof with its grant, and
-  the recipient's homeserver exchanges it for a sender session. You don't need
-  an account there.
+- **Sending** uses the recipient's homeserver, which usually isn't yours. You
+  need no account or session there: your app signs each ping with its grant,
+  and the recipient's homeserver verifies the signature.
 
 A homeserver accepts pings only for its own users' open inboxes. Sending to
 anyone else, to a directory without an open inbox, or to a disabled user fails
@@ -276,9 +275,7 @@ that, new ones get `429 rate_limited` and never end another app's fetch.
 ## Send pings
 
 Send with your grant session. The SDK finds the recipient's homeserver, signs
-in there as a sender the first time, and keeps that sender session in memory
-for later sends to every user of that homeserver. If the sender session has
-ended, it signs in again and retries once.
+the ping with your grant, and sends it there.
 
 ```js
 await session.inbox.send({
@@ -306,48 +303,52 @@ The homeserver responds the same way whether it created a new ping or replaced
 a pending one.
 
 Sessions backed by a child grant can't send yet, because they can't sign the
-proof a sender session needs
+proof a ping needs
 ([#887](https://github.com/pubky/pubky-homeserver/issues/887)). They can still
 receive.
 
-### Manage sender sessions yourself
+Revoking a grant on your homeserver doesn't stop it from sending: other
+homeservers can't see the revocation. A client that still holds the grant and
+its key can send pings until the grant expires.
 
-`InboxSender` is the sender session the SDK uses. Use it directly to persist
-sender sessions across restarts:
+### Send without the SDK
 
-```js
-import { InboxSender } from "@synonymdev/pubky";
+A send is one request to the recipient's homeserver, with your grant and a
+proof that contains the ping:
 
-const homeserver = await pubky.getHomeserverOf(recipient);
-const sender = await InboxSender.signIn(session, homeserver);
-localStorage.setItem(`inbox:${homeserver.z32()}`, sender.token);
-const restored = InboxSender.restore(pubky.client, homeserver, sender.token);
+```http
+POST /inbox/pings
+Content-Type: application/json
+
+{ "grant": "<grant JWS>", "pop": "<proof JWS>" }
 ```
 
-A sender session can send to inboxes whose `.inbox` file its grant may write.
-It lasts up to a year, never longer than the grant, and ends after 30 days
-without use. An identity
-holds at most 10 sender sessions on one homeserver; creating another ends the
-oldest. Store the token as you would a password: anyone who holds it can send
-as you. Revoking the grant doesn't end sender sessions, so sign out of them when
-the user signs out of your app or removes a device.
-
-#### Sign in without the SDK
-
-Sign this JSON with your grant's `createCustomPop`, with no other fields:
+Create the proof with your grant's `createCustomPop` from this data, with no
+other fields:
 
 ```json
-{ "type": "pubky-inbox-session-v1", "audience": "<recipient's homeserver public key in z-base-32>" }
+{
+  "type": "pubky-inbox-ping-v1",
+  "audience": "<recipient's homeserver public key in z-base-32>",
+  "ping": {
+    "recipient": "<recipient's public key in z-base-32>",
+    "path": "/pub/example.com/chat/.inbox",
+    "payload": "<your payload>",
+    "ttl_seconds": 604800
+  }
+}
 ```
 
-The audience has no `pubky` prefix, and the homeserver compares both values
-byte for byte, so a proof for one homeserver can't sign in at another. Send the
-resulting `grant` and `pop` to `POST /inbox/session` and use the returned
-`access_token` as `Authorization: Bearer <token>`.
+- `audience` has no `pubky` prefix. The homeserver compares it byte for byte,
+  so a proof for one homeserver can't send at another.
+- `path` is the path of the inbox's `.inbox` file. The HTTP API names an inbox
+  by this file, and the SDK by its directory.
+- `payload` and `ttl_seconds` are optional.
 
-Create the proof right before you send it: the homeserver rejects proofs that
-are 120 seconds old or older, and accepts each proof once. Sign a new proof for
-every attempt, including after a timeout or a lost response.
+Sign a new proof for each ping, right before you send it. The homeserver
+accepts a proof for 120 seconds, and rejects one dated more than 30 seconds in
+the future, so the device's clock must be roughly right. Within the 120
+seconds, you can send the same request again, for example after a timeout.
 
 ### Choose an expiry
 
@@ -403,15 +404,16 @@ and the `Retry-After` delay.
 
 | Response | Meaning and what to do |
 | --- | --- |
-| `401 unauthenticated`, `401 session_expired` | For a fetch or acknowledgment: the grant session ended; refresh or sign the user in again. `Inbox.send` handles it for sends. |
-| `401 invalid_authentication` | A sender sign-in proof was rejected. Check the proof data and audience; don't retry with the same proof. |
+| `401 unauthenticated` | For a fetch or acknowledgment: the grant session ended. Refresh it, or sign the user in again. |
+| `401 invalid_authentication` | For a send: the homeserver rejected the ping's signature. The grant expired, the device's clock is off by more than the homeserver accepts, or the proof names another homeserver. |
+| `413 credential_too_large` | For a send: your grant is larger than 16 KiB. Request fewer capabilities. |
 | `403 path_not_permitted` | Your grant doesn't cover the inbox's `.inbox` file: it needs `w` to send, and `r` to fetch from that inbox. |
 | `404 inbox_not_found` | The recipient has no open inbox in that directory on this homeserver. Check the directory, or look up their homeserver again. |
 | `429 sender_limit` | You have 100 pending pings to all recipients together. |
 | `429 inbox_full` | The inbox holds 1,000 pending pings, or the recipient's inboxes hold 5,000 together. |
 | `429 ip_limit` | Pings sent from your network have reached their limit; see [Switch networks](#switch-networks). |
-| `429 rate_limited` | You send more than 30 pings a minute or 10 at once, your network signs in too often, or your app or account has too many waiting fetches. |
-| `429 ip_rate_limited` | Your network sends too often; see [Switch networks](#switch-networks). |
+| `429 rate_limited` | You send more than 30 pings a minute or 10 at once, or your app or account has too many waiting fetches. |
+| `429 ip_rate_limited` | Your network sends too often, counting rejected sends too; see [Switch networks](#switch-networks). |
 | `503 service_capacity_exceeded` | The homeserver holds its maximum number of pings. |
 | `503 storage_unavailable` | Retry with backoff. |
 
@@ -431,8 +433,8 @@ its send rate. A busy shared network, such as a conference Wi-Fi, can use them
 up, and then sends from it fail with `429 ip_limit` or `429 ip_rate_limited`.
 
 A ping counts against the network it was sent from, so sending from another
-network, for example mobile data, avoids a full one at once. It needs no new
-sign-in. Replacing a pending ping keeps the network it was first sent from.
+network, for example mobile data, avoids a full one at once. Replacing a
+pending ping keeps the network it was first sent from.
 
 ## Encrypt private payloads
 
@@ -442,15 +444,16 @@ pointer to public content, doesn't need encryption. Encrypt any other payload
 before you send it. The inbox doesn't define how: your application decides on
 the scheme, key discovery, key rotation, and recovery.
 
-The `sender` field comes from the sender's authenticated session, but it doesn't
-protect against a malicious homeserver operator. If your application needs that
-protection, authenticate the sender inside the encrypted payload.
+The `sender` field is the identity whose grant signed the ping, as the
+recipient's homeserver verified it. The homeserver doesn't pass the signature
+on, so the field doesn't protect against a malicious homeserver operator. If
+your application needs that protection, authenticate the sender inside the
+encrypted payload.
 
 ## What the homeserver records
 
-Each sender session records the sender's identity, its grant's capabilities,
-when the session was created and expires, and keyed hashes of the client
-network it signed in from. Each pending ping records keyed hashes of the
-network it was sent from, for the limits per network. The hashes are keyed with
-a secret derived from the homeserver's key, so the database alone doesn't
-reveal any address.
+Each pending ping records its sender and recipient, its inbox, its payload,
+and keyed hashes of the network it was sent from, for the limits per network.
+The hashes are keyed with a secret derived from the homeserver's key, so the
+database alone doesn't reveal any address. The homeserver doesn't store the
+grants and proofs that sign pings.
