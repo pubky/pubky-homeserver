@@ -17,7 +17,6 @@ use axum::{
 };
 use futures_util::{Stream, StreamExt};
 use pubky_common::crypto::PublicKey;
-use std::convert::Infallible;
 use tower_cookies::Cookies;
 
 use crate::{
@@ -157,7 +156,7 @@ pub async fn feed_stream(
     headers: HeaderMap,
     cookies: Cookies,
     raw_query: RawQuery,
-) -> HttpResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+) -> HttpResult<Sse<impl Stream<Item = Result<Event, sqlx::Error>>>> {
     let query = EventStreamQuery::parse(raw_query.0.as_deref().unwrap_or(""))?;
     let tenant_scope = EventStreamTenantScope::from_query(&query.paths, &query.resume);
 
@@ -207,7 +206,8 @@ pub async fn feed_stream(
             },
             stream_auth,
         )
-        .map(|event| Ok::<_, Infallible>(event.to_sse_event()));
+        // An error item fails the response body; see `EventsService::stream`.
+        .map(|event| event.map(|event| event.to_sse_event()));
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }

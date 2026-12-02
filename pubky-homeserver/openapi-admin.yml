@@ -176,6 +176,8 @@ paths:
         events. The per-user form appends a cursor to each value as `<pubkey>:<cursor>`.
         Combining `cursor` with a per-user cursor returns `400`.
         Slow clients that fall behind in live mode will have their connection closed.
+        If the homeserver fails to read the event history, it drops the connection instead of
+        ending the stream, so the request fails; retry from the last cursor received.
 
         Each SSE message has an event type (`PUT` or `DEL`) and multiline data:
         ```
