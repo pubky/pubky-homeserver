@@ -14,7 +14,7 @@ use serde_json::json;
 use tsify::Tsify;
 use url::Url;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 use zeroize::Zeroize;
 
 use super::{
@@ -722,13 +722,16 @@ async fn exchange(
                     );
                 })?;
                 drop(lease);
-                if let Some(id) = session_id
-                    && let Err(e) = finish_child_signout(pubky.client(), &id).await
-                {
-                    log::warn!(
-                        "Child sign-out needs a retry after redirect cancellation ({}).",
-                        e.name
-                    );
+                if let Some(id) = session_id {
+                    let client = pubky.client().clone();
+                    spawn_local(async move {
+                        if let Err(e) = finish_child_signout(&client, &id).await {
+                            log::warn!(
+                                "Child sign-out needs a retry after redirect cancellation ({}).",
+                                e.name
+                            );
+                        }
+                    });
                 }
             }
             return Err(error.into());
@@ -807,13 +810,16 @@ async fn cancel_exchange(lease: &RedirectLease, record: &FlowRecord) -> JsResult
             .await?;
         return Ok(None);
     };
-    let id = stored.metadata.id.clone();
+    // Use the flow's own key ID. Its prepared grant can name an existing session.
+    let id = record.key_id.clone().ok_or_else(invalid_flow)?;
+    let mut stored = stored.clone();
+    stored.metadata.id.clone_from(&id);
     let session_lease = BrowserSessionCoordinator::new(&id, &stored.metadata.homeserver)
         .acquire_browser(true)
         .await?;
     let cancelled = record.finished(FlowStatus::Cancelled, Some(id.clone()));
     lease
-        .commit(record, &cancelled, stored, session_lease.token)
+        .commit(record, &cancelled, &stored, session_lease.token)
         .await?;
     Ok(Some(id))
 }

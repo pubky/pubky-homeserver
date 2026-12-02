@@ -43,7 +43,7 @@ use crate::actors::session::core::PubkySession;
 use crate::actors::session::credential::{SessionCredential, credential_session_missing};
 use crate::util::read_json_body;
 use crate::{
-    PubkyHttpClient,
+    FeatureSupport, PubkyHttpClient,
     actors::session::SessionInfo,
     cross_log,
     errors::{AuthError, CredentialRefreshError, Error, RequestError, Result},
@@ -775,17 +775,17 @@ impl SessionCredential for GrantCredential {
         }
         let request = self.grant_session_request(client, Method::DELETE).await?;
         let homeserver = self.state.lock().await.homeserver_pk.clone();
-        let supports_proof_logout = client
+        let proof_logout = client
             .features
-            .supports(
+            .support(
                 client,
                 &homeserver,
                 pubky_common::constants::features::GRANT_PROOF_LOGOUT,
             )
             .await;
-        let proof = {
-            let state = self.state.lock().await;
-            if supports_proof_logout {
+        let request = match proof_logout {
+            FeatureSupport::Supported => {
+                let state = self.state.lock().await;
                 let pop = sign_pop_for_grant(
                     &state.client_signer,
                     &state.homeserver_pk,
@@ -793,19 +793,21 @@ impl SessionCredential for GrantCredential {
                 )
                 .await?;
                 // A child's proof names its parent, which revokes only the child.
-                Some(grant_proof_body(
+                request.json(&grant_proof_body(
                     &state.grant_jws,
                     self.chain.parent_jws(),
                     &pop,
                 ))
-            } else {
-                None
             }
-        };
-        // Older servers only understand bearer-authenticated logout.
-        let request = match proof {
-            Some(proof) => request.json(&proof),
-            None => request.bearer_auth(self.current_bearer().await),
+            _ if self.chain.parent_jws().is_some() => {
+                return Err(AuthError::Validation(
+                    "The homeserver hasn't confirmed support for proof-based sign-out. Retry child sign-out."
+                        .into(),
+                )
+                .into());
+            }
+            // Older servers sign out direct grants with their bearer.
+            _ => request.bearer_auth(self.current_bearer().await),
         };
         let response = request.send().await?;
         client.check_http_status(response).await?;

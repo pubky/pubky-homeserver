@@ -298,15 +298,17 @@ impl GrantRepository {
             .collect()
     }
 
-    /// Count a parent's active children: not revoked and not expired at `now`.
-    pub async fn count_active_children<'a>(
+    /// An active app can replace its child even if its parent predates the limit.
+    pub async fn has_room_for_app<'a>(
         parent_id: &GrantId,
+        client_id: &ClientId,
         now: i64,
+        limit: usize,
         executor: &mut UnifiedExecutor<'a>,
-    ) -> Result<usize, sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let con = executor.get_con().await?;
-        let count: i64 = sqlx::query_scalar(
-            r#"SELECT count(*) FROM grants g
+        sqlx::query_scalar(
+            r#"SELECT count(*) < $3 OR count(*) FILTER (WHERE g.client_id = $4) > 0 FROM grants g
                WHERE g.parent_id = $1 AND g.revoked_at IS NULL AND g.expires_at > $2
                AND NOT EXISTS (
                    SELECT 1 FROM grant_revocations r WHERE r."user" = g."user" AND r.grant_id = g.id
@@ -318,9 +320,10 @@ impl GrantRepository {
         )
         .bind(parent_id.as_str())
         .bind(now)
+        .bind(limit as i64)
+        .bind(client_id.as_str())
         .fetch_one(con)
-        .await?;
-        Ok(count as usize)
+        .await
     }
 
     /// Block an app from silently reconnecting under a parent.

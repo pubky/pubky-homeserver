@@ -198,13 +198,14 @@ async function checkExchangeRefusals(user, parentApp, chat) {
   assert.equal((await call(other, "app.rawFlow")).status, "cancelled");
   const starting = call(other, "app.start", CHAT_CAPS);
   try {
+    await Promise.race([refused, once(AbortSignal.timeout(10000), "abort").then(() =>
+      assert.fail("The exchange refusal waited for sign-out"))]);
     await other.waitForFunction(async () => (await globalThis.harness.app.rawFlow()).status === "awaitingCallback",
       undefined, { timeout: 10000 });
   } finally {
     await call(chat, "app.releaseLogout");
   }
   const afterReconnect = await starting;
-  await refused;
   await other.close();
   assert.equal(await user.children("chat"), 0);
   // The request started in the other tab can now complete.
@@ -217,11 +218,13 @@ async function checkExchangeRefusals(user, parentApp, chat) {
   await user.revokeParent("suite");
   const pending = await call(chat, "app.start", CHAT_CAPS);
   await call(chat, "app.arm", "failLogout");
+  const retryWarning = chat.waitForEvent("console", msg => msg.text().includes("Child sign-out needs a retry"));
   const revoked = await complete(chat, pending.authorizationUrl);
   assert.equal(revoked.ok, false);
   assert.equal(revoked.error.data?.statusCode, 401);
   assert.ok((await call(chat, "app.pending")) == null, "a revoked parent leaves no pending request");
   assert.equal((await call(chat, "app.rawFlow")).status, "cancelled");
+  await retryWarning;
   assert.equal(await user.children("chat"), 0);
 }
 
@@ -249,7 +252,7 @@ async function checkParentSignout(context, user, parentApp, chat, callback, othe
     assert.equal((await complete(receiver, approval)).ok, false);
     const flow = await call(chat, "app.rawFlow", callbackUrl);
     assert.equal(flow.status, "exchangePending");
-    return { callbackUrl, id: flow.logoutRecord?.id };
+    return { callbackUrl, id: flow.keyId };
   }
 
   // A verified approval can identify a different parent even at the same endpoint.
@@ -516,6 +519,11 @@ async function scenario(browserType, origins) {
     const cancelledChild = await call(shop, "app.rawFlow");
     assert.equal(cancelledChild.status, "cancelled");
     assert.ok((await call(shop, "app.list")).includes(cancelledChild.sessionId));
+    const cold = await open(context, `${SHOP}/`);
+    await cold.route("**/info", route => route.fulfill({ status: 503 }), { times: 1 });
+    await assert.rejects(call(cold, "app.cancel"), /proof-based sign-out/);
+    assert.ok((await call(cold, "app.rawKeyIds")).includes(cancelledChild.sessionId));
+    await cold.close();
 
     // Old revocation failures don't block a new login; cleanup remains retryable.
     await call(shop, "app.arm", "failLogout");
@@ -525,6 +533,7 @@ async function scenario(browserType, origins) {
     assert.notEqual(newSession.id, cancelledChild.sessionId);
     const pendingLogout = await call(shop, "app.rawSession", cancelledChild.sessionId);
     assert.ok(pendingLogout.logoutPending && !pendingLogout.signedApproval);
+    assert.notEqual(pendingLogout.id, `${pendingLogout.publicKey}:${pendingLogout.grantId}`);
     await assert.rejects(call(shop, "app.restore", cancelledChild.sessionId), error =>
       error.pubky.name === "RequestError");
     await assert.rejects(call(shop, "app.restore", cancelledChild.sessionId), /signed out/);
@@ -582,7 +591,6 @@ async function scenario(browserType, origins) {
     // Revokes the parent, so it runs last.
     await checkExchangeRefusals(user, parentApp, chat);
     assert.ok(logs.some(line => line.includes("Could not save redirect sign-in cancellation")));
-    assert.ok(logs.some(line => line.includes("Child sign-out needs a retry")));
 
     // Nothing logged an approval.
     for (const line of logs) {

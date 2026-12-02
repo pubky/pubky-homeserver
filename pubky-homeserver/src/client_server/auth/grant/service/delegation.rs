@@ -60,18 +60,21 @@ impl GrantAuthService {
         match stored_child {
             Ok(_) => {}
             Err(sqlx::Error::RowNotFound) => {
+                if !GrantRepository::has_room_for_app(
+                    &parent.jti,
+                    client_id,
+                    now,
+                    MAX_ACTIVE_CHILDREN_PER_PARENT,
+                    uexecutor!(tx),
+                )
+                .await?
+                {
+                    return Err(AuthServiceError::TooManyActiveChildren);
+                }
                 let replaced =
                     GrantRepository::revoke_children(&parent.jti, Some(client_id), uexecutor!(tx))
                         .await?;
                 Self::end_sessions(&replaced, &mut tx).await?;
-                // The app's previous child was revoked above, so replacing it
-                // never counts against the limit.
-                let active =
-                    GrantRepository::count_active_children(&parent.jti, now, uexecutor!(tx))
-                        .await?;
-                if active >= MAX_ACTIVE_CHILDREN_PER_PARENT {
-                    return Err(AuthServiceError::TooManyActiveChildren);
-                }
             }
             Err(e) => return Err(e.into()),
         }
@@ -672,6 +675,21 @@ mod tests {
         d.exchange(&extra).await.unwrap();
         assert!(matches!(
             d.exchange(&d.app(CHAT)).await,
+            Err(AuthServiceError::TooManyActiveChildren)
+        ));
+
+        // A parent created before the limit can have an additional active app.
+        let legacy = d.app(CHAT);
+        let chain = verify_chain(&d.parent_jws(), &d.child_jws(&legacy)).unwrap();
+        GrantRepository::create(
+            &NewGrant::child(&chain, d.user_id),
+            &mut d.service.sql_db.pool().into(),
+        )
+        .await
+        .unwrap();
+        d.exchange(&d.app(CHAT)).await.unwrap();
+        assert!(matches!(
+            d.exchange(&d.app(SHOP)).await,
             Err(AuthServiceError::TooManyActiveChildren)
         ));
     }

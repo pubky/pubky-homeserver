@@ -78,10 +78,10 @@ pub fn verify_parent_for_revocation(compact: &JwsCompact) -> Result<GrantClaims,
 /// Verify a usable parent and child, enforcing the parent's maximum lifetime
 /// and the capability list limits.
 pub fn verify_chain(parent: &JwsCompact, child: &JwsCompact) -> Result<GrantChain, Error> {
-    let chain = verify_chain_for_revocation(parent, child)?;
+    let chain = verify_child_chain(parent, child, true)?;
+    // The child expires no later than its parent.
     check_expiry(&chain.child.grant)?;
-    check_delegated_caps(&chain.child.grant.caps)?;
-    check_parent_usable(&chain.parent)?;
+    check_parent_lifetime(&chain.parent, time::Timestamp::now().as_seconds() as u64)?;
     Ok(chain)
 }
 
@@ -94,6 +94,14 @@ pub fn verify_chain_for_revocation(
     parent: &JwsCompact,
     child: &JwsCompact,
 ) -> Result<GrantChain, Error> {
+    verify_child_chain(parent, child, false)
+}
+
+fn verify_child_chain(
+    parent: &JwsCompact,
+    child: &JwsCompact,
+    limit_capabilities: bool,
+) -> Result<GrantChain, Error> {
     let parent = verify_parent_for_revocation(parent)?;
     let child: ChildGrantClaims = verify_signed(child.as_str(), &parent.cnf, CHILD_GRANT_JWS_TYP)?;
     if child.grant.iss != parent.iss || child.parent_jti != parent.jti {
@@ -104,6 +112,10 @@ pub fn verify_chain_for_revocation(
         && child.grant.exp <= parent.exp)
     {
         return Err(Error::InvalidTimestamps);
+    }
+    if limit_capabilities {
+        check_delegated_caps(&child.grant.caps)?;
+        check_delegated_caps(&parent.caps)?;
     }
     check_permitted(&parent.caps.clone().into(), &child.grant.caps)?;
     Ok(GrantChain { parent, child })
@@ -631,7 +643,9 @@ mod tests {
         verify_parent_for_revocation(&chain.parent_jws()).unwrap();
         verify_chain_for_revocation(&chain.parent_jws(), &chain.child_jws()).unwrap();
 
-        // Waiting cannot make an empty grant usable.
+        // Waiting cannot repair the child's permissions.
+        chain.child.grant.caps = vec![Capability::root()];
+        assert!(matches!(chain.verify(), Err(Error::CapabilitiesExceeded)));
         chain.child.grant.caps.clear();
         assert!(matches!(
             chain.verify(),
@@ -701,6 +715,14 @@ mod tests {
 
         let mut chain = ChainFixture::new();
         chain.parent.caps = vec![];
+        assert!(matches!(
+            chain.verify(),
+            Err(Error::InvalidCapabilities(Empty))
+        ));
+        assert!(matches!(
+            verify_chain_for_revocation(&chain.parent_jws(), &chain.child_jws()),
+            Err(Error::CapabilitiesExceeded)
+        ));
         assert!(matches!(
             verify_parent(&chain.parent_jws()),
             Err(Error::InvalidCapabilities(Empty))

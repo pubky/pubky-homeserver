@@ -255,7 +255,8 @@ paths:
 
         The first exchange of a new child revokes the app's previous child under
         that parent and deletes its sessions. Repeating an exchange only replaces
-        the bearer. A parent has at most 64 active apps. A chain requires the
+        the bearer. A parent with 64 or more active apps can replace existing
+        apps' children and must free capacity before adding an app. A chain requires the
         `grant-delegation` feature. See
         [parent and child grants](https://github.com/pubky/pubky-homeserver/blob/main/docs/delegated-grants.md).
       operationId: createGrantSession
@@ -300,8 +301,8 @@ paths:
             nonce replay, or grant revoked/expired. A replaced child is revoked.
         '403':
           description: Capabilities exceed the parent or the limit for parent grants, the
-            app is blocked under this parent and must be reconnected, the parent already
-            has 64 active apps, or a grant ID is already stored for another user or with
+            app is blocked under this parent and must be reconnected, a new app would
+            exceed the 64-app limit, or a grant ID is already stored for another user or with
             different claims
         '404':
           description: User not found

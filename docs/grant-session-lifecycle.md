@@ -136,10 +136,10 @@ Homeservers advertising `grant-proof-logout` accept grant + PoP JSON at
 Signature and fresh PoP checks still apply. Repeating proof logout with a fresh
 nonce is idempotent, including after a lost response.
 
-When proof logout is not advertised, the SDK retains bearer-authenticated logout
-and uses the latest shared bearer. Remote revocation on those older servers
-requires that bearer to remain valid. Upgrade all homeserver nodes to support
-logout after expiry; mixed server versions must not advertise proof logout.
+Direct grants can sign out on older homeservers with their latest valid shared
+bearer. Child grants require proof-based logout. If the SDK cannot confirm
+support, it keeps the signing key so the caller can retry. Upgrade all homeserver
+nodes before advertising proof logout.
 
 Homeservers advertising `grant-delegation` also accept parent/child grant chains
 at `POST /auth/grant/session`. See [parent and child grants](delegated-grants.md)

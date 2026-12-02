@@ -153,12 +153,12 @@ the session before returning it. Invalid callbacks leave the request open.
   It reuses the accepted child without asking the parent app for another approval.
   A network error or a `5xx` keeps the request pending for a resume.
 - A final refusal, a `4xx` other than `408` and `429`, ends the request as
-  cancelled and revokes the child, so `startRedirectAuthFlow` can start a new one.
+  cancelled and starts revoking the child in the background.
   This covers a blocked app (`403`, see [Reconnect a blocked app](#reconnect-a-blocked-app))
   and a revoked or expired parent (`401`).
   If saving the cancellation to IndexedDB fails, the SDK reports a
   `ClientStateError` and the pending request can be resumed. Once cancellation
-  is saved, another tab can start a sign-in while the child signs out.
+  is saved, the caller receives the refusal and can start a new sign-in.
   With SDK logging enabled, a warning identifies a failed cancellation write
   or a child sign-out that needs a retry.
 - `cancelRedirectAuthFlow(callbackUrl)` deletes the request's secrets and revokes
@@ -380,9 +380,9 @@ separate parents don't affect each other.
 - A revoked or replaced child never becomes active again.
 - A registered grant ID always refers to the same claims. Reusing an ID with any changed
   claim returns `403`. This also applies to direct grants.
-- A parent has at most 64 active apps: children that aren't revoked or expired.
-  A new app's first exchange returns `403` at the limit. Replacing an app's
-  child or refreshing it doesn't count, and signing an app out frees its place.
+- A new app's first exchange returns `403` when the parent already has 64 or
+  more active apps. Only unexpired, unrevoked children count. Existing apps can
+  replace or refresh their child, including on parents that predate the limit.
 
 ## Revoke grants
 
