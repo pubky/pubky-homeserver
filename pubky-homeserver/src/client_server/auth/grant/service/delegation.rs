@@ -15,10 +15,7 @@ use crate::client_server::auth::grant::{
         jws_crypto::JwsCompact,
         pop_verifier::{PopProof, PopVerificationContext},
     },
-    persistence::{
-        grant::{GrantEntity, GrantRepository, NewGrant},
-        grant_session::GrantSessionRepository,
-    },
+    persistence::grant::{GrantEntity, GrantRepository, NewGrant},
     service_error::AuthServiceError,
 };
 use crate::client_server::auth::AuthRevocation;
@@ -43,13 +40,13 @@ impl GrantAuthService {
         let chain = verify_chain(parent_jws, child_jws)?;
         let GrantChain { parent, child } = &chain;
         self.verify_and_track_pop(pop_jws, &child.grant).await?;
-        let user = self.find_user(parent).await?;
+        let mut tx = self.sql_db.pool().begin().await?;
+        let user = self.lock_grant_owner(parent, &mut tx).await?;
         let new_parent = NewGrant::parent(parent, user.id);
         let new_child = NewGrant::child(&chain, user.id);
         let client_id = &child.grant.client_id;
         let now = Timestamp::now().as_seconds();
 
-        let mut tx = self.sql_db.pool().begin().await?;
         Self::store_grant(&new_parent, uexecutor!(tx))
             .await?
             .require_active(now)?;
@@ -81,10 +78,7 @@ impl GrantAuthService {
         Self::store_grant(&new_child, uexecutor!(tx))
             .await?
             .require_active(now)?;
-        let (session, response) = self.prepare_session(&child.grant);
-        GrantSessionRepository::replace_in_tx(&session, &mut tx).await?;
-        tx.commit().await?;
-        Ok(response)
+        self.mint_session(&child.grant, tx).await
     }
 
     /// Revoke a parent and its children with the parent's key.
@@ -126,14 +120,14 @@ impl GrantAuthService {
         let chain = verify_chain_for_revocation(parent_jws, child_jws)?;
         let GrantChain { parent, child } = &chain;
         self.verify_and_track_pop(pop_jws, &child.grant).await?;
-        let user = self.find_user(parent).await?;
+        let mut tx = self.sql_db.pool().begin().await?;
+        let user = self.lock_grant_owner(parent, &mut tx).await?;
         let new_parent = NewGrant::parent(parent, user.id);
         let new_child = NewGrant::child(&chain, user.id);
         if new_parent.id == new_child.id {
             return Err(AuthServiceError::GrantClaimsMismatch);
         }
 
-        let mut tx = self.sql_db.pool().begin().await?;
         // Revocation verifies signatures even for unusable grants. Only an
         // exchange or reconnect can register an active parent.
         Self::matching_grant(&new_parent, uexecutor!(tx)).await?;
@@ -1148,6 +1142,10 @@ mod tests {
             Err(AuthServiceError::GrantRevoked)
         ));
         assert_eq!(d.session_count(&direct.jti).await, 0);
+        assert!(matches!(
+            d.service.get_grant(&direct.jti).await,
+            Err(AuthServiceError::GrantNotFound)
+        ));
     }
 
     #[tokio::test]
@@ -1351,7 +1349,7 @@ mod tests {
     // operation, and commits only once Postgres reports that operation waiting on
     // a lock. This fixes the order instead of relying on timing.
 
-    async fn wait_for_lock_waiter(service: &GrantAuthService) {
+    async fn wait_for_lock_waiters(service: &GrantAuthService, count: i64) {
         for _ in 0..500 {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity
@@ -1360,7 +1358,7 @@ mod tests {
             .fetch_one(service.sql_db.pool())
             .await
             .unwrap();
-            if waiting > 0 {
+            if waiting >= count {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1387,6 +1385,34 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
+    async fn child_signout_observes_a_concurrent_first_exchange() {
+        let d = std::sync::Arc::new(ParentGrant::new().await);
+        let app = d.app(CHAT);
+        let mut other = d.app(SHOP);
+        other.child.grant.jti = app.child.grant.jti.clone();
+
+        // Queue both operations before either grant has a row.
+        let mut tx = d.service.sql_db.pool().begin().await.unwrap();
+        d.service
+            .lock_grant_owner(&d.parent, &mut tx)
+            .await
+            .unwrap();
+        let exchange = spawn_exchange(&d, &app);
+        wait_for_lock_waiters(&d.service, 1).await;
+        let (signout, ()) = tokio::join!(d.app_signout(&other), async {
+            wait_for_lock_waiters(&d.service, 2).await;
+            tx.commit().await.unwrap();
+        });
+
+        assert!(matches!(
+            signout,
+            Err(AuthServiceError::GrantClaimsMismatch)
+        ));
+        d.resolve(&exchange.await.unwrap().unwrap()).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
     async fn new_child_waiting_on_parent_revocation_is_rejected() {
         let d = std::sync::Arc::new(ParentGrant::new().await);
         d.exchange(&d.app(SHOP)).await.unwrap();
@@ -1396,7 +1422,7 @@ mod tests {
             .await
             .unwrap();
         let exchange = spawn_exchange(&d, &d.app(CHAT));
-        wait_for_lock_waiter(&d.service).await;
+        wait_for_lock_waiters(&d.service, 1).await;
         tx.commit().await.unwrap();
 
         assert!(matches!(
@@ -1419,7 +1445,7 @@ mod tests {
             .await
             .unwrap();
         let refresh = spawn_exchange(&d, &app);
-        wait_for_lock_waiter(&d.service).await;
+        wait_for_lock_waiters(&d.service, 1).await;
         tx.commit().await.unwrap();
 
         assert!(matches!(
@@ -1448,7 +1474,7 @@ mod tests {
             .await
             .unwrap();
         let refresh = spawn_exchange(&d, &old);
-        wait_for_lock_waiter(&d.service).await;
+        wait_for_lock_waiters(&d.service, 1).await;
         tx.commit().await.unwrap();
 
         assert!(matches!(
@@ -1475,7 +1501,7 @@ mod tests {
             .await
             .unwrap();
         let exchange = spawn_exchange(&d, &d.app(CHAT));
-        wait_for_lock_waiter(&d.service).await;
+        wait_for_lock_waiters(&d.service, 1).await;
         tx.commit().await.unwrap();
 
         assert!(matches!(
@@ -1507,7 +1533,7 @@ mod tests {
         .unwrap();
         let fresh = d.app(CHAT);
         let exchange = spawn_exchange(&d, &fresh);
-        wait_for_lock_waiter(&d.service).await;
+        wait_for_lock_waiters(&d.service, 1).await;
         tx.commit().await.unwrap();
 
         exchange.await.unwrap().unwrap();

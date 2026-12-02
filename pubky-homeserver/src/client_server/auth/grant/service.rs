@@ -97,8 +97,9 @@ impl GrantAuthService {
         let grant = self.verify_grant_and_pop(grant_jws, pop_jws).await?;
         let user = self.find_user(&grant).await?;
         let new_grant = NewGrant::direct(&grant, user.id);
-        Self::store_grant(&new_grant, &mut self.sql_db.pool().into()).await?;
-        self.mint_session(&grant).await
+        let mut tx = self.sql_db.pool().begin().await?;
+        Self::store_grant(&new_grant, uexecutor!(tx)).await?;
+        self.mint_session(&grant, tx).await
     }
 
     /// Grant-based signup: verify → create user (all-or-nothing).
@@ -461,6 +462,20 @@ impl GrantAuthService {
         )
     }
 
+    /// Child exchange and sign-out can lock the owner even before the parent has a row.
+    async fn lock_grant_owner(
+        &self,
+        grant: &GrantClaims,
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<UserEntity, AuthServiceError> {
+        map_not_found(
+            self.user_service
+                .get_for_no_key_update(&grant.iss, uexecutor!(*tx))
+                .await,
+            AuthServiceError::UserNotFound,
+        )
+    }
+
     /// Verify the PoP proof signature, audience, grant binding, and timestamp window,
     /// then record its nonce so the proof can't be replayed.
     async fn verify_and_track_pop(
@@ -531,21 +546,12 @@ impl GrantAuthService {
         Ok(stored)
     }
 
-    /// Generate a fresh opaque bearer, persist its hash, and return the wire response.
+    /// Replace the bearer and commit the grant registration and session together.
     async fn mint_session(
         &self,
         grant: &GrantClaims,
+        mut tx: Transaction<'static, Postgres>,
     ) -> Result<GrantSessionResponse, AuthServiceError> {
-        let (new_session, response) = self.prepare_session(grant);
-        GrantSessionRepository::replace_for_grant(&new_session, &self.sql_db).await?;
-        Ok(response)
-    }
-
-    /// Generate a bearer and build its session record and wire response.
-    ///
-    /// The bearer can't outlive `grant`. A child never outlives its parent, so
-    /// this also caps a child's bearer at the parent's expiry.
-    fn prepare_session(&self, grant: &GrantClaims) -> (NewGrantSession, GrantSessionResponse) {
         let now = Timestamp::now().as_seconds() as u64;
         let expires_at = (now + DEFAULT_SESSION_TOKEN_LIFETIME_SECS).min(grant.exp);
         let bearer = SessionBearer::generate();
@@ -556,7 +562,9 @@ impl GrantAuthService {
             grant_id: grant.jti.clone(),
             expires_at,
         };
-        let response = GrantSessionResponse {
+        GrantSessionRepository::replace_in_tx(&new_session, &mut tx).await?;
+        tx.commit().await?;
+        Ok(GrantSessionResponse {
             token: bearer.into_string(),
             session: GrantSessionInfo {
                 homeserver: self.homeserver_public_key.clone(),
@@ -568,8 +576,7 @@ impl GrantAuthService {
                 grant_expires_at: grant.exp,
                 created_at: now,
             },
-        };
-        (new_session, response)
+        })
     }
 }
 
@@ -1190,7 +1197,8 @@ mod tests {
             .await
             .unwrap();
 
-        service.mint_session(&raw_grant).await.unwrap();
+        let tx = service.sql_db.pool().begin().await.unwrap();
+        service.mint_session(&raw_grant, tx).await.unwrap();
 
         let err = service
             .validate_active_grant_session(&session)
@@ -1447,7 +1455,8 @@ mod tests {
             .execute(service.sql_db.pool())
             .await
             .unwrap();
-        let b = service.mint_session(&grant).await.unwrap();
+        let tx = service.sql_db.pool().begin().await.unwrap();
+        let b = service.mint_session(&grant, tx).await.unwrap();
         assert!(service
             .resolve_grant_session_by_bearer(&SessionBearer::parse(&a.token).unwrap())
             .await
@@ -1472,8 +1481,9 @@ mod tests {
             .resolve_grant_session_by_bearer(&SessionBearer::parse(&b.token).unwrap())
             .await
             .is_err());
+        let tx = service.sql_db.pool().begin().await.unwrap();
         assert!(matches!(
-            service.mint_session(&grant).await,
+            service.mint_session(&grant, tx).await,
             Err(AuthServiceError::GrantRevoked)
         ));
     }

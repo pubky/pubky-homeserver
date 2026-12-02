@@ -292,7 +292,24 @@ test("GrantManager handles mixed homeservers and bounds the collected list", asy
   };
 
   t.deepEqual((await manager.list()).map(g => g.grantId), ["a", "b"]);
-  t.deepEqual(queries, ["limit=64", "limit=32", "limit=32&cursor=a"]);
+  t.deepEqual(queries, ["limit=64", "limit=32", "limit=64&cursor=a"]);
+
+  reply = (query) => {
+    const headers = { "Pubky-Page-Limit": query.get("limit")! };
+    if (query.has("cursor")) {
+      return Response.json([{ ...grant("p"), kind: "parent" }], { headers });
+    }
+    return Response.json([
+      { ...grant("a"), kind: "child", parent_id: "p" },
+      { ...grant("b"), kind: "child", parent_id: "q" },
+    ], { headers: { ...headers, "Pubky-Next-Cursor": "b" } });
+  };
+  t.deepEqual(
+    (await manager.list()).map(g => g.grantId),
+    ["a", "p"],
+    "omit the child whose parent disappeared between pages",
+  );
+
   for (const paginated of [false, true]) {
     queries.length = 0;
     reply = () => {

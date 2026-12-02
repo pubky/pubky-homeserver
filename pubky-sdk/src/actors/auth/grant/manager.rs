@@ -4,9 +4,12 @@
 //! grant-backed sessions. The homeserver decides whether the session has the
 //! root capability required to list and revoke grants.
 
+use std::collections::HashSet;
+
 use pubky_common::auth::{
     grant_session_responses::{
-        GRANT_LIST_CURSOR_HEADER, GRANT_LIST_LIMIT_HEADER, GrantInfo, MAX_GRANT_LIST_PAGE_SIZE,
+        GRANT_LIST_CURSOR_HEADER, GRANT_LIST_LIMIT_HEADER, GrantInfo, GrantKind,
+        MAX_GRANT_LIST_PAGE_SIZE,
     },
     jws::GrantId,
 };
@@ -63,8 +66,8 @@ impl GrantManager {
     /// List all active grants for this user.
     ///
     /// Calls `GET /auth/grant/sessions`. Requires a root-capability session;
-    /// non-root sessions get `403 Forbidden` from the homeserver. Each entry's
-    /// `kind` and `parent_id` group child grants under their parent grant.
+    /// non-root sessions get `403 Forbidden` from the homeserver. Each child
+    /// grant's `parent_id` identifies a parent in the returned list.
     /// Reads up to 1 MiB per response and collects up to 16 MiB across pages.
     ///
     /// # Errors
@@ -111,7 +114,7 @@ impl GrantManager {
                 .into());
             }
             let page: Vec<GrantInfo> = decode_json_body(&body, "grant list page")?;
-            if let Some(next) = next {
+            if let Some(next) = &next {
                 let last = page
                     .last()
                     .map(|g| &g.grant_id)
@@ -125,12 +128,30 @@ impl GrantManager {
                         message: "invalid grant list continuation cursor".into(),
                     })?;
                 cursor = Some(last.clone());
-                grants.extend(page);
-            } else {
-                grants.extend(page);
-                return Ok(grants);
+                if body.len() <= MAX_GRANT_LIST_PAGE_BYTES / 2 {
+                    limit = (limit * 2).min(MAX_GRANT_LIST_PAGE_SIZE);
+                }
+            }
+            grants.extend(page);
+            if next.is_none() {
+                break;
             }
         }
+        if cursor.is_some() {
+            // A parent may have expired or been revoked between pages.
+            let parents: HashSet<_> = grants
+                .iter()
+                .filter(|grant| grant.kind == GrantKind::Parent)
+                .map(|grant| grant.grant_id.clone())
+                .collect();
+            grants.retain(|grant| {
+                grant
+                    .parent_id
+                    .as_ref()
+                    .is_none_or(|id| parents.contains(id))
+            });
+        }
+        Ok(grants)
     }
 
     /// Revoke a specific grant by id, killing all of its sessions.
