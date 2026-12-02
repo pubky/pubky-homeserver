@@ -1480,7 +1480,11 @@ paths:
           description: |-
             `storage_unavailable`: retry with backoff.
             `service_capacity_exceeded`: the homeserver holds the maximum number
-            of pending pings; retry after `Retry-After`.
+            of pending pings; retry after `Retry-After`, which only this code
+            carries.
+          headers:
+            Retry-After:
+              "$ref": "#/components/headers/InboxRetryAfter"
           content:
             application/json:
               schema:
@@ -1625,6 +1629,18 @@ paths:
                 "$ref": "#/components/schemas/InboxError"
         '413':
           description: "`request_too_large`: the body exceeds 65,536 bytes."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '415':
+          description: "`unsupported_media_type`: `Content-Type` isn't `application/json`."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '503':
+          description: "`storage_unavailable`: retry with backoff."
           content:
             application/json:
               schema:

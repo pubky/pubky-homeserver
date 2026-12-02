@@ -288,9 +288,9 @@ signer.pkdns().get_homeserver().await?;
 
 Send small pings to other users, and receive your own. An app opens an inbox in
 a directory of its user's storage, and senders ping that directory.
-Sending needs write capability on the inbox, receiving read capability.
-`Inbox::send` finds the recipient's homeserver and sends the ping there, signed
-with your grant. See [the inbox guide](../docs/INBOX.md).
+Sending and acknowledging need write capability on the inbox, fetching read
+capability. `Inbox::send` finds the recipient's homeserver and sends the ping
+there, signed with your grant. See [the inbox guide](../docs/INBOX.md).
 
 > [!WARNING]
 > The inbox is experimental. Expect breaking changes in any release.

@@ -45,9 +45,9 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "The inbox {{ $labels.task }} cleanup failed on {{ $labels.instance }}"
+          summary: "The inbox cleanup failed on {{ $labels.instance }}"
           description: >-
-            Expired rows stay in the database until a run succeeds. They don't
+            Expired pings stay in the database until a run succeeds. They don't
             count against any limit. The logs say why the run failed.
 
       - alert: InboxPingListenerFailing

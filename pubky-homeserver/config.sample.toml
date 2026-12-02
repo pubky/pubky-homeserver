@@ -222,8 +222,8 @@ enabled = true
 
 # Pings are limited per client network: an IPv4 address or an IPv6 /64. All
 # /64s in one IPv6 /48 share 16 times a network's allowance. Behind a reverse
-# proxy, configure drive.icann_client_identity, or every sender shares the
-# proxy's allowance.
+# proxy, configure drive.icann_client_identity and drive.pubky_client_identity,
+# or every sender shares the proxy's allowance.
 
 # Expiry of a ping whose sender sets no `ttl_seconds`, and the longest expiry a
 # sender can request. Both must be between 1 hour and 365 days. Longer expiries

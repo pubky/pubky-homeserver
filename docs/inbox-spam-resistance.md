@@ -64,11 +64,11 @@ through.
 
 | Layer | What it limits | Where |
 | --- | --- | --- |
-| 1. Limits per IP | How many of the pings one IP sends can wait at once, in total and in one inbox, and how fast it can send | `pings/send_rate.rs`, `pings/capacity.rs`, `rate_limit.rs` |
-| 2. Limits per identity | What one sender or recipient can hold and do: pending pings, waiting long polls, and sends per minute | `pings/limits.rs`, `pings/capacity.rs`, `pings/long_polls.rs`, `pings/send_rate.rs` |
-| 3. Limits per recipient | How many pings can wait in one inbox | `pings/capacity.rs` |
-| 4. Homeserver-wide backstops | Total storage and memory, when everything else fails | `approximate_capacity.rs`, `rate_limit.rs` |
-| 5. Request size and cost | The work one request can cause, and the connections requests can hold | `pings/limits.rs`, `pings/ping_proof.rs`, `api/extract.rs`, `pings/send_queue.rs`, the reverse proxy |
+| 1. Limits per IP | How many of the pings one IP sends can wait at once, in total and in one inbox, and how fast it can send | `send_rate.rs`, `capacity.rs`, `rate_limit.rs` |
+| 2. Limits per identity | What one sender or recipient can hold and do: pending pings, waiting long polls, and sends per minute | `limits.rs`, `capacity.rs`, `long_polls.rs`, `send_rate.rs` |
+| 3. Limits per recipient | How many pings can wait in one inbox | `capacity.rs` |
+| 4. Homeserver-wide backstops | Total storage and memory, when everything else fails | `pending_ping_total.rs`, `rate_limit.rs` |
+| 5. Request size and cost | The work one request can cause, and the connections requests can hold | `limits.rs`, `ping_proof.rs`, `http/extract.rs`, `send_queue.rs`, the reverse proxy |
 
 ### 1. Limits per IP
 
@@ -114,9 +114,8 @@ ping beyond it gets `429 ip_limit`.
   from one address and replacements from another would free the first
   address's allowance without end. A ping sent to an inbox where the sender's
   last ping expired is a new ping, so it's checked and charged to its own origin.
-- **It charges the address that sends, not the one that signed in.** A user
-  who leaves a busy shared network is charged to their new network with their
-  next new ping.
+- **It charges the address each ping is sent from.** A user who leaves a busy
+  shared network is charged to their new network with their next new ping.
 - **It counts rows without a lock.** A lock per origin would make all users
   behind one shared address send one at a time. Sends from one address at the
   same moment can therefore exceed the limit by a few pings.
