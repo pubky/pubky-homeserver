@@ -159,19 +159,28 @@ impl GrantAuthService {
             }
             Ok(_) => return Err(AuthServiceError::GrantOwnershipMismatch),
             Err(sqlx::Error::RowNotFound) => {
-                GrantRepository::record_revocation(user_id, grant_id, uexecutor!(tx)).await?;
-                AuthRevocation::UnseenGrant {
-                    user_id,
-                    grant_id: grant_id.clone(),
-                    parent_id: None,
-                }
-                .notify_in_transaction(uexecutor!(tx))
-                .await?;
+                Self::revoke_unseen_grant(user_id, grant_id, &mut tx).await?;
             }
             Err(e) => return Err(e.into()),
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Record the ID and close any stream opened by a concurrent first exchange.
+    async fn revoke_unseen_grant(
+        user_id: i32,
+        grant_id: &GrantId,
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<(), sqlx::Error> {
+        GrantRepository::record_revocation(user_id, grant_id, uexecutor!(*tx)).await?;
+        AuthRevocation::UnseenGrant {
+            user_id,
+            grant_id: grant_id.clone(),
+            parent_id: None,
+        }
+        .notify_in_transaction(uexecutor!(*tx))
+        .await
     }
 
     /// Revoke a grant and delete all its sessions atomically.

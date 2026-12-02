@@ -99,8 +99,12 @@ impl GrantAuthService {
         let new_parent = NewGrant::parent(&parent, user.id);
 
         let mut tx = self.sql_db.pool().begin().await?;
-        let stored = Self::store_grant(&new_parent, uexecutor!(tx)).await?;
-        Self::revoke_in_tx(&stored, false, &mut tx).await?;
+        let stored = Self::matching_grant(&new_parent, uexecutor!(tx)).await?;
+        if let Some(stored) = stored {
+            Self::revoke_in_tx(&stored, false, &mut tx).await?;
+        } else {
+            Self::revoke_unseen_grant(user.id, &parent.jti, &mut tx).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -532,6 +536,10 @@ mod tests {
             changed_parent.exchange(&new_app).await,
             Err(AuthServiceError::GrantClaimsMismatch)
         ));
+        assert!(matches!(
+            changed_parent.parent_signout().await,
+            Err(AuthServiceError::GrantClaimsMismatch)
+        ));
 
         // A child can't reuse its parent's ID, and a direct grant can't reuse either.
         let mut parent_id_child = d.app(SHOP);
@@ -783,13 +791,13 @@ mod tests {
         ));
         expired.app_signout(&app).await.unwrap();
         expired.parent_signout().await.unwrap();
-        assert!(expired
-            .service
-            .get_grant(&expired.parent.jti)
-            .await
-            .unwrap()
-            .revoked_at
-            .is_some());
+        // The ID stays revoked even if the user signs a fresh validity period.
+        expired.parent.iat = d.parent.iat;
+        expired.parent.exp = d.parent.exp;
+        assert!(matches!(
+            expired.reconnect(CHAT).await,
+            Err(AuthServiceError::GrantRevoked)
+        ));
     }
 
     #[tokio::test]
@@ -1031,9 +1039,10 @@ mod tests {
 
         d.parent_signout().await.unwrap();
 
-        let parent = d.service.get_grant(&d.parent.jti).await.unwrap();
-        assert_eq!(parent.kind, GrantKind::Parent);
-        assert!(parent.revoked_at.is_some());
+        assert!(matches!(
+            d.service.get_grant(&d.parent.jti).await,
+            Err(AuthServiceError::GrantNotFound)
+        ));
         assert!(matches!(
             d.exchange(&d.app(CHAT)).await,
             Err(AuthServiceError::GrantRevoked)

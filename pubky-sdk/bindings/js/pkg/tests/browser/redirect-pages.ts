@@ -5,6 +5,7 @@ import {
   AuthFlowKind,
   ChildGrantRequest,
   Pubky,
+  setLogLevel,
   type Capabilities,
   type GrantAuthFlow,
   type Path,
@@ -14,6 +15,7 @@ import {
 
 const CALLBACK_PREFIX = "/auth/callback";
 const root = document.documentElement.dataset;
+setLogLevel("warn");
 const sdk = Pubky.testnet();
 
 // The callback page finishes the sign-in first, so nothing below sees the fragment.

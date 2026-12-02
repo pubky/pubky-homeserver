@@ -215,7 +215,9 @@ async function checkExchangeRefusals(user, parentApp, chat) {
 
   // The user revokes the parent in Ring: the sign-in gets a 401 and ends.
   await user.revokeParent("suite");
-  const revoked = await complete(chat, (await call(chat, "app.start", CHAT_CAPS)).authorizationUrl);
+  const pending = await call(chat, "app.start", CHAT_CAPS);
+  await call(chat, "app.arm", "failLogout");
+  const revoked = await complete(chat, pending.authorizationUrl);
   assert.equal(revoked.ok, false);
   assert.equal(revoked.error.data?.statusCode, 401);
   assert.ok((await call(chat, "app.pending")) == null, "a revoked parent leaves no pending request");
@@ -579,6 +581,8 @@ async function scenario(browserType, origins) {
     await checkParentSignout(context, user, parentApp, chat, CHAT_CALLBACK, origins.otherParent);
     // Revokes the parent, so it runs last.
     await checkExchangeRefusals(user, parentApp, chat);
+    assert.ok(logs.some(line => line.includes("Could not save redirect sign-in cancellation")));
+    assert.ok(logs.some(line => line.includes("Child sign-out needs a retry")));
 
     // Nothing logged an approval.
     for (const line of logs) {

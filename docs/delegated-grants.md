@@ -159,6 +159,8 @@ the session before returning it. Invalid callbacks leave the request open.
   If saving the cancellation to IndexedDB fails, the SDK reports a
   `ClientStateError` and the pending request can be resumed. Once cancellation
   is saved, another tab can start a sign-in while the child signs out.
+  With SDK logging enabled, a warning identifies a failed cancellation write
+  or a child sign-out that needs a retry.
 - `cancelRedirectAuthFlow(callbackUrl)` deletes the request's secrets and revokes
   the child if an exchange may have reached the homeserver.
   Failed revocation keeps a logout-only session without blocking new sign-ins.
@@ -406,8 +408,9 @@ to. The response is `200`, so a mistyped ID also succeeds. Recorded IDs are kept
 because the homeserver can't know when an unseen grant expires.
 
 Proof-based signout accepts expired grants and parents above the 730-day limit.
-It can be retried with a fresh nonce and also works before first use: an unseen
-parent or child is recorded as revoked, without replacing the app's current child.
+It can be retried with a fresh nonce. Before first use, the homeserver records
+the revoked ID for that user without storing the grant's capabilities. For an
+unseen child, it also records the parent ID and leaves the app's current child in place.
 
 Revocation closes the private event streams of every affected child, across
 homeserver instances. A child's bearer stops working as soon as the child or its
@@ -456,8 +459,8 @@ unseen child records its revocation under that parent without registering either
 HTTP clients can request a page of 1 to 64 grants in ascending grant ID order,
 for example with `?limit=64`. If the response
 includes `Pubky-Next-Cursor`, pass its value as `cursor` on the next request.
-The SDK follows these pages automatically. Requests without pagination return
-the full array.
+The SDK follows these pages automatically and applies its 1 MiB limit to each
+page. Requests without pagination return the full array.
 
 The SDK exposes these fields through `GrantManager.list()`: `kind` and `parent_id`
 in Rust, and `kind` and `parentId` in JavaScript.

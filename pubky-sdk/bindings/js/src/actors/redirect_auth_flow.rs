@@ -715,11 +715,20 @@ async fn exchange(
             // revokes the child in case an earlier attempt stored it. Other
             // failures keep the flow pending for `resumeRedirectAuthFlow()`.
             if is_final_rejection(&error) {
-                let session_id = cancel_exchange(&lease, &prepared).await?;
+                let session_id = cancel_exchange(&lease, &prepared).await.inspect_err(|e| {
+                    log::warn!(
+                        "Could not save redirect sign-in cancellation ({}). The exchange may still be pending.",
+                        e.name
+                    );
+                })?;
                 drop(lease);
-                if let Some(id) = session_id {
-                    // The logout-only record can retry a failed remote sign-out.
-                    let _ = finish_child_signout(pubky.client(), &id).await;
+                if let Some(id) = session_id
+                    && let Err(e) = finish_child_signout(pubky.client(), &id).await
+                {
+                    log::warn!(
+                        "Child sign-out needs a retry after redirect cancellation ({}).",
+                        e.name
+                    );
                 }
             }
             return Err(error.into());

@@ -338,8 +338,9 @@ paths:
         - A parent grant in `grant`, with `pop` from the parent's key, revokes
           the parent and all its children.
 
-        An unseen parent or child is recorded as revoked. Each request needs a
-        fresh PoP nonce.
+        For an unseen parent or child, the homeserver records the revoked ID for
+        the user without registering the grant. A child's revocation is scoped
+        to its parent. Each request needs a fresh PoP nonce.
       operationId: deleteGrantSession
       security:
       - bearerAuth: []
