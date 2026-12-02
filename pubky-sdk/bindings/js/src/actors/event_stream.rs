@@ -115,7 +115,7 @@ impl EventStreamBuilder {
     ///
     /// @param {string | null} cursor - Global cursor to resume after
     /// @returns {EventStreamBuilder} - Builder for chaining
-    /// @throws {Error} - If the cursor is invalid
+    /// @throws {PubkyError} - `{ name: "InvalidInput" }` if the cursor is invalid
     ///
     /// @example
     /// ```typescript
@@ -125,12 +125,15 @@ impl EventStreamBuilder {
     ///   .subscribe();
     /// ```
     #[wasm_bindgen(js_name = "allUsers")]
-    pub fn all_users(&mut self, cursor: Option<String>) -> Result<EventStreamBuilder, JsValue> {
+    pub fn all_users(&mut self, cursor: Option<String>) -> crate::js_error::JsResult<Self> {
         let cursor = cursor
             .map(|cursor| {
-                cursor
-                    .parse::<pubky::EventCursor>()
-                    .map_err(|e| JsValue::from_str(&format!("Invalid cursor: {e}")))
+                cursor.parse::<pubky::EventCursor>().map_err(|e| {
+                    crate::js_error::PubkyError::new(
+                        crate::js_error::PubkyErrorName::InvalidInput,
+                        format!("Invalid cursor: {e}"),
+                    )
+                })
             })
             .transpose()?;
         self.0 = self.0.clone().all_users(cursor);
