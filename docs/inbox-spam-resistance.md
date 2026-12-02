@@ -128,8 +128,8 @@ ping beyond it gets `429 ip_limit`.
 - **A replacement keeps the charge of the ping it replaces.** A replacement
   passes no capacity check. If it moved the charge to its own origin, new pings
   from one address and replacements from another would free the first
-  address's allowance without end. A ping sent to a path whose ping expired
-  is a new ping, so it's checked and charged to its own origin.
+  address's allowance without end. A ping sent to an inbox where the sender's
+  last ping expired is a new ping, so it's checked and charged to its own origin.
 - **It charges the address that sends, not the one that signed in.** A user
   who leaves a busy shared network is charged to their new network with their
   next new ping.
@@ -139,8 +139,8 @@ ping beyond it gets `429 ip_limit`.
 
 #### Pending pings per origin IP in one inbox
 
-Pings sent from one origin can make up at most 50 of one recipient's pending
-pings by default (`inbox.max_pending_per_origin_ip_per_recipient`), while no
+Pings sent from one origin can make up at most 50 of one inbox's pending pings
+by default (`inbox.max_pending_per_origin_ip_per_inbox`), while no
 other origin has pings in the inbox. The more of the inbox other origins hold,
 the less an origin can add: its allowance shrinks with the square of the share
 of the inbox they leave free. Once they hold a quarter, it can only grow to 29;
@@ -153,7 +153,8 @@ once they hold half, to 13. A new ping beyond the allowance gets `429 ip_limit`.
   the inbox can always add one until the inbox is full.
 - **An IPv6 `/48` gets the same allowance, not 16 times as much.** Otherwise a
   free `/48` could hold 800 of an inbox's 1,000 slots.
-- **It's exact.** Every send to a recipient holds the recipient's lock.
+- **It's exact.** Every send to a recipient holds the recipient's lock, which
+  covers all their inboxes.
 
 #### Send rate per origin IP
 
@@ -174,46 +175,57 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
 ### 2. Limits per identity
 
 - At most 100 pending pings per sender to all recipients together
-  (`inbox.max_pending_per_sender`), and 5 to one recipient, each at its own
-  path (`inbox.max_pending_per_pair`).
+  (`inbox.max_pending_per_sender`), and one per inbox: a new ping to the same
+  inbox replaces the pending one.
 - At most 30 sends a minute and 10 at once per sender.
 - At most 10 sender sessions per identity. A new one evicts the oldest instead
   of being rejected, so a client that loses its tokens never locks itself out.
   A sender session ends after 30 days without use.
-- At most 4 waiting long polls per grant, that is per app. A fifth ends the
-  app's oldest, once it has waited 5 seconds; until then, the fifth gets
-  `429 rate_limited`. Otherwise more receive loops than the limit, such as
-  browser tabs, would end each other in a busy loop.
-- At most 16 waiting long polls per recipient across all their apps. Beyond
-  that, a new poll is rejected; it never ends another app's poll.
+- At most 16 waiting long polls per grant, that is per app on one device.
+  Another one ends the app's oldest, once it has waited 5 seconds; until then,
+  the new one gets `429 rate_limited`. Otherwise more receive loops than the
+  limit, such as browser tabs, would end each other in a busy loop.
+- At most 64 waiting long polls per recipient across all their apps and
+  devices. Beyond that, a new poll is rejected; it never ends another app's
+  poll.
 
-### Paths keep apps apart
+### Inboxes keep apps apart
 
-A ping's path scopes it like a file at that path: sending needs `w` on it,
-fetching `r`, and acknowledging `w`. Sender sessions keep the capabilities of
+An inbox is a `.inbox` file that the recipient's app writes in a directory of
+their storage, and a ping's path is that file's path. Sends to any other path
+get `404 inbox_not_found`, so strangers can only reach inboxes that the
+recipient's apps opened. Deleting the file closes the inbox and deletes its
+pending pings, in the same transaction. A send locks the file's row while it
+stores its ping, so a close waits for it and can't leave a ping behind.
+
+The file scopes the inbox's pings: sending needs `w` on it, fetching `r`, and
+acknowledging `w`. Sender sessions keep the capabilities of
 the grant they were signed in with. So a sender can only put pings into the
 namespaces its grant may write, a recipient's app only sees the pings its grant
 may read, and an app that can only read can't drop pings another app still has
 to process. Acknowledgments outside the scope are ignored like unknown ones, so
 they reveal nothing.
 
-Paths don't limit what an attacker can store: an attacker signs its own grants
-with any capabilities. They protect apps of one recipient from each other, not
+Capabilities don't limit what an attacker can store: an attacker signs its own
+grants with any capabilities. They protect apps of one recipient from each other, not
 the recipient from strangers.
 
 ### 3. Limits per recipient
 
 An inbox holds at most 1,000 pending pings by default
-(`inbox.max_pending_per_recipient`). This limit protects the homeserver, not
-the recipient: it stops one inbox from growing without end. When an inbox is
-full, new pings get `429 inbox_full`.
+(`inbox.max_pending_per_inbox`), and all of a recipient's inboxes together at
+most 5,000 (`inbox.max_pending_per_recipient`). These limits protect the
+homeserver, not the recipient: they stop one account from growing without end,
+however many inboxes its apps open. When either is reached, new pings get
+`429 inbox_full`.
 
 - **Replacing a pending ping never counts.** A known contact who already has a
   pending ping is never locked out.
 - **Accepted pings are never evicted** to make room for new ones. Evicting
   would let an attacker push out real pings.
 
-A recipient recovers by acknowledging pings, including junk ones.
+A recipient recovers by acknowledging pings, including junk ones, or by
+closing an inbox, which deletes its pings.
 
 ### 4. Homeserver-wide backstops
 
@@ -296,7 +308,8 @@ operator's `drive.rate_limits` don't apply to the inbox routes.
 ### Many addresses can fill an offline recipient's inbox
 
 Filling an inbox of 1,000 takes about 240 addresses or `/48`s, far more than
-the threat model assumes. Real senders who have a pending ping in the inbox can
+the threat model assumes. Reaching a recipient's total of 5,000 takes five full
+inboxes, and so about 1,200 addresses, and only if their apps opened that many. Real senders who have a pending ping in the inbox can
 always replace it. Others get `429 inbox_full` until the recipient returns or
 the junk expires, so their wake-up is delayed, but nothing is lost: pings point
 to content on the sender's homeserver, and a returning client catches up from
