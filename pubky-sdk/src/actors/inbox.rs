@@ -31,10 +31,13 @@
 
 use std::time::Duration;
 
-use pubky_common::crypto::PublicKey;
+pub use pubky_common::inbox::AcceptedPing;
+use pubky_common::{
+    crypto::PublicKey,
+    inbox::{self as wire, INBOX_MARKER_FILE_NAME, PING_PROOF_TYPE, PingProofData, SignedPing},
+};
 use reqwest::{Method, Response, Url};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::{
     Pkdns, PubkySession, Result,
@@ -43,8 +46,6 @@ use crate::{
     util::{read_json_body, read_response_body},
 };
 
-/// The `type` of the data a ping's proof signs.
-const PING_PROOF_TYPE: &str = "pubky-inbox-ping-v1";
 /// Generous bounds on the inbox's JSON responses: a fetch returns at most 100
 /// pings of at most 512 bytes each, plus their metadata.
 const MAX_FETCH_RESPONSE_BYTES: usize = 256 * 1024;
@@ -53,9 +54,6 @@ const MAX_SMALL_RESPONSE_BYTES: usize = 4 * 1024;
 /// Longest wait a fetch can ask for. Set the client's request timeout above
 /// it, or leave the timeout disabled, as it is by default.
 pub const MAX_FETCH_WAIT: Duration = Duration::from_secs(25);
-
-/// The file that opens an inbox in its directory.
-const MARKER_FILE_NAME: &str = ".inbox";
 
 /// A pending ping, as its recipient receives it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,16 +95,6 @@ pub struct OutgoingPing {
     pub ttl: Option<Duration>,
 }
 
-/// What the recipient's homeserver reports for an accepted ping. Creating and
-/// replacing a ping look the same.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct AcceptedPing {
-    /// When the homeserver accepted the ping, as RFC 3339.
-    pub accepted_at: String,
-    /// When the ping stops being pending, as RFC 3339.
-    pub expires_at: String,
-}
-
 /// Options of [`Inbox::fetch`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FetchOptions {
@@ -125,39 +113,32 @@ pub struct FetchOptions {
     pub after: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct FetchResponse {
-    pings: Vec<WirePing>,
-}
-
-/// A ping as the homeserver sends it: the inbox is the marker file's path.
-#[derive(Deserialize)]
-struct WirePing {
-    sender: String,
-    path: String,
-    revision: String,
-    received_at: String,
-    expires_at: String,
-    payload: Option<String>,
-    cursor: String,
-}
-
-impl From<WirePing> for ReceivedPing {
-    fn from(ping: WirePing) -> Self {
-        let inbox = ping
-            .path
-            .strip_suffix(MARKER_FILE_NAME)
-            .unwrap_or(&ping.path)
-            .to_owned();
-        Self {
+impl ReceivedPing {
+    /// The ping as an app sees it: in the inbox's directory, where the
+    /// homeserver names the inbox's `.inbox` file.
+    ///
+    /// # Errors
+    /// [`RequestError::DecodeJson`] if the homeserver's path isn't the path
+    /// of an `.inbox` file.
+    fn from_wire(ping: wire::PendingPing) -> Result<Self> {
+        let Some(inbox) = ping.path.strip_suffix(INBOX_MARKER_FILE_NAME) else {
+            return Err(RequestError::DecodeJson {
+                message: format!(
+                    "the homeserver sent a ping outside an inbox: {:?}",
+                    ping.path
+                ),
+            }
+            .into());
+        };
+        Ok(Self {
             sender: ping.sender,
-            inbox,
+            inbox: inbox.to_owned(),
             revision: ping.revision,
             received_at: ping.received_at,
             expires_at: ping.expires_at,
             payload: ping.payload,
             cursor: ping.cursor,
-        }
+        })
     }
 }
 
@@ -174,7 +155,7 @@ fn marker_path(inbox: &str) -> Result<String> {
         }
         .into());
     }
-    Ok(format!("{inbox}{MARKER_FILE_NAME}"))
+    Ok(format!("{inbox}{INBOX_MARKER_FILE_NAME}"))
 }
 
 /// **Experimental:** expect breaking changes in any release.
@@ -272,12 +253,13 @@ impl Inbox {
             .ok_or_else(|| RequestError::Validation {
                 message: "sending a ping needs a grant session".into(),
             })?;
+        let proof_data = PingProofData {
+            r#type: PING_PROOF_TYPE.to_owned(),
+            audience: homeserver.z32(),
+            ping: to_json(&signed_ping(ping)?),
+        };
         let proof = grant
-            .create_custom_pop(json!({
-                "type": PING_PROOF_TYPE,
-                "audience": homeserver.z32(),
-                "ping": signed_ping(ping)?,
-            }))
+            .create_custom_pop(to_json(&proof_data))
             .await
             .map_err(|error| RequestError::Validation {
                 message: format!("couldn't sign the ping: {error}"),
@@ -289,7 +271,7 @@ impl Inbox {
         let request = client
             .cross_request_anonymous(Method::POST, url)
             .await?
-            .json(&json!({ "grant": proof.grant, "pop": proof.pop }));
+            .json(&proof);
         let response = client.check_http_status(request.send().await?).await?;
         read_json_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox send response").await
     }
@@ -335,9 +317,12 @@ impl Inbox {
             }
         }
         let response = self.request(Method::GET, url, None).await?;
-        let body: FetchResponse =
+        let body: wire::PendingPings =
             read_json_body(response, MAX_FETCH_RESPONSE_BYTES, "inbox fetch response").await?;
-        Ok(body.pings.into_iter().map(ReceivedPing::from).collect())
+        body.pings
+            .into_iter()
+            .map(ReceivedPing::from_wire)
+            .collect()
     }
 
     /// Removes `pings` from the inbox, but only in the revision you received:
@@ -354,16 +339,17 @@ impl Inbox {
         let entries = pings
             .iter()
             .map(|ping| {
-                Ok(json!({
-                    "sender": ping.sender,
-                    "path": marker_path(&ping.inbox)?,
-                    "revision": ping.revision,
-                }))
+                Ok(wire::Acknowledgment {
+                    sender: ping.sender.clone(),
+                    path: marker_path(&ping.inbox)?,
+                    revision: ping.revision.clone(),
+                })
             })
             .collect::<Result<Vec<_>>>()?;
+        let request = wire::AcknowledgeRequest { pings: entries };
         let url = self.endpoint("/inbox/pings/ack")?;
         let response = self
-            .request(Method::POST, url, Some(json!({ "pings": entries })))
+            .request(Method::POST, url, Some(to_json(&request)))
             .await?;
         read_response_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox acknowledgment").await?;
         Ok(())
@@ -389,19 +375,26 @@ impl Inbox {
     }
 }
 
-/// `ping` as the homeserver expects it in the data of the ping's proof.
-fn signed_ping(ping: &OutgoingPing) -> Result<serde_json::Value> {
-    let mut signed = json!({
-        "recipient": ping.recipient.z32(),
-        "path": marker_path(&ping.inbox)?,
-    });
-    if let Some(payload) = &ping.payload {
-        signed["payload"] = json!(payload);
-    }
-    if let Some(ttl) = ping.ttl {
-        signed["ttl_seconds"] = json!(ttl.as_secs());
-    }
-    Ok(signed)
+/// `ping` as its proof signs it.
+///
+/// # Errors
+/// [`RequestError::Validation`] unless `ping.inbox` is a directory path.
+fn signed_ping(ping: &OutgoingPing) -> Result<SignedPing> {
+    Ok(SignedPing {
+        path: marker_path(&ping.inbox)?,
+        recipient: ping.recipient.z32(),
+        payload: ping.payload.clone(),
+        // A TTL beyond what fits is beyond every homeserver's maximum too.
+        ttl_seconds: ping
+            .ttl
+            .map(|ttl| i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)),
+    })
+}
+
+/// A wire value as JSON. The inbox's wire types hold only strings, numbers,
+/// and JSON, so they always serialize.
+fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
+    serde_json::to_value(value).expect("an inbox wire value serializes to JSON")
 }
 
 #[cfg(test)]
@@ -413,16 +406,25 @@ mod tests {
         let marker = marker_path("/pub/example.com/chat/").unwrap();
         assert_eq!(marker, "/pub/example.com/chat/.inbox");
 
-        let received = ReceivedPing::from(WirePing {
+        let received = ReceivedPing::from_wire(wire_ping_at(&marker)).unwrap();
+        assert_eq!(received.inbox, "/pub/example.com/chat/");
+    }
+
+    #[test]
+    fn a_received_ping_outside_an_inbox_is_rejected() {
+        assert!(ReceivedPing::from_wire(wire_ping_at("/pub/example.com/chat/file")).is_err());
+    }
+
+    fn wire_ping_at(path: &str) -> wire::PendingPing {
+        wire::PendingPing {
             sender: "s".into(),
-            path: marker,
+            path: path.into(),
             revision: "1".into(),
             received_at: "t".into(),
             expires_at: "t".into(),
             payload: None,
             cursor: "c".into(),
-        });
-        assert_eq!(received.inbox, "/pub/example.com/chat/");
+        }
     }
 
     #[test]

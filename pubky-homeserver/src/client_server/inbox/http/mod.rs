@@ -24,8 +24,8 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use pubky_common::{auth::custom_pop::CustomPop, crypto::PublicKey};
-use serde::{Deserialize, Serialize};
+use pubky_common::{auth::custom_pop::CustomPop, crypto::PublicKey, inbox as wire};
+use serde::Deserialize;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -41,7 +41,7 @@ use super::{
     },
     send_rate::AdmittedSend,
     service::ReceiveQuery,
-    types::{Acknowledgment, PendingPing, PingCursor, PingPath},
+    types::{Acknowledgment, InboxPath, PendingPing, PingCursor},
     Inbox,
 };
 use crate::client_server::{
@@ -123,8 +123,10 @@ fn format_timestamp(timestamp: OffsetDateTime) -> String {
 
 // --- Send ---------------------------------------------------------------------
 
-/// The `POST /inbox/pings` request body: the sender's credentials. The ping
-/// is in the proof's signed data, and the sender is whoever signed the grant.
+/// The `POST /inbox/pings` request body: the sender's credentials, as a
+/// [`CustomPop`] that rejects unknown fields. The ping is in the proof's
+/// signed data, a [`wire::PingProofData`], and the sender is whoever signed
+/// the grant.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendPingRequest {
@@ -132,14 +134,6 @@ struct SendPingRequest {
     grant: String,
     /// Compact ping proof JWS signed by the grant's client key.
     pop: String,
-}
-
-/// Identical for creation and replacement, so the sender can't tell whether
-/// the recipient acknowledged an earlier ping at the same path.
-#[derive(Serialize)]
-struct SendPingResponse {
-    accepted_at: String,
-    expires_at: String,
 }
 
 /// Admits a send if its client IP has a send left, and rejects it with
@@ -164,18 +158,20 @@ impl FromRequestParts<InboxRoutes> for AdmittedSend {
     }
 }
 
+/// The response is identical for creation and replacement, so the sender
+/// can't tell whether the recipient acknowledged an earlier ping.
 async fn send_ping(
     State(routes): State<InboxRoutes>,
     send: AdmittedSend,
     ApiJson(request): ApiJson<SendPingRequest>,
-) -> Result<Json<SendPingResponse>, ApiError> {
+) -> Result<Json<wire::AcceptedPing>, ApiError> {
     let credentials = CustomPop {
         grant: request.grant,
         pop: request.pop,
     };
     let accepted = routes.inbox.send_ping(send, &credentials).await?;
 
-    Ok(Json(SendPingResponse {
+    Ok(Json(wire::AcceptedPing {
         accepted_at: format_timestamp(accepted.accepted_at),
         expires_at: format_timestamp(accepted.expires_at),
     }))
@@ -206,7 +202,7 @@ impl ReceiveParameters {
         let inbox = self
             .path
             .as_deref()
-            .map(PingPath::parse)
+            .map(InboxPath::parse)
             .transpose()
             .map_err(|_| ApiError::invalid_path())?;
         let after = self
@@ -224,35 +220,15 @@ impl ReceiveParameters {
     }
 }
 
-#[derive(Serialize)]
-struct ReceiveResponse {
-    pings: Vec<PingResponse>,
-}
-
-#[derive(Serialize)]
-struct PingResponse {
-    sender: String,
-    path: String,
-    revision: String,
-    received_at: String,
-    expires_at: String,
-    /// The payload exactly as the sender submitted it, or `null` without one.
-    payload: Option<String>,
-    /// The ping's position in the receive order, for `after`.
-    cursor: String,
-}
-
-impl From<PendingPing> for PingResponse {
-    fn from(ping: PendingPing) -> Self {
-        Self {
-            sender: ping.sender,
-            path: ping.path,
-            revision: ping.revision.to_string(),
-            received_at: format_timestamp(ping.received_at),
-            expires_at: format_timestamp(ping.expires_at),
-            payload: ping.payload,
-            cursor: PingCursor::of(ping.received_at).to_string(),
-        }
+fn pending_ping_response(ping: PendingPing) -> wire::PendingPing {
+    wire::PendingPing {
+        sender: ping.sender,
+        path: ping.inbox,
+        revision: ping.revision.to_string(),
+        received_at: format_timestamp(ping.received_at),
+        expires_at: format_timestamp(ping.expires_at),
+        payload: ping.payload,
+        cursor: PingCursor::of(ping.received_at).to_string(),
     }
 }
 
@@ -266,7 +242,7 @@ async fn receive_pings(
     State(routes): State<InboxRoutes>,
     session: Option<AuthSession>,
     ApiQuery(parameters): ApiQuery<ReceiveParameters>,
-) -> Result<Json<ReceiveResponse>, ApiError> {
+) -> Result<Json<wire::PendingPings>, ApiError> {
     let session = recipient_session(session)?;
     let query = parameters.into_query()?;
 
@@ -293,26 +269,12 @@ async fn receive_pings(
             _ => ApiError::unauthenticated(),
         })?;
 
-    Ok(Json(ReceiveResponse {
-        pings: pending.into_iter().map(PingResponse::from).collect(),
+    Ok(Json(wire::PendingPings {
+        pings: pending.into_iter().map(pending_ping_response).collect(),
     }))
 }
 
 // --- Acknowledge --------------------------------------------------------------
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AcknowledgeRequest {
-    pings: Vec<AcknowledgmentRequest>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AcknowledgmentRequest {
-    sender: String,
-    path: String,
-    revision: String,
-}
 
 /// Always `204`: entries that match no pending ping, or whose path the
 /// session may not write, are ignored without revealing whether they exist.
@@ -321,7 +283,7 @@ struct AcknowledgmentRequest {
 async fn acknowledge_pings(
     State(routes): State<InboxRoutes>,
     session: Option<AuthSession>,
-    ApiJson(request): ApiJson<AcknowledgeRequest>,
+    ApiJson(request): ApiJson<wire::AcknowledgeRequest>,
 ) -> Result<StatusCode, ApiError> {
     let session = recipient_session(session)?;
     if !(1..=ACK_BATCH_MAX_ENTRIES).contains(&request.pings.len()) {
@@ -340,10 +302,10 @@ async fn acknowledge_pings(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn parse_acknowledgment(entry: &AcknowledgmentRequest) -> Result<Acknowledgment, ApiError> {
+fn parse_acknowledgment(entry: &wire::Acknowledgment) -> Result<Acknowledgment, ApiError> {
     Ok(Acknowledgment {
         sender: PublicKey::try_from_z32(&entry.sender).map_err(|_| ApiError::invalid_request())?,
-        path: PingPath::parse(&entry.path).map_err(|_| ApiError::invalid_path())?,
+        inbox: InboxPath::parse(&entry.path).map_err(|_| ApiError::invalid_path())?,
         revision: Uuid::parse_str(&entry.revision).map_err(|_| ApiError::invalid_request())?,
     })
 }

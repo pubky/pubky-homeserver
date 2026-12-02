@@ -13,6 +13,7 @@ pub mod constants;
 pub mod crypto;
 pub mod encryption_keys;
 pub mod events;
+pub mod inbox;
 mod keys;
 pub mod namespaces;
 pub mod recovery_file;

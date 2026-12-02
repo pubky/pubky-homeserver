@@ -10,7 +10,7 @@ use super::{
     capacity::PendingCounts,
     notifier::PING_CHANNEL,
     types::{
-        AcceptedPing, Acknowledgment, PendingPing, PingCursor, PingPath, PingPayload,
+        AcceptedPing, Acknowledgment, InboxPath, PendingPing, PingCursor, PingPayload,
         PingSelection, PingSubmission,
     },
 };
@@ -53,7 +53,7 @@ pub(crate) async fn lock_pending_ping_to_replace(
     )
     .bind(ping.sender.z32())
     .bind(ping.recipient.z32())
-    .bind(ping.path.as_str())
+    .bind(ping.inbox.as_str())
     .fetch_optional(transaction)
     .await?;
     Ok(pending_ping.is_some())
@@ -77,7 +77,7 @@ pub(crate) async fn inbox_is_open(
            FOR KEY SHARE OF entries"#,
     )
     .bind(ping.recipient.z32())
-    .bind(ping.path.as_str())
+    .bind(ping.inbox.as_str())
     .fetch_optional(transaction)
     .await?;
     Ok(disabled == Some(false))
@@ -117,7 +117,7 @@ pub(crate) async fn count_pending_pings(
     .bind(ping.recipient.z32())
     .bind(ping.sender_origin.network.as_bytes().as_slice())
     .bind(ping.sender_origin.site.as_bytes().as_slice())
-    .bind(ping.path.as_str())
+    .bind(ping.inbox.as_str())
     .fetch_one(transaction)
     .await
 }
@@ -139,7 +139,7 @@ pub(crate) struct InboxOriginSpread {
 pub(crate) async fn inbox_origin_spread(
     transaction: &mut PgConnection,
     recipient: &PublicKey,
-    path: &PingPath,
+    inbox: &InboxPath,
 ) -> Result<InboxOriginSpread, sqlx::Error> {
     sqlx::query_as(
         "SELECT count(*) AS origins,
@@ -153,7 +153,7 @@ pub(crate) async fn inbox_origin_spread(
          ) AS per_origin",
     )
     .bind(recipient.z32())
-    .bind(path.as_str())
+    .bind(inbox.as_str())
     .fetch_one(transaction)
     .await
 }
@@ -206,7 +206,7 @@ pub(crate) async fn create_or_replace_ping(
     )
     .bind(ping.sender.z32())
     .bind(ping.recipient.z32())
-    .bind(ping.path.as_str())
+    .bind(ping.inbox.as_str())
     .bind(Uuid::new_v4())
     .bind(ping.payload.as_ref().map(PingPayload::as_str))
     .bind(f64::from(ping.ttl_seconds))
@@ -260,7 +260,7 @@ pub(crate) async fn fetch_pending_pings(
     .bind(recipient.z32())
     .bind(&scope.directory_patterns)
     .bind(&scope.files)
-    .bind(selection.inbox.as_ref().map(PingPath::as_str))
+    .bind(selection.inbox.as_ref().map(InboxPath::as_str))
     .bind(selection.after.map(PingCursor::received_at))
     .bind(i64::from(selection.limit))
     .fetch_all(db)
@@ -281,7 +281,7 @@ pub(crate) async fn delete_acknowledged_pings(
     let senders: Vec<String> = acknowledgments.iter().map(|ack| ack.sender.z32()).collect();
     let paths: Vec<&str> = acknowledgments
         .iter()
-        .map(|ack| ack.path.as_str())
+        .map(|ack| ack.inbox.as_str())
         .collect();
     let revisions: Vec<Uuid> = acknowledgments.iter().map(|ack| ack.revision).collect();
 
@@ -317,8 +317,8 @@ mod tests {
         Keypair::random().public_key()
     }
 
-    fn inbox() -> PingPath {
-        PingPath::parse("/pub/test.app/.inbox").unwrap()
+    fn inbox() -> InboxPath {
+        InboxPath::parse("/pub/test.app/.inbox").unwrap()
     }
 
     async fn store_ping_from(db: &PgPool, recipient: &PublicKey, client_ip: &str) {
@@ -326,7 +326,7 @@ mod tests {
             sender: random_identity(),
             sender_origin: IpHashPepper::new([7; 32]).hash_client_ip(client_ip.parse().unwrap()),
             recipient: recipient.clone(),
-            path: inbox(),
+            inbox: inbox(),
             payload: Some(PingPayload::new("x".to_owned()).unwrap()),
             ttl_seconds: 3600,
         };
@@ -439,7 +439,7 @@ mod tests {
             sender_origin: IpHashPepper::new([7; 32])
                 .hash_client_ip("203.0.113.7".parse().unwrap()),
             recipient: recipient.clone(),
-            path: inbox(),
+            inbox: inbox(),
             payload: None,
             ttl_seconds: 3600,
         };
@@ -483,7 +483,7 @@ mod tests {
             sender_origin: IpHashPepper::new([7; 32])
                 .hash_client_ip("203.0.113.7".parse().unwrap()),
             recipient: recipient.clone(),
-            path: inbox(),
+            inbox: inbox(),
             payload: Some(PingPayload::new(payload.to_owned()).unwrap()),
             ttl_seconds: 3600,
         };
@@ -527,5 +527,62 @@ mod tests {
             .unwrap();
         let payloads: Vec<_> = newer.iter().map(|ping| ping.payload.as_deref()).collect();
         assert_eq!(payloads, [Some("committed second")]);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn an_acknowledgment_waits_for_a_replacing_send_and_then_finds_the_new_revision() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let recipient = random_identity();
+        let ping = PingSubmission {
+            sender: random_identity(),
+            sender_origin: IpHashPepper::new([7; 32])
+                .hash_client_ip("203.0.113.7".parse().unwrap()),
+            recipient: recipient.clone(),
+            inbox: inbox(),
+            payload: None,
+            ttl_seconds: 3600,
+        };
+        let mut first_send = db.begin().await.unwrap();
+        create_or_replace_ping(&mut first_send, &ping)
+            .await
+            .unwrap();
+        first_send.commit().await.unwrap();
+        let received_revision: Uuid = sqlx::query_scalar("SELECT revision FROM inbox_pings")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+
+        let mut replacing_send = db.begin().await.unwrap();
+        assert!(lock_pending_ping_to_replace(&mut replacing_send, &ping)
+            .await
+            .unwrap());
+        let acknowledgment = tokio::spawn({
+            let db = db.clone();
+            let acknowledged = Acknowledgment {
+                sender: ping.sender.clone(),
+                inbox: inbox(),
+                revision: received_revision,
+            };
+            async move { delete_acknowledged_pings(&db, &recipient, &[&acknowledged]).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !acknowledgment.is_finished(),
+            "the acknowledgment waits for the send"
+        );
+        create_or_replace_ping(&mut replacing_send, &ping)
+            .await
+            .unwrap();
+        replacing_send.commit().await.unwrap();
+
+        // The ping the replacement counted on was still there, and the
+        // acknowledgment of the replaced revision removes nothing.
+        assert_eq!(acknowledgment.await.unwrap().unwrap(), 0);
+        let pending_revision: Uuid = sqlx::query_scalar("SELECT revision FROM inbox_pings")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_ne!(pending_revision, received_revision);
     }
 }

@@ -3,6 +3,7 @@
 use pubky_common::{
     capabilities::{Action, Capabilities},
     crypto::PublicKey,
+    inbox::INBOX_MARKER_FILE_NAME,
     StoragePath,
 };
 use time::OffsetDateTime;
@@ -15,34 +16,36 @@ use crate::{
     persistence::sql::like_pattern::starts_with_pattern,
 };
 
-/// The inbox a ping goes to: the path of a `.inbox` marker file under `/pub/`
+/// An inbox of a recipient: the path of a `.inbox` marker file under `/pub/`
 /// or `/priv/` of at most [`PATH_MAX_BYTES`] bytes, for example
 /// `/pub/example.com/.inbox`.
 ///
 /// The recipient's app opens an inbox by writing the marker file. The path
-/// scopes the ping like that file: sending needs write capability on it,
-/// fetching read capability, and acknowledging write capability. Each
-/// `(sender, recipient, path)` holds at most one pending ping, so a newer ping
-/// to the same inbox replaces it. Only canonical paths are accepted, so equal
-/// paths are equal strings.
+/// scopes the inbox's pings like that file: sending needs write capability on
+/// it, fetching read capability, and acknowledging write capability. Each
+/// `(sender, recipient, inbox)` holds at most one pending ping, so a newer
+/// ping to the same inbox replaces it. Only canonical paths are accepted, so
+/// equal inboxes are equal strings.
+///
+/// The database's triggers that delete a closed inbox's pings match the same
+/// file name; see the migration `m20261201_create_inbox`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PingPath(StoragePath);
-
-/// The end of every inbox path: a file named `.inbox` in some directory.
-const INBOX_MARKER_SUFFIX: &str = "/.inbox";
+pub(crate) struct InboxPath(StoragePath);
 
 #[derive(Debug, thiserror::Error)]
-#[error("invalid ping path")]
-pub(crate) struct InvalidPingPath;
+#[error("not the path of an inbox")]
+pub(crate) struct InvalidInboxPath;
 
-impl PingPath {
-    pub(crate) fn parse(value: &str) -> Result<Self, InvalidPingPath> {
-        let path = StoragePath::new(value).map_err(|_| InvalidPingPath)?;
+impl InboxPath {
+    pub(crate) fn parse(value: &str) -> Result<Self, InvalidInboxPath> {
+        let path = StoragePath::new(value).map_err(|_| InvalidInboxPath)?;
         let is_under_a_storage_root =
             value.starts_with(PUBLIC_ROOT) || value.starts_with(PRIVATE_ROOT);
-        let is_a_marker_file = value.ends_with(INBOX_MARKER_SUFFIX);
+        let is_a_marker_file = value
+            .strip_suffix(INBOX_MARKER_FILE_NAME)
+            .is_some_and(|directory| directory.ends_with('/'));
         if !is_under_a_storage_root || !is_a_marker_file || value.len() > PATH_MAX_BYTES {
-            return Err(InvalidPingPath);
+            return Err(InvalidInboxPath);
         }
         Ok(Self(path))
     }
@@ -103,7 +106,7 @@ pub(crate) struct PingSelection {
     /// The paths the session may read.
     pub scope: PathScope,
     /// Only the pings in this inbox, if set.
-    pub inbox: Option<PingPath>,
+    pub inbox: Option<InboxPath>,
     /// Only the pings received after this position, if set.
     pub after: Option<PingCursor>,
     /// At most this many pings.
@@ -182,14 +185,15 @@ impl PingPayload {
     }
 }
 
-/// A validated ping to create or replace. The sender comes from the session.
+/// A validated ping to create or replace. The sender is whoever signed the
+/// grant of its proof.
 pub(crate) struct PingSubmission {
     pub sender: PublicKey,
     /// The client IP the send comes from. A new ping counts against its
     /// limits; a replacement keeps the origin of the ping it replaces.
     pub sender_origin: ClientIpHashes,
     pub recipient: PublicKey,
-    pub path: PingPath,
+    pub inbox: InboxPath,
     pub payload: Option<PingPayload>,
     pub ttl_seconds: u32,
 }
@@ -214,7 +218,9 @@ pub(crate) struct AcceptedPing {
 pub(crate) struct PendingPing {
     #[sqlx(rename = "sender_pubky")]
     pub sender: String,
-    pub path: String,
+    /// The path of the inbox's `.inbox` file.
+    #[sqlx(rename = "path")]
+    pub inbox: String,
     pub revision: Uuid,
     pub received_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
@@ -224,7 +230,7 @@ pub(crate) struct PendingPing {
 /// Identifies one version of a ping the recipient has taken responsibility for.
 pub(crate) struct Acknowledgment {
     pub sender: PublicKey,
-    pub path: PingPath,
+    pub inbox: InboxPath,
     pub revision: Uuid,
 }
 
@@ -240,10 +246,10 @@ mod tests {
             "/pub/é/a b/.inbox",
             "/pub/.inbox",
         ] {
-            assert!(PingPath::parse(path).is_ok(), "{path:?}");
+            assert!(InboxPath::parse(path).is_ok(), "{path:?}");
         }
         let longest = format!("/pub/{}/.inbox", "k".repeat(PATH_MAX_BYTES - 12));
-        assert!(PingPath::parse(&longest).is_ok());
+        assert!(InboxPath::parse(&longest).is_ok());
     }
 
     #[test]
@@ -263,7 +269,7 @@ mod tests {
             "/.inbox",
             &too_long,
         ] {
-            assert!(PingPath::parse(path).is_err(), "{path:?}");
+            assert!(InboxPath::parse(path).is_err(), "{path:?}");
         }
     }
 

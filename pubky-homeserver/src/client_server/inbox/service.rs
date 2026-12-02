@@ -7,6 +7,7 @@ use pubky_common::{
     auth::{custom_pop::CustomPop, jws::GrantId},
     capabilities::{Action, Capabilities},
     crypto::PublicKey,
+    inbox::SignedPing,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -21,38 +22,22 @@ use super::{
     limits::RECHECK_INTERVAL,
     long_polls::LongPoll,
     metrics::InboxMetrics,
-    ping_proof::verify_signed_ping,
+    ping_proof::verify_ping_proof,
     rate_limit::RateLimited,
     repository,
     send_rate::AdmittedSend,
     types::{
-        AcceptedPing, Acknowledgment, PathScope, PendingPing, PingCursor, PingPath, PingPayload,
+        AcceptedPing, Acknowledgment, InboxPath, PathScope, PendingPing, PingCursor, PingPayload,
         PingSelection, PingSubmission, SendOutcome,
     },
     Inbox,
 };
 
-/// The `ping` object of a ping proof's signed data. There is no `sender`
-/// field: unknown fields are rejected.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignedPingFields {
-    /// The inbox the ping goes to: the path of its `.inbox` file.
-    path: String,
-    recipient: String,
-    /// Opaque string in an encoding the application chooses. Optional: the
-    /// path alone can say what's new.
-    payload: Option<String>,
-    /// Seconds until the ping expires. Defaults to the configured default TTL
-    /// and is capped at the configured maximum.
-    ttl_seconds: Option<i64>,
-}
-
 /// Which of a recipient's pending pings a fetch asks for.
 #[derive(Debug)]
 pub(crate) struct ReceiveQuery {
     /// Only the pings in this inbox, if set.
-    pub inbox: Option<PingPath>,
+    pub inbox: Option<InboxPath>,
     /// Only the pings received after this position, if set.
     pub after: Option<PingCursor>,
     /// At most this many pings.
@@ -108,16 +93,16 @@ impl Inbox {
         send: AdmittedSend,
         credentials: &CustomPop,
     ) -> Result<AcceptedPing, SendError> {
-        let signed = verify_signed_ping(credentials, &self.homeserver)?;
-        let ping = self.validate_ping(signed.ping, signed.sender, send.origin().clone())?;
+        let verified = verify_ping_proof(credentials, &self.homeserver)?;
+        let ping = self.validate_ping(verified.ping, verified.sender, send.origin().clone())?;
 
         send.charge_to(&ping.sender, std::time::Instant::now())?;
 
-        if !signed
+        if !verified
             .sender_capabilities
-            .permits(ping.path.as_storage_path(), Action::Write)
+            .permits(ping.inbox.as_storage_path(), Action::Write)
         {
-            return Err(SendError::PathNotPermitted);
+            return Err(SendError::InboxNotPermitted);
         }
 
         let _turn = self
@@ -141,21 +126,21 @@ impl Inbox {
         sender: PublicKey,
         sender_origin: ClientIpHashes,
     ) -> Result<PingSubmission, InvalidPing> {
-        let fields =
-            SignedPingFields::deserialize(signed_ping).map_err(|_| InvalidPing::Malformed)?;
-        let path = PingPath::parse(&fields.path).map_err(|_| InvalidPing::Path)?;
+        let signed_ping =
+            SignedPing::deserialize(signed_ping).map_err(|_| InvalidPing::Malformed)?;
+        let inbox = InboxPath::parse(&signed_ping.path).map_err(|_| InvalidPing::Path)?;
         let recipient =
-            PublicKey::try_from_z32(&fields.recipient).map_err(|_| InvalidPing::Recipient)?;
-        let payload = fields.payload.map(PingPayload::new).transpose()?;
+            PublicKey::try_from_z32(&signed_ping.recipient).map_err(|_| InvalidPing::Recipient)?;
+        let payload = signed_ping.payload.map(PingPayload::new).transpose()?;
         let ttl_seconds = self
             .ttl_policy
-            .resolve(fields.ttl_seconds)
+            .resolve(signed_ping.ttl_seconds)
             .map_err(|_| InvalidPing::Ttl)?;
         Ok(PingSubmission {
             sender,
             sender_origin,
             recipient,
-            path,
+            inbox,
             payload,
             ttl_seconds,
         })
@@ -254,7 +239,7 @@ impl Inbox {
     ) -> Result<(), sqlx::Error> {
         let permitted: Vec<&Acknowledgment> = acknowledgments
             .iter()
-            .filter(|ack| capabilities.permits(ack.path.as_storage_path(), Action::Write))
+            .filter(|ack| capabilities.permits(ack.inbox.as_storage_path(), Action::Write))
             .collect();
         let removed = if permitted.is_empty() {
             0
@@ -327,7 +312,7 @@ async fn measure_full_inbox(
     ping: &PingSubmission,
     metrics: &InboxMetrics,
 ) {
-    match repository::inbox_origin_spread(transaction, &ping.recipient, &ping.path).await {
+    match repository::inbox_origin_spread(transaction, &ping.recipient, &ping.inbox).await {
         Ok(spread) => metrics.record_full_inbox(
             spread.origins,
             spread.largest_origin_pings,

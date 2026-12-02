@@ -19,7 +19,7 @@ pub(crate) enum SendError {
     RateLimited(#[from] SendRateRejection),
     /// The sender's capabilities don't allow writing to the ping's path.
     #[error("the sender may not send pings to this path")]
-    PathNotPermitted,
+    InboxNotPermitted,
     /// The recipient isn't a user of this homeserver, is disabled, or has no
     /// inbox at the ping's path.
     #[error("this homeserver has no inbox at this path for the recipient")]

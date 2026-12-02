@@ -268,7 +268,7 @@ impl From<SendError> for ApiError {
             SendError::RateLimited(SendRateRejection::Origin(limited)) => {
                 Self::ip_rate_limited(limited.retry_after)
             }
-            SendError::PathNotPermitted => Self::path_not_permitted(),
+            SendError::InboxNotPermitted => Self::path_not_permitted(),
             SendError::NoInbox => Self::inbox_not_found(),
             SendError::CapacityExceeded(limit) => match limit {
                 CapacityExceeded::Sender => Self::sender_limit(),

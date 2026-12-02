@@ -7,8 +7,8 @@
 //! signed the grant and the proof. This module adds the checks the verifier
 //! leaves to applications: credential size, purpose, audience, and freshness.
 //!
-//! `pubky-custom-pop-v1` is a general-purpose proof type, so the signed data
-//! says what the proof is for:
+//! `pubky-custom-pop-v1` is a general-purpose proof type, so the signed data,
+//! a [`PingProofData`], says what the proof is for:
 //!
 //! ```json
 //! { "type": "pubky-inbox-ping-v1", "audience": "<homeserver>", "ping": { .. } }
@@ -31,6 +31,7 @@
 
 use std::time::Duration;
 
+use pubky_common::inbox::{PingProofData, PING_PROOF_TYPE};
 use pubky_common::{
     auth::custom_pop::{verify_custom_grant_pop, CustomPop, CustomPopVerificationError},
     capabilities::Capabilities,
@@ -43,17 +44,16 @@ use super::limits::{
     GRANT_JWS_MAX_BYTES, MAX_FUTURE_CLOCK_SKEW_SECONDS, MAX_PROOF_AGE_SECONDS, PROOF_JWS_MAX_BYTES,
 };
 
-pub(crate) const PING_PROOF_TYPE: &str = "pubky-inbox-ping-v1";
-
 /// A ping whose signatures, purpose, audience, and freshness are verified.
 /// The ping itself isn't validated yet.
-pub(crate) struct SignedPing {
+pub(crate) struct VerifiedPing {
     /// The identity that signed the grant.
     pub sender: PublicKey,
     /// The grant's capabilities. A send needs write capability on the ping's
     /// path.
     pub sender_capabilities: Capabilities,
-    /// The `ping` object of the signed data.
+    /// The `ping` object of the signed data: a
+    /// [`SignedPing`](pubky_common::inbox::SignedPing), if it's valid.
     pub ping: Value,
 }
 
@@ -71,24 +71,15 @@ pub(crate) enum PingProofError {
     InvalidHostClock,
 }
 
-/// The data a ping proof signs.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PingProofData {
-    r#type: String,
-    audience: String,
-    ping: Value,
-}
-
 /// Verifies that `credentials` are a fresh ping proof for `homeserver`, and
 /// returns the ping with the identity and capabilities of its sender.
 ///
 /// The type and audience compare byte for byte: no trimming, case folding, or
 /// `pubky` prefix.
-pub(crate) fn verify_signed_ping(
+pub(crate) fn verify_ping_proof(
     credentials: &CustomPop,
     homeserver: &PublicKey,
-) -> Result<SignedPing, PingProofError> {
+) -> Result<VerifiedPing, PingProofError> {
     // The verifier only bounds the JWS header, so limit the whole strings first.
     if credentials.grant.len() > GRANT_JWS_MAX_BYTES || credentials.pop.len() > PROOF_JWS_MAX_BYTES
     {
@@ -117,7 +108,7 @@ pub(crate) fn verify_signed_ping(
         return Err(PingProofError::Invalid);
     }
 
-    Ok(SignedPing {
+    Ok(VerifiedPing {
         sender: verified.identity().clone(),
         sender_capabilities: Capabilities::from(verified.grant_claims().caps.clone()),
         ping: data.ping,
