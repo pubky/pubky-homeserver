@@ -4,9 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::client_server::inbox::pings::limits::{
-    SENDS_PER_IDENTITY_PER_MINUTE, SEND_BURST_PER_IDENTITY,
-};
+use crate::client_server::inbox::limits::{SENDS_PER_SENDER_PER_MINUTE, SEND_BURST_PER_SENDER};
 
 /// Shortest TTL an operator can configure, as default or maximum.
 const MIN_TTL_SECONDS: u32 = 60 * 60;
@@ -120,19 +118,19 @@ impl InboxToml {
             "max_pending_per_origin_ip_per_inbox must be at least 1",
         )?;
 
-        // Lower values would hold one identity below its own fixed limit.
+        // Lower values would hold one sender below its own fixed limit.
         require(
-            self.sends_per_origin_ip_per_minute >= SENDS_PER_IDENTITY_PER_MINUTE,
+            self.sends_per_origin_ip_per_minute >= SENDS_PER_SENDER_PER_MINUTE,
             format!(
                 "sends_per_origin_ip_per_minute must be at least \
-                 {SENDS_PER_IDENTITY_PER_MINUTE}, the rate of one identity"
+                 {SENDS_PER_SENDER_PER_MINUTE}, the rate of one sender"
             ),
         )?;
         require(
-            self.send_burst_per_origin_ip >= SEND_BURST_PER_IDENTITY,
+            self.send_burst_per_origin_ip >= SEND_BURST_PER_SENDER,
             format!(
-                "send_burst_per_origin_ip must be at least {SEND_BURST_PER_IDENTITY}, \
-                 the burst of one identity"
+                "send_burst_per_origin_ip must be at least {SEND_BURST_PER_SENDER}, \
+                 the burst of one sender"
             ),
         )?;
         // A larger burst would hand out more than a minute's sends at once.

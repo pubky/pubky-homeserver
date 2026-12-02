@@ -10,7 +10,7 @@ use sqlx::PgPool;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
-use crate::client_server::inbox::metrics::{CleanupJob, InboxMetrics};
+use super::metrics::InboxMetrics;
 
 /// Fetches hide expired pings and limits don't count them, so cleanup only
 /// reclaims storage and doesn't need to run often.
@@ -48,7 +48,7 @@ async fn clean_up(db: &PgPool, metrics: &InboxMetrics) {
         }
         Err(error) => {
             tracing::warn!(%error, "inbox ping cleanup failed");
-            metrics.record_cleanup_failure(CleanupJob::Pings);
+            metrics.record_cleanup_failure();
         }
     }
 }
@@ -126,9 +126,6 @@ mod tests {
 
         clean_up(&db, &metrics.inbox).await;
 
-        assert_eq!(
-            metrics.sample(r#"inbox_cleanup_failures_total{task="pings""#),
-            1.0
-        );
+        assert_eq!(metrics.sample("inbox_cleanup_failures_total"), 1.0);
     }
 }

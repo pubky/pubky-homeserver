@@ -74,18 +74,23 @@ pub(crate) const MIN_WAIT_BEFORE_ENDING: Duration = RECHECK_INTERVAL;
 /// Each send takes milliseconds, so a full queue still drains quickly.
 pub(crate) const SEND_QUEUE_MAX_LENGTH: usize = 32;
 
+/// How long a send waits in memory for its turn before it gives up with
+/// `503 storage_unavailable`. Waiting longer means the database is too slow to
+/// keep up, and piling up more requests wouldn't help.
+pub(crate) const SEND_TURN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// `Retry-After` of a send rejected because its queue is full.
 pub(crate) const SEND_QUEUE_RETRY_AFTER: Duration = Duration::from_secs(1);
 
-/// Sends one identity can make per minute, on average. Replacements count:
+/// Sends one sender can make per minute, on average. Replacements count:
 /// they cost a database write and a notification like any send.
-pub(crate) const SENDS_PER_IDENTITY_PER_MINUTE: u32 = 30;
+pub(crate) const SENDS_PER_SENDER_PER_MINUTE: u32 = 30;
 
-/// Sends one identity can make at once.
-pub(crate) const SEND_BURST_PER_IDENTITY: u32 = 10;
+/// Sends one sender can make at once.
+pub(crate) const SEND_BURST_PER_SENDER: u32 = 10;
 
-/// Identities whose send rate is tracked at once, about 100 bytes each. Beyond
-/// it, identities that aren't tracked yet must wait until tracked ones have
+/// Senders whose send rate is tracked at once, about 100 bytes each. Beyond
+/// it, senders that aren't tracked yet must wait until tracked ones have
 /// sent nothing for a while.
 pub(crate) const MAX_TRACKED_SENDERS: usize = 1_000_000;
 

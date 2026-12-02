@@ -1,0 +1,67 @@
+//! Why the inbox's use cases fail.
+
+use super::{
+    capacity::CapacityExceeded, long_polls::TooManyLongPolls, ping_proof::PingProofError,
+    send_queue::NoSendTurn, send_rate::SendRateRejection, types::InvalidPingPayload,
+};
+
+/// Why a send wasn't stored.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SendError {
+    /// The send's credentials don't authenticate it.
+    #[error(transparent)]
+    Proof(#[from] PingProofError),
+    /// The proof is valid, but the ping it signs isn't.
+    #[error(transparent)]
+    InvalidPing(#[from] InvalidPing),
+    /// The sender or its client IP sends too often.
+    #[error(transparent)]
+    RateLimited(#[from] SendRateRejection),
+    /// The sender's capabilities don't allow writing to the ping's path.
+    #[error("the sender may not send pings to this path")]
+    PathNotPermitted,
+    /// The recipient isn't a user of this homeserver, is disabled, or has no
+    /// inbox at the ping's path.
+    #[error("this homeserver has no inbox at this path for the recipient")]
+    NoInbox,
+    /// Creating the ping would exceed a pending-ping limit.
+    #[error(transparent)]
+    CapacityExceeded(#[from] CapacityExceeded),
+    /// The send didn't get its turn: its queue was full, or it waited too
+    /// long.
+    #[error(transparent)]
+    NoTurn(#[from] NoSendTurn),
+    #[error(transparent)]
+    Storage(#[from] sqlx::Error),
+}
+
+/// What is wrong with a signed ping.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InvalidPing {
+    /// A field is missing, unknown, or of the wrong type.
+    #[error("the ping is malformed")]
+    Malformed,
+    #[error("the path isn't the path of an inbox")]
+    Path,
+    #[error("the recipient isn't a public key")]
+    Recipient,
+    #[error(transparent)]
+    Payload(#[from] InvalidPingPayload),
+    #[error("the TTL must be at least one second")]
+    Ttl,
+}
+
+/// Why a fetch returned no pings.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReceiveError {
+    /// The fetch asks for one inbox, and the session's capabilities don't
+    /// allow reading it.
+    #[error("the session may not read this inbox")]
+    InboxNotPermitted,
+    /// The grant or the recipient has the maximum number of waiting long
+    /// polls, and none can be ended yet.
+    #[error("too many long polls are waiting for the same grant or recipient")]
+    TooManyLongPolls(TooManyLongPolls),
+    #[error(transparent)]
+    Storage(#[from] sqlx::Error),
+}

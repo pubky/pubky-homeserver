@@ -5,6 +5,7 @@ use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::advisory_lock::AdvisoryLock;
 use super::{
     capacity::PendingCounts,
     notifier::PING_CHANNEL,
@@ -13,7 +14,6 @@ use super::{
         PingSelection, PingSubmission,
     },
 };
-use crate::client_server::inbox::advisory_lock::AdvisoryLock;
 
 /// Takes the capacity locks of the ping's sender and then its recipient, so
 /// that concurrent sends that share either can't exceed its limits together.
@@ -35,22 +35,28 @@ pub(crate) async fn lock_capacity(
 
 /// Whether the submission's path holds an unexpired ping that it would
 /// replace. An expired ping at the path doesn't count.
-pub(crate) async fn path_has_pending_ping(
+///
+/// Locks that ping's row until the transaction ends, so it's still there
+/// when the submission replaces it: an acknowledgment or the cleanup that
+/// would delete it waits, and then finds the new revision and expiry
+/// instead. A replacement skips the capacity checks, so it must never turn
+/// into the creation of a ping.
+pub(crate) async fn lock_pending_ping_to_replace(
     transaction: &mut PgConnection,
     ping: &PingSubmission,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM inbox_pings
-             WHERE sender_pubky = $1 AND recipient_pubky = $2 AND path = $3
-               AND expires_at > now()
-         )",
+    let pending_ping: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM inbox_pings
+         WHERE sender_pubky = $1 AND recipient_pubky = $2 AND path = $3
+           AND expires_at > now()
+         FOR UPDATE",
     )
     .bind(ping.sender.z32())
     .bind(ping.recipient.z32())
     .bind(ping.path.as_str())
-    .fetch_one(transaction)
-    .await
+    .fetch_optional(transaction)
+    .await?;
+    Ok(pending_ping.is_some())
 }
 
 /// Whether the recipient's inbox at `ping`'s path is open: a user of this
@@ -94,7 +100,7 @@ pub(crate) async fn count_pending_pings(
 ) -> Result<PendingCounts, sqlx::Error> {
     // An origin network lies within its origin site, so the site's rows
     // include every row of the network.
-    let row: PendingCountsRow = sqlx::query_as(
+    sqlx::query_as(
         "SELECT
              count(*) FILTER (WHERE sender_pubky = $1) AS sender,
              count(*) FILTER (WHERE origin_network_hash = $3) AS origin_network,
@@ -113,27 +119,7 @@ pub(crate) async fn count_pending_pings(
     .bind(ping.sender_origin.site.as_bytes().as_slice())
     .bind(ping.path.as_str())
     .fetch_one(transaction)
-    .await?;
-    let to_count = |count: i64| u64::try_from(count).expect("a row count is never negative");
-    Ok(PendingCounts {
-        sender: to_count(row.sender),
-        origin_network: to_count(row.origin_network),
-        origin_site: to_count(row.origin_site),
-        recipient: to_count(row.recipient),
-        inbox: to_count(row.inbox),
-        origin_site_in_inbox: to_count(row.origin_site_in_inbox),
-    })
-}
-
-/// The counts as [`count_pending_pings`] reads them.
-#[derive(sqlx::FromRow)]
-struct PendingCountsRow {
-    sender: i64,
-    origin_network: i64,
-    origin_site: i64,
-    recipient: i64,
-    inbox: i64,
-    origin_site_in_inbox: i64,
+    .await
 }
 
 /// How an inbox's unexpired pending pings spread across the origin sites
@@ -197,10 +183,9 @@ pub(crate) async fn inbox_origin_spread(
 pub(crate) async fn create_or_replace_ping(
     transaction: &mut PgConnection,
     ping: &PingSubmission,
-) -> Result<StoredPing, sqlx::Error> {
-    let (accepted_at, expires_at, inserted_row): (OffsetDateTime, OffsetDateTime, bool) =
-        sqlx::query_as(
-            "INSERT INTO inbox_pings (sender_pubky, recipient_pubky, path, revision,
+) -> Result<AcceptedPing, sqlx::Error> {
+    let (accepted_at, expires_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "INSERT INTO inbox_pings (sender_pubky, recipient_pubky, path, revision,
                             payload, received_at, expires_at,
                             origin_network_hash, origin_site_hash)
          SELECT $1, $2, $3, $4, $5, clock.now, clock.now + make_interval(secs => $6), $7, $8
@@ -217,34 +202,23 @@ pub(crate) async fn create_or_replace_ping(
              origin_site_hash = CASE WHEN inbox_pings.expires_at > now()
                                      THEN inbox_pings.origin_site_hash
                                      ELSE EXCLUDED.origin_site_hash END
-         RETURNING received_at, expires_at, xmax = 0 AS inserted_row",
-        )
-        .bind(ping.sender.z32())
-        .bind(ping.recipient.z32())
-        .bind(ping.path.as_str())
-        .bind(Uuid::new_v4())
-        .bind(ping.payload.as_ref().map(PingPayload::as_str))
-        .bind(f64::from(ping.ttl_seconds))
-        .bind(ping.sender_origin.network.as_bytes().as_slice())
-        .bind(ping.sender_origin.site.as_bytes().as_slice())
-        .fetch_one(transaction)
-        .await?;
+         RETURNING received_at, expires_at",
+    )
+    .bind(ping.sender.z32())
+    .bind(ping.recipient.z32())
+    .bind(ping.path.as_str())
+    .bind(Uuid::new_v4())
+    .bind(ping.payload.as_ref().map(PingPayload::as_str))
+    .bind(f64::from(ping.ttl_seconds))
+    .bind(ping.sender_origin.network.as_bytes().as_slice())
+    .bind(ping.sender_origin.site.as_bytes().as_slice())
+    .fetch_one(transaction)
+    .await?;
 
-    Ok(StoredPing {
-        accepted: AcceptedPing {
-            accepted_at,
-            expires_at,
-        },
-        inserted_row,
+    Ok(AcceptedPing {
+        accepted_at,
+        expires_at,
     })
-}
-
-/// What [`create_or_replace_ping`] did.
-pub(crate) struct StoredPing {
-    pub accepted: AcceptedPing,
-    /// Whether the path had no row, expired or pending, so the ping got a new
-    /// one.
-    pub inserted_row: bool,
 }
 
 /// Queues a wake-up for the recipient's waiting fetches. PostgreSQL delivers
@@ -337,7 +311,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::client_server::inbox::{client_ip_hash::IpHashPepper, pings::types::PathScope};
+    use crate::client_server::inbox::{client_ip_hash::IpHashPepper, types::PathScope};
 
     fn random_identity() -> PublicKey {
         Keypair::random().public_key()

@@ -11,21 +11,15 @@
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    client_server::inbox::{
-        approximate_capacity::ApproximateCapacity, client_ip_hash::SITE_ALLOWANCE_MULTIPLIER,
-    },
-    InboxToml,
-};
-
-const COUNT_PENDING_PINGS: &str = "SELECT count(*) FROM inbox_pings WHERE expires_at > now()";
+use super::{client_ip_hash::SITE_ALLOWANCE_MULTIPLIER, pending_ping_total::PendingPingTotal};
+use crate::InboxToml;
 
 /// The configured limits on pending pings. Cloning is cheap.
 #[derive(Clone)]
 pub(crate) struct PingCapacity {
     limits: PendingPingLimits,
     /// The homeserver-wide limit, checked approximately.
-    total: ApproximateCapacity,
+    total: PendingPingTotal,
 }
 
 /// The exact limits, checked against [`PendingCounts`] under the sender's and
@@ -45,22 +39,30 @@ struct PendingPingLimits {
 }
 
 /// The unexpired pending pings a new ping from a sender to an inbox would add
-/// to.
-#[derive(Debug)]
+/// to, as
+/// [`count_pending_pings`](super::repository::count_pending_pings) reads
+/// them.
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct PendingCounts {
     /// From the sender to anyone.
+    #[sqlx(try_from = "i64")]
     pub sender: u64,
     /// Sent from the origin network of this send.
+    #[sqlx(try_from = "i64")]
     pub origin_network: u64,
     /// Sent from the origin site of this send.
+    #[sqlx(try_from = "i64")]
     pub origin_site: u64,
     /// In all of the recipient's inboxes.
+    #[sqlx(try_from = "i64")]
     pub recipient: u64,
     /// In the inbox the ping goes to.
+    #[sqlx(try_from = "i64")]
     pub inbox: u64,
     /// Sent from the origin site of this send to the inbox. The site contains
     /// the origin network, and both share one allowance per inbox, so counting
     /// the site covers the network too.
+    #[sqlx(try_from = "i64")]
     pub origin_site_in_inbox: u64,
 }
 
@@ -94,9 +96,7 @@ impl PingCapacity {
         config: &InboxToml,
         shutdown: CancellationToken,
     ) -> Result<Self, sqlx::Error> {
-        let total =
-            ApproximateCapacity::start(db, COUNT_PENDING_PINGS, config.max_pending_total, shutdown)
-                .await?;
+        let total = PendingPingTotal::start(db, config.max_pending_total, shutdown).await?;
         Ok(Self {
             limits: PendingPingLimits {
                 per_sender: config.max_pending_per_sender,
@@ -117,14 +117,14 @@ impl PingCapacity {
     /// Checks that a new ping fits, given the pending pings it would add to.
     /// Call it under the sender's and the recipient's capacity locks, so their
     /// counts can't change before the ping is created. The origin counts
-    /// aren't locked; see [`count_pending_pings`](super::ping_repository::count_pending_pings).
+    /// aren't locked; see [`count_pending_pings`](super::repository::count_pending_pings).
     ///
     /// A full service is reported before the exact limits.
     pub(crate) fn check_room_for_new_ping(
         &self,
         counts: &PendingCounts,
     ) -> Result<(), CapacityExceeded> {
-        if self.total.is_exhausted() {
+        if self.total.is_at_limit() {
             return Err(CapacityExceeded::Service);
         }
         self.limits.check_room_for_one_more(counts)
@@ -133,7 +133,7 @@ impl PingCapacity {
     /// The estimate of the service's pending pings that the service-wide
     /// limit is checked against.
     pub(crate) fn estimated_pending_pings(&self) -> u64 {
-        self.total.estimated_rows()
+        self.total.estimate()
     }
 
     /// The homeserver-wide limit on pending pings.
@@ -144,7 +144,7 @@ impl PingCapacity {
     /// Counts a committed new ping against the service-wide limit until its
     /// next refresh. Replacements aren't new pings.
     pub(crate) fn record_new_ping(&self) {
-        self.total.record_allocation();
+        self.total.record_new_ping();
     }
 }
 

@@ -9,7 +9,7 @@ use opentelemetry::{
     KeyValue,
 };
 
-use super::pings::PingCapacity;
+use super::{capacity::PingCapacity, types::SendOutcome};
 use crate::observability::Metrics;
 
 /// Bucket bounds of how long a full inbox's pings piled up: a minute, 10
@@ -30,34 +30,11 @@ const FULL_INBOX_COUNT_BUCKETS: [f64; 11] = [
     1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1_024.0,
 ];
 
-/// What became of an accepted send.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SendOutcome {
-    /// The path had no pending ping, so the send created one.
-    Created,
-    /// The send replaced the pending ping at its path.
-    Replaced,
-}
-
 impl SendOutcome {
     const fn label(self) -> &'static str {
         match self {
             Self::Created => "created",
             Self::Replaced => "replaced",
-        }
-    }
-}
-
-/// A cleanup job whose failures are counted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CleanupJob {
-    Pings,
-}
-
-impl CleanupJob {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Pings => "pings",
         }
     }
 }
@@ -145,7 +122,7 @@ impl InboxMetrics {
                 .build(),
             cleanup_failures: meter
                 .u64_counter("inbox_cleanup_failures")
-                .with_description("Failed cleanup runs, by task")
+                .with_description("Failed runs of the cleanup of expired pings")
                 .build(),
             ping_listener_errors: meter
                 .u64_counter("inbox_ping_listener_errors")
@@ -226,9 +203,8 @@ impl InboxMetrics {
         self.long_polls_waiting.add(-1, &[]);
     }
 
-    pub(crate) fn record_cleanup_failure(&self, job: CleanupJob) {
-        self.cleanup_failures
-            .add(1, &[KeyValue::new("task", job.label())]);
+    pub(crate) fn record_cleanup_failure(&self) {
+        self.cleanup_failures.add(1, &[]);
     }
 
     pub(crate) fn record_ping_listener_error(&self, error: ListenerError) {

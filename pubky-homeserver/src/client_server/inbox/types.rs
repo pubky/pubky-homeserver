@@ -194,6 +194,15 @@ pub(crate) struct PingSubmission {
     pub ttl_seconds: u32,
 }
 
+/// What an accepted send did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendOutcome {
+    /// The sender had no pending ping in the inbox, so the send created one.
+    Created,
+    /// The send replaced the sender's pending ping in the inbox.
+    Replaced,
+}
+
 /// The times the service reports back to the sender of an accepted ping.
 pub(crate) struct AcceptedPing {
     pub accepted_at: OffsetDateTime,

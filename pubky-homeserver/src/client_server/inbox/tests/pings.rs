@@ -7,7 +7,7 @@ use pubky_common::{capabilities::Capability, crypto::Keypair};
 use serde_json::{json, Value};
 
 use super::support::{inbox_path, ping, TestApp, TestRecipient, TestSender};
-use crate::client_server::inbox::pings::limits::MAX_LONG_POLLS_PER_GRANT;
+use crate::client_server::inbox::limits::MAX_LONG_POLLS_PER_GRANT;
 
 /// A new sender, and a new recipient signed in with an open inbox.
 async fn sender_and_recipient(app: &TestApp) -> (TestSender, TestRecipient) {

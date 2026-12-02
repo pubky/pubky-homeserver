@@ -1,4 +1,5 @@
-//! The inbox API's JSON error envelope.
+//! The inbox API's JSON error envelope, and which error each failure of a
+//! use case becomes.
 //!
 //! The inbox keeps its own envelope, `{"error": {"code", "message"}}`, instead
 //! of the homeserver's plain-text errors: clients branch on the codes, for
@@ -12,6 +13,16 @@ use axum::{
     Json,
 };
 use serde_json::json;
+
+use crate::client_server::inbox::{
+    capacity::CapacityExceeded,
+    error::{InvalidPing, ReceiveError, SendError},
+    limits::SEND_QUEUE_RETRY_AFTER,
+    ping_proof::PingProofError,
+    send_queue::NoSendTurn,
+    send_rate::SendRateRejection,
+    types::InvalidPingPayload,
+};
 
 /// The `Retry-After` of capacity errors. It's advisory: capacity frees up
 /// when recipients acknowledge pings or records expire, which the inbox
@@ -229,6 +240,68 @@ impl ApiError {
             "service_capacity_exceeded",
             "The service has reached its capacity.",
         )
+    }
+}
+
+impl From<SendError> for ApiError {
+    fn from(error: SendError) -> Self {
+        match error {
+            SendError::Proof(PingProofError::CredentialTooLarge) => Self::credential_too_large(),
+            SendError::Proof(PingProofError::Invalid) => Self::invalid_authentication(),
+            SendError::Proof(PingProofError::InvalidHostClock) => {
+                tracing::error!("host clock is before the Unix epoch");
+                Self::storage_unavailable()
+            }
+            SendError::InvalidPing(invalid) => match invalid {
+                InvalidPing::Malformed => Self::invalid_request(),
+                InvalidPing::Path => Self::invalid_path(),
+                InvalidPing::Recipient => Self::invalid_recipient(),
+                InvalidPing::Payload(
+                    InvalidPingPayload::Empty | InvalidPingPayload::ContainsNul,
+                ) => Self::invalid_payload(),
+                InvalidPing::Payload(InvalidPingPayload::TooLarge) => Self::payload_too_large(),
+                InvalidPing::Ttl => Self::invalid_ttl(),
+            },
+            SendError::RateLimited(SendRateRejection::Sender(limited)) => {
+                Self::rate_limited(limited.retry_after)
+            }
+            SendError::RateLimited(SendRateRejection::Origin(limited)) => {
+                Self::ip_rate_limited(limited.retry_after)
+            }
+            SendError::PathNotPermitted => Self::path_not_permitted(),
+            SendError::NoInbox => Self::inbox_not_found(),
+            SendError::CapacityExceeded(limit) => match limit {
+                CapacityExceeded::Sender => Self::sender_limit(),
+                // Clients react to all three the same way: by switching
+                // networks.
+                CapacityExceeded::OriginNetwork
+                | CapacityExceeded::OriginSite
+                | CapacityExceeded::OriginInInbox => Self::ip_limit(),
+                // A sender can't tell one full inbox from all of the
+                // recipient's inboxes together, and needn't: both clear as
+                // the recipient acknowledges pings.
+                CapacityExceeded::Recipient | CapacityExceeded::Inbox => Self::inbox_full(),
+                CapacityExceeded::Service => Self::service_capacity_exceeded(),
+            },
+            SendError::NoTurn(NoSendTurn::QueueFull) => Self::rate_limited(SEND_QUEUE_RETRY_AFTER),
+            SendError::NoTurn(NoSendTurn::TimedOut) => {
+                tracing::warn!(
+                    "an inbox send didn't get its turn in time; the database may be overloaded"
+                );
+                Self::storage_unavailable()
+            }
+            SendError::Storage(error) => Self::from(error),
+        }
+    }
+}
+
+impl From<ReceiveError> for ApiError {
+    fn from(error: ReceiveError) -> Self {
+        match error {
+            ReceiveError::InboxNotPermitted => Self::path_not_permitted(),
+            ReceiveError::TooManyLongPolls(rejected) => Self::rate_limited(rejected.retry_after),
+            ReceiveError::Storage(error) => Self::from(error),
+        }
     }
 }
 
