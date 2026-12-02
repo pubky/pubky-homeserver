@@ -4,14 +4,15 @@ use sqlx::Transaction;
 use crate::persistence::sql::migration::MigrationTrait;
 
 /// The inbox's tables: sender sessions, the replay records of their sign-ins,
-/// and pending pings.
+/// and pending pings, and the triggers that delete an inbox's pings when its
+/// `.inbox` marker file or its user is deleted.
 ///
 /// Identities are stored as z-base-32 public keys. A recipient must be a user
 /// of this homeserver when a ping is sent, but pings don't reference `users`:
 /// senders aren't users here, and the inbox's limits key on the text.
 pub struct M20261201CreateInboxMigration;
 
-const CREATE_INBOX_TABLES: [&str; 10] = [
+const CREATE_INBOX_TABLES: [&str; 15] = [
     r#"
 -- Sender sessions issued by POST /inbox/session.
 -- Only a SHA-256 hash of each bearer token is stored.
@@ -63,9 +64,10 @@ CREATE TABLE inbox_replay_records (
 CREATE INDEX inbox_replay_records_expires_at_idx ON inbox_replay_records (expires_at)
 "#,
     r#"
--- Pending pings. Each (sender, recipient, path) holds at most one ping; a
--- newer submission for the path replaces it in place. The path is a storage
--- path that scopes the ping by capability; no file exists there.
+-- Pending pings. The path is the inbox's .inbox marker file in the
+-- recipient's storage, and scopes the ping by capability like that file.
+-- Each (sender, recipient, path) holds at most one ping; a newer submission
+-- replaces it in place.
 CREATE TABLE inbox_pings (
     row_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     sender_pubky TEXT NOT NULL,
@@ -103,6 +105,48 @@ CREATE INDEX inbox_pings_sender_idx ON inbox_pings (sender_pubky)
 -- The limits per origin IP count an origin site's pending pings, and its
 -- networks' pings among them.
 CREATE INDEX inbox_pings_origin_site_idx ON inbox_pings (origin_site_hash)
+"#,
+    r#"
+-- The per-inbox limits count an inbox's pending pings, and closing an inbox
+-- deletes them.
+CREATE INDEX inbox_pings_inbox_idx ON inbox_pings (recipient_pubky, path)
+"#,
+    r#"
+-- Closing an inbox, by deleting its .inbox marker file, deletes its pings in
+-- the same transaction. A send locks the marker's row while it stores a ping,
+-- so the deletion waits for it and removes that ping too.
+CREATE FUNCTION inbox_delete_pings_of_closed_inbox() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM inbox_pings
+    WHERE path = OLD.path
+      AND recipient_pubky = (SELECT public_key FROM users WHERE id = OLD."user");
+    RETURN NULL;
+END
+$$
+"#,
+    r#"
+CREATE TRIGGER inbox_close_on_marker_delete
+AFTER DELETE ON entries
+FOR EACH ROW WHEN (OLD.path LIKE '%/.inbox')
+EXECUTE FUNCTION inbox_delete_pings_of_closed_inbox()
+"#,
+    r#"
+-- Deleting a user deletes the pings to them. Their entries go by cascade, but
+-- by then the user row the marker trigger looks up is gone already.
+CREATE FUNCTION inbox_delete_pings_of_deleted_user() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM inbox_pings WHERE recipient_pubky = OLD.public_key;
+    RETURN NULL;
+END
+$$
+"#,
+    r#"
+CREATE TRIGGER inbox_delete_pings_on_user_delete
+AFTER DELETE ON users
+FOR EACH ROW
+EXECUTE FUNCTION inbox_delete_pings_of_deleted_user()
 "#,
 ];
 

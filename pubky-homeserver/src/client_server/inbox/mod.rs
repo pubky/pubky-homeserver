@@ -49,7 +49,6 @@ use self::{
 use crate::{
     client_server::{auth::AuthState, cache_policy::CACHE_CONTROL_NO_STORE},
     observability::Metrics,
-    services::user_service::UserService,
     InboxToml,
 };
 
@@ -84,7 +83,6 @@ impl Inbox {
     pub(crate) async fn start(
         db: PgPool,
         keypair: &Keypair,
-        user_service: UserService,
         config: &InboxToml,
         metrics: &Metrics,
     ) -> Result<Self, sqlx::Error> {
@@ -102,7 +100,6 @@ impl Inbox {
         .await?;
         let pings = Pings::start(
             db.clone(),
-            user_service,
             ip_hash_pepper,
             config,
             inbox_metrics.clone(),

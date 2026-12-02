@@ -15,17 +15,21 @@ use crate::{
     persistence::sql::like_pattern::starts_with_pattern,
 };
 
-/// Where a ping belongs in the recipient's storage namespace: a canonical file
-/// path under `/pub/` or `/priv/` of at most [`PATH_MAX_BYTES`] bytes, for
-/// example `/pub/example.com/inbox/chat`.
+/// The inbox a ping goes to: the path of a `.inbox` marker file under `/pub/`
+/// or `/priv/` of at most [`PATH_MAX_BYTES`] bytes, for example
+/// `/pub/example.com/.inbox`.
 ///
-/// No file exists at the path. It only scopes the ping: sending needs write
-/// capability on it, fetching read capability, and acknowledging write
-/// capability, as for a file at that path. Each `(sender, recipient, path)`
-/// holds at most one pending ping, so a newer ping at the same path replaces
-/// it. Only canonical paths are accepted, so equal paths are equal strings.
+/// The recipient's app opens an inbox by writing the marker file. The path
+/// scopes the ping like that file: sending needs write capability on it,
+/// fetching read capability, and acknowledging write capability. Each
+/// `(sender, recipient, path)` holds at most one pending ping, so a newer ping
+/// to the same inbox replaces it. Only canonical paths are accepted, so equal
+/// paths are equal strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PingPath(StoragePath);
+
+/// The end of every inbox path: a file named `.inbox` in some directory.
+const INBOX_MARKER_SUFFIX: &str = "/.inbox";
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid ping path")]
@@ -36,7 +40,8 @@ impl PingPath {
         let path = StoragePath::new(value).map_err(|_| InvalidPingPath)?;
         let is_under_a_storage_root =
             value.starts_with(PUBLIC_ROOT) || value.starts_with(PRIVATE_ROOT);
-        if !is_under_a_storage_root || !path.is_file() || value.len() > PATH_MAX_BYTES {
+        let is_a_marker_file = value.ends_with(INBOX_MARKER_SUFFIX);
+        if !is_under_a_storage_root || !is_a_marker_file || value.len() > PATH_MAX_BYTES {
             return Err(InvalidPingPath);
         }
         Ok(Self(path))
@@ -165,30 +170,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_path_is_a_canonical_file_path_under_pub_or_priv() {
+    fn a_path_is_a_canonical_inbox_marker_path_under_pub_or_priv() {
         for path in [
-            "/pub/example.com/inbox/chat",
-            "/priv/example.com/x",
-            "/pub/é/a b",
+            "/pub/example.com/.inbox",
+            "/priv/example.com/chat/.inbox",
+            "/pub/é/a b/.inbox",
+            "/pub/.inbox",
         ] {
             assert!(PingPath::parse(path).is_ok(), "{path:?}");
         }
-        let longest = format!("/pub/{}", "k".repeat(PATH_MAX_BYTES - 5));
+        let longest = format!("/pub/{}/.inbox", "k".repeat(PATH_MAX_BYTES - 12));
         assert!(PingPath::parse(&longest).is_ok());
     }
 
     #[test]
     fn other_paths_are_rejected() {
-        let too_long = format!("/pub/{}", "k".repeat(PATH_MAX_BYTES - 4));
+        let too_long = format!("/pub/{}/.inbox", "k".repeat(PATH_MAX_BYTES - 11));
         for path in [
             "",
-            "pub/example.com/x",
+            "pub/example.com/.inbox",
             "/pub/example.com/",
-            "/pub//example.com/x",
-            "/pub/./x",
-            "/pub/a/../x",
-            "/other/x",
-            "/",
+            "/pub/example.com/x",
+            "/pub/example.com/x.inbox",
+            "/pub/example.com/.inbox/",
+            "/pub//example.com/.inbox",
+            "/pub/./.inbox",
+            "/pub/a/../.inbox",
+            "/other/.inbox",
+            "/.inbox",
             &too_long,
         ] {
             assert!(PingPath::parse(path).is_err(), "{path:?}");

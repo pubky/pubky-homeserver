@@ -28,7 +28,8 @@ use crate::client_server::inbox::metrics::{InboxMetrics, SendOutcome};
 ///
 /// The sender's capabilities must allow writing to the ping's path, as for a
 /// file there, so one app can't put pings into another app's namespace. The
-/// recipient must be an enabled user of this homeserver. Creating a ping
+/// path must be an open inbox: a `.inbox` marker file of an enabled user of
+/// this homeserver. Creating a ping
 /// must fit the capacity limits. Replacing one doesn't count against them, so
 /// it succeeds even when the recipient's inbox is full.
 ///
@@ -58,10 +59,6 @@ pub(crate) async fn send_ping(
         .send_rate_limit
         .try_take(&ping.sender, &ping.sender_origin, std::time::Instant::now())?;
 
-    if !recipient_has_inbox(pings, &ping.recipient).await? {
-        return Err(SendError::NoInbox);
-    }
-
     let _turn = pings
         .send_queues
         .wait_for_turn(&ping.sender, &ping.recipient)
@@ -81,17 +78,6 @@ pub(crate) async fn send_ping(
     }
     pings.metrics.record_ping_sent(outcome);
     Ok(accepted)
-}
-
-/// Whether `recipient` is a user of this homeserver who isn't disabled.
-/// Disabled users can still read and acknowledge their pings, but receive no
-/// new ones, as they can read and delete their files but not write new ones.
-async fn recipient_has_inbox(pings: &Pings, recipient: &PublicKey) -> Result<bool, sqlx::Error> {
-    match pings.user_service.get(recipient).await {
-        Ok(user) => Ok(!user.disabled),
-        Err(sqlx::Error::RowNotFound) => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 /// What one attempt to store a send did.
@@ -116,14 +102,19 @@ async fn try_to_store_ping(
 ) -> Result<StoreAttempt, SendError> {
     let mut transaction = db.begin().await?;
     ping_repository::lock_capacity(&mut transaction, ping).await?;
+    // Disabled users can still read and acknowledge their pings, but receive
+    // no new ones, as they can read and delete their files but not write.
+    if !ping_repository::inbox_is_open(&mut transaction, ping).await? {
+        return Err(SendError::NoInbox);
+    }
 
     let replaces_pending_ping =
         ping_repository::path_has_pending_ping(&mut transaction, ping).await?;
     if !replaces_pending_ping {
         let counts = ping_repository::count_pending_pings(&mut transaction, ping).await?;
         if let Err(limit) = capacity.check_room_for_new_ping(&counts) {
-            if limit == CapacityExceeded::Recipient {
-                measure_full_inbox(&mut transaction, &ping.recipient, metrics).await;
+            if limit == CapacityExceeded::Inbox {
+                measure_full_inbox(&mut transaction, ping, metrics).await;
             }
             return Err(limit.into());
         }
@@ -158,10 +149,10 @@ async fn try_to_store_ping(
 /// still fails with the full inbox.
 async fn measure_full_inbox(
     transaction: &mut PgConnection,
-    recipient: &PublicKey,
+    ping: &PingSubmission,
     metrics: &InboxMetrics,
 ) {
-    match ping_repository::inbox_origin_spread(transaction, recipient).await {
+    match ping_repository::inbox_origin_spread(transaction, &ping.recipient, &ping.path).await {
         Ok(spread) => metrics.record_full_inbox(
             spread.origins,
             spread.largest_origin_pings,

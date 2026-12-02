@@ -170,8 +170,8 @@ impl TestApp {
         response.body["access_token"].as_str().unwrap().to_owned()
     }
 
-    /// Creates a user of this homeserver and signs them in with a grant
-    /// session, as an app would.
+    /// Creates a user of this homeserver, signs them in with a root grant
+    /// session, as an app would, and opens their inbox [`DEFAULT_INBOX`].
     pub async fn sign_up_recipient(&self) -> TestRecipient {
         let root = Keypair::random();
         self.context
@@ -180,7 +180,47 @@ impl TestApp {
             .await
             .unwrap();
         let grant_token = self.grant_session(&root).await;
-        TestRecipient { root, grant_token }
+        let recipient = TestRecipient { root, grant_token };
+        self.open_inbox(&recipient, &inbox_path(DEFAULT_INBOX))
+            .await;
+        recipient
+    }
+
+    /// Opens the inbox at `marker_path` by writing its `.inbox` file, as the
+    /// recipient's app does.
+    pub async fn open_inbox(&self, recipient: &TestRecipient, marker_path: &str) {
+        let response = self
+            .storage(recipient, Method::PUT, marker_path, Body::empty())
+            .await;
+        assert!(response.status.is_success(), "{}", response.body);
+    }
+
+    /// Closes the inbox at `marker_path` by deleting its `.inbox` file.
+    pub async fn close_inbox(&self, recipient: &TestRecipient, marker_path: &str) {
+        let response = self
+            .storage(recipient, Method::DELETE, marker_path, Body::empty())
+            .await;
+        assert!(response.status.is_success(), "{}", response.body);
+    }
+
+    async fn storage(
+        &self,
+        recipient: &TestRecipient,
+        method: Method,
+        path: &str,
+        body: Body,
+    ) -> TestResponse {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/storage/{}{path}", recipient.identity()))
+            .header(CLIENT_IP_HEADER, DEFAULT_CLIENT_IP)
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", recipient.grant_token),
+            )
+            .body(body)
+            .unwrap();
+        self.send(request).await
     }
 
     /// Creates a root grant session for an existing user and returns its bearer.
@@ -372,13 +412,21 @@ pub(super) fn session_data(homeserver: &PublicKey) -> Value {
     json!({ "type": "pubky-inbox-session-v1", "audience": homeserver.z32() })
 }
 
-/// The app directory the tests' pings belong to.
+/// The app directory the tests' inboxes are in.
 pub(super) const APP_DIRECTORY: &str = "/pub/test.app/";
 
-/// A ping to `recipient` at `name` in [`APP_DIRECTORY`].
+/// The inbox [`TestApp::sign_up_recipient`] opens.
+pub(super) const DEFAULT_INBOX: &str = "s1";
+
+/// The marker path of the inbox `name` in [`APP_DIRECTORY`].
+pub(super) fn inbox_path(name: &str) -> String {
+    format!("{APP_DIRECTORY}{name}/.inbox")
+}
+
+/// A ping to `recipient`'s inbox `name` in [`APP_DIRECTORY`].
 pub(super) fn ping(recipient: &TestRecipient, name: &str, payload: &str) -> Value {
     json!({
-        "path": format!("{APP_DIRECTORY}{name}"),
+        "path": inbox_path(name),
         "recipient": recipient.identity(),
         "payload": payload,
     })

@@ -193,13 +193,15 @@ async fn send_ping(
 
 fn capacity_error_response(limit: CapacityExceeded) -> ApiError {
     match limit {
-        CapacityExceeded::Pair => ApiError::sender_recipient_limit(),
         CapacityExceeded::Sender => ApiError::sender_limit(),
         // Clients react to all three the same way: by switching networks.
         CapacityExceeded::OriginNetwork
         | CapacityExceeded::OriginSite
-        | CapacityExceeded::OriginToRecipient => ApiError::ip_limit(),
-        CapacityExceeded::Recipient => ApiError::inbox_full(),
+        | CapacityExceeded::OriginInInbox => ApiError::ip_limit(),
+        // A sender can't tell one full inbox from all of the recipient's
+        // inboxes together, and needn't: both clear as the recipient
+        // acknowledges pings.
+        CapacityExceeded::Recipient | CapacityExceeded::Inbox => ApiError::inbox_full(),
         CapacityExceeded::Service => ApiError::service_capacity_exceeded(),
     }
 }

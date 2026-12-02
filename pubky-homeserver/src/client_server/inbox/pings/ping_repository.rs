@@ -8,7 +8,9 @@ use uuid::Uuid;
 use super::{
     capacity::PendingCounts,
     notifier::PING_CHANNEL,
-    types::{AcceptedPing, Acknowledgment, PathScope, PendingPing, PingPayload, PingSubmission},
+    types::{
+        AcceptedPing, Acknowledgment, PathScope, PendingPing, PingPath, PingPayload, PingSubmission,
+    },
 };
 use crate::client_server::inbox::advisory_lock::AdvisoryLock;
 
@@ -50,11 +52,35 @@ pub(crate) async fn path_has_pending_ping(
     .await
 }
 
+/// Whether the recipient's inbox at `ping`'s path is open: a user of this
+/// homeserver who isn't disabled has a `.inbox` marker file there.
+///
+/// Locks the marker's row with `FOR KEY SHARE` until the transaction ends.
+/// Deleting the marker, which deletes the inbox's pings with it, then waits
+/// for this send to commit, so a ping can't land in an inbox that was closed
+/// meanwhile. Overwriting the marker doesn't wait.
+pub(crate) async fn inbox_is_open(
+    transaction: &mut PgConnection,
+    ping: &PingSubmission,
+) -> Result<bool, sqlx::Error> {
+    let disabled: Option<bool> = sqlx::query_scalar(
+        r#"SELECT users.disabled
+           FROM entries JOIN users ON users.id = entries."user"
+           WHERE users.public_key = $1 AND entries.path = $2
+           FOR KEY SHARE OF entries"#,
+    )
+    .bind(ping.recipient.z32())
+    .bind(ping.path.as_str())
+    .fetch_optional(transaction)
+    .await?;
+    Ok(disabled == Some(false))
+}
+
 /// Counts the unexpired pending pings that limit a new ping like `ping`.
 ///
-/// The counts per pair, sender, and recipient are exact under
-/// [`lock_capacity`], and so is the count per origin in the recipient's
-/// inbox, because every send to the recipient holds its lock. The counts per
+/// The counts per sender, recipient, and inbox are exact under
+/// [`lock_capacity`], and so is the count per origin in the inbox, because
+/// every send to the recipient holds its lock. The counts per
 /// origin network and site across all inboxes have no lock,
 /// because a lock would make all sends from one origin run one at a time, and
 /// all users behind one shared address wait for each other. Concurrent sends
@@ -69,13 +95,13 @@ pub(crate) async fn count_pending_pings(
     // include every row of the network.
     let row: PendingCountsRow = sqlx::query_as(
         "SELECT
-             count(*) FILTER (WHERE sender_pubky = $1 AND recipient_pubky = $2) AS pair,
              count(*) FILTER (WHERE sender_pubky = $1) AS sender,
              count(*) FILTER (WHERE origin_network_hash = $3) AS origin_network,
              count(*) FILTER (WHERE origin_site_hash = $4) AS origin_site,
-             count(*) FILTER (WHERE origin_site_hash = $4 AND recipient_pubky = $2)
-                 AS origin_site_to_recipient,
-             count(*) FILTER (WHERE recipient_pubky = $2) AS recipient
+             count(*) FILTER (WHERE recipient_pubky = $2) AS recipient,
+             count(*) FILTER (WHERE recipient_pubky = $2 AND path = $5) AS inbox,
+             count(*) FILTER (WHERE origin_site_hash = $4 AND recipient_pubky = $2 AND path = $5)
+                 AS origin_site_in_inbox
          FROM inbox_pings
          WHERE (sender_pubky = $1 OR recipient_pubky = $2 OR origin_site_hash = $4)
            AND expires_at > now()",
@@ -84,31 +110,32 @@ pub(crate) async fn count_pending_pings(
     .bind(ping.recipient.z32())
     .bind(ping.sender_origin.network.as_bytes().as_slice())
     .bind(ping.sender_origin.site.as_bytes().as_slice())
+    .bind(ping.path.as_str())
     .fetch_one(transaction)
     .await?;
     let to_count = |count: i64| u64::try_from(count).expect("a row count is never negative");
     Ok(PendingCounts {
-        pair: to_count(row.pair),
         sender: to_count(row.sender),
         origin_network: to_count(row.origin_network),
         origin_site: to_count(row.origin_site),
-        origin_site_to_recipient: to_count(row.origin_site_to_recipient),
         recipient: to_count(row.recipient),
+        inbox: to_count(row.inbox),
+        origin_site_in_inbox: to_count(row.origin_site_in_inbox),
     })
 }
 
 /// The counts as [`count_pending_pings`] reads them.
 #[derive(sqlx::FromRow)]
 struct PendingCountsRow {
-    pair: i64,
     sender: i64,
     origin_network: i64,
     origin_site: i64,
-    origin_site_to_recipient: i64,
     recipient: i64,
+    inbox: i64,
+    origin_site_in_inbox: i64,
 }
 
-/// How a recipient's unexpired pending pings spread across the origin sites
+/// How an inbox's unexpired pending pings spread across the origin sites
 /// they're charged to, and how long they've piled up.
 #[derive(sqlx::FromRow)]
 pub(crate) struct InboxOriginSpread {
@@ -120,10 +147,12 @@ pub(crate) struct InboxOriginSpread {
     pub oldest_ping_age_seconds: f64,
 }
 
-/// Measures how `recipient`'s pending pings spread across origin sites.
+/// Measures how the pending pings in `recipient`'s inbox at `path` spread
+/// across origin sites.
 pub(crate) async fn inbox_origin_spread(
     transaction: &mut PgConnection,
     recipient: &PublicKey,
+    path: &PingPath,
 ) -> Result<InboxOriginSpread, sqlx::Error> {
     sqlx::query_as(
         "SELECT count(*) AS origins,
@@ -132,11 +161,12 @@ pub(crate) async fn inbox_origin_spread(
                     AS oldest_ping_age_seconds
          FROM (
              SELECT count(*) AS pings, min(received_at) AS oldest_received_at FROM inbox_pings
-             WHERE recipient_pubky = $1 AND expires_at > now()
+             WHERE recipient_pubky = $1 AND path = $2 AND expires_at > now()
              GROUP BY origin_site_hash
          ) AS per_origin",
     )
     .bind(recipient.z32())
+    .bind(path.as_str())
     .fetch_one(transaction)
     .await
 }
@@ -291,10 +321,14 @@ mod tests {
     use pubky_common::crypto::Keypair;
 
     use super::*;
-    use crate::client_server::inbox::{client_ip_hash::IpHashPepper, pings::types::PingPath};
+    use crate::client_server::inbox::client_ip_hash::IpHashPepper;
 
     fn random_identity() -> PublicKey {
         Keypair::random().public_key()
+    }
+
+    fn inbox() -> PingPath {
+        PingPath::parse("/pub/test.app/.inbox").unwrap()
     }
 
     async fn store_ping_from(db: &PgPool, recipient: &PublicKey, client_ip: &str) {
@@ -302,7 +336,7 @@ mod tests {
             sender: random_identity(),
             sender_origin: IpHashPepper::new([7; 32]).hash_client_ip(client_ip.parse().unwrap()),
             recipient: recipient.clone(),
-            path: PingPath::parse("/pub/test.app/s1").unwrap(),
+            path: inbox(),
             payload: Some(PingPayload::new("x".to_owned()).unwrap()),
             ttl_seconds: 3600,
         };
@@ -327,7 +361,7 @@ mod tests {
         store_ping_from(&db, &random_identity(), "198.51.100.1").await;
 
         let mut connection = db.acquire().await.unwrap();
-        let spread = inbox_origin_spread(&mut connection, &recipient)
+        let spread = inbox_origin_spread(&mut connection, &recipient, &inbox())
             .await
             .unwrap();
 
@@ -356,7 +390,7 @@ mod tests {
         .unwrap();
 
         let mut connection = db.acquire().await.unwrap();
-        let spread = inbox_origin_spread(&mut connection, &recipient)
+        let spread = inbox_origin_spread(&mut connection, &recipient, &inbox())
             .await
             .unwrap();
 
@@ -374,12 +408,76 @@ mod tests {
         let (_context, db) = crate::client_server::inbox::test_database().await;
         let mut connection = db.acquire().await.unwrap();
 
-        let spread = inbox_origin_spread(&mut connection, &random_identity())
+        let spread = inbox_origin_spread(&mut connection, &random_identity(), &inbox())
             .await
             .unwrap();
 
         assert_eq!(spread.origins, 0);
         assert_eq!(spread.largest_origin_pings, 0);
         assert_eq!(spread.oldest_ping_age_seconds, 0.0);
+    }
+
+    /// Creates `recipient` as a user with an open inbox at [`inbox`], and
+    /// returns the marker's entry id.
+    async fn open_inbox(db: &PgPool, recipient: &PublicKey) -> i64 {
+        let user_id: i32 =
+            sqlx::query_scalar("INSERT INTO users (public_key) VALUES ($1) RETURNING id")
+                .bind(recipient.z32())
+                .fetch_one(db)
+                .await
+                .unwrap();
+        crate::persistence::sql::entry::EntryRepository::create(
+            user_id,
+            inbox().as_storage_path(),
+            &pubky_common::crypto::Hasher::new().finalize(),
+            0,
+            "application/octet-stream",
+            &mut db.into(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn closing_an_inbox_waits_for_a_send_in_progress_and_deletes_its_ping() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let recipient = random_identity();
+        let marker_id = open_inbox(&db, &recipient).await;
+        let ping = PingSubmission {
+            sender: random_identity(),
+            sender_origin: IpHashPepper::new([7; 32])
+                .hash_client_ip("203.0.113.7".parse().unwrap()),
+            recipient: recipient.clone(),
+            path: inbox(),
+            payload: None,
+            ttl_seconds: 3600,
+        };
+        let mut send = db.begin().await.unwrap();
+        assert!(inbox_is_open(&mut send, &ping).await.unwrap());
+        create_or_replace_ping(&mut send, &ping).await.unwrap();
+
+        let close = tokio::spawn({
+            let db = db.clone();
+            async move {
+                crate::persistence::sql::entry::EntryRepository::delete(
+                    marker_id,
+                    &mut (&db).into(),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!close.is_finished(), "closing waits for the send");
+        send.commit().await.unwrap();
+        close.await.unwrap().unwrap();
+
+        let pings: i64 = sqlx::query_scalar("SELECT count(*) FROM inbox_pings")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(pings, 0, "the ping went with its inbox");
+        let mut after = db.begin().await.unwrap();
+        assert!(!inbox_is_open(&mut after, &ping).await.unwrap());
     }
 }

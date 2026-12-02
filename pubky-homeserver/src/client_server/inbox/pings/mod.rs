@@ -3,13 +3,18 @@
 //!
 //! # Send
 //!
+//! An inbox is a `.inbox` marker file in a user's storage, and a ping's path is
+//! the marker's path. Each sender holds at most one pending ping per inbox.
+//! Deleting the marker deletes the inbox's pings, through database triggers
+//! from the inbox migration.
+//!
 //! A send first checks that the sender's capabilities allow writing to the
 //! ping's path, then takes a token from the send rates per identity and per
-//! origin IP, then checks that the recipient is an enabled user here, then waits for
-//! its turn in memory: one send at a time per sender and per recipient, and at
-//! most half the connection pool for all sends together. Then one transaction
-//! takes the sender's and the recipient's advisory locks, counts the pending
-//! pings the limits apply to, creates or replaces the ping at its path, and
+//! origin IP, then waits for its turn in memory: one send at a time per sender
+//! and per recipient, and at most half the connection pool for all sends
+//! together. Then one transaction takes the sender's and the recipient's
+//! advisory locks, checks that the inbox is open and locks its marker, counts
+//! the pending pings the limits apply to, creates or replaces the ping, and
 //! notifies the recipient. PostgreSQL delivers the notification only on
 //! commit, so a woken fetch always finds the ping.
 //!
@@ -73,14 +78,12 @@ use self::{
     send_rate::SendRateLimit, ttl::TtlPolicy,
 };
 use super::{client_ip_hash::IpHashPepper, metrics::InboxMetrics, TURN_TIMEOUT};
-use crate::{services::user_service::UserService, InboxToml};
+use crate::InboxToml;
 
 /// What the ping routes need. Cloning is cheap.
 #[derive(Clone)]
 pub(crate) struct Pings {
     db: PgPool,
-    /// Tells whether a recipient has an inbox here.
-    user_service: UserService,
     notifier: PingNotifier,
     long_polls: LongPolls,
     capacity: PingCapacity,
@@ -102,7 +105,6 @@ impl Pings {
     /// counted.
     pub(crate) async fn start(
         db: PgPool,
-        user_service: UserService,
         ip_hash_pepper: IpHashPepper,
         config: &InboxToml,
         metrics: InboxMetrics,
@@ -120,7 +122,6 @@ impl Pings {
             ip_hash_pepper,
             ttl_policy: TtlPolicy::new(config),
             metrics,
-            user_service,
             db,
         })
     }

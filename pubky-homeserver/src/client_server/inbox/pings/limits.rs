@@ -32,15 +32,18 @@ pub(crate) const MAX_WAIT_SECONDS: u32 = 25;
 /// was lost.
 pub(crate) const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Long polls one grant, that is one app, can have waiting at once. A newer
-/// one ends the oldest. An app runs one receive loop, which needs one; the
-/// rest leaves room for a client that loses track of its requests.
-pub(crate) const MAX_LONG_POLLS_PER_GRANT: usize = 4;
+/// Long polls one grant, that is one app on one device, can have waiting at
+/// once. A newer one ends the oldest. An app usually runs one receive loop;
+/// the rest leaves room for loops per inbox and for a client that loses track
+/// of its requests. A waiting poll ends by itself after [`MAX_WAIT_SECONDS`],
+/// so leaked ones clean themselves up.
+pub(crate) const MAX_LONG_POLLS_PER_GRANT: usize = 16;
 
-/// Long polls one recipient can have waiting at once, across all their apps.
-/// Bounds the load one account causes. Beyond it, a new poll is rejected: it
-/// never ends another app's poll.
-pub(crate) const MAX_LONG_POLLS_PER_RECIPIENT: usize = 16;
+/// Long polls one recipient can have waiting at once, across all their apps
+/// and devices. Bounds the load one account causes: each waiting poll checks
+/// the database every [`RECHECK_INTERVAL`]. Beyond it, a new poll is
+/// rejected: it never ends another app's poll.
+pub(crate) const MAX_LONG_POLLS_PER_RECIPIENT: usize = 64;
 
 /// How long a long poll waits before a newer one can end it. Until then, a
 /// poll beyond [`MAX_LONG_POLLS_PER_GRANT`] is rejected. As long as the

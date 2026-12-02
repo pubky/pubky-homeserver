@@ -75,7 +75,7 @@ impl ApiError {
         Self::new(
             StatusCode::BAD_REQUEST,
             "invalid_path",
-            "The path must be a canonical file path under /pub/ or /priv/ of at most 255 bytes.",
+            "The path must be the path of a .inbox file under /pub/ or /priv/, at most 255 bytes.",
         )
     }
 
@@ -115,7 +115,7 @@ impl ApiError {
         Self::new(
             StatusCode::NOT_FOUND,
             "inbox_not_found",
-            "This homeserver has no inbox for the recipient.",
+            "This homeserver has no inbox at this path for the recipient.",
         )
     }
 
@@ -164,14 +164,6 @@ impl ApiError {
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media_type",
             "The request body must be application/json.",
-        )
-    }
-
-    pub(crate) const fn sender_recipient_limit() -> Self {
-        Self::retryable_after_capacity_frees(
-            StatusCode::TOO_MANY_REQUESTS,
-            "sender_recipient_limit",
-            "You have the maximum number of pending pings to this recipient.",
         )
     }
 

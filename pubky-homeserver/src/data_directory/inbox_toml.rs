@@ -30,16 +30,17 @@ pub struct InboxToml {
     pub default_ttl_seconds: u32,
     /// Longest expiry a sender can request; longer requests are capped.
     pub max_ttl_seconds: u32,
-    /// Pings one recipient's inbox can hold.
+    /// Pings one inbox, that is one `.inbox` marker file, can hold.
+    pub max_pending_per_inbox: u32,
+    /// Pings one user's inboxes can hold together.
     pub max_pending_per_recipient: u32,
     /// Pings one sender can have pending, to all recipients together.
     pub max_pending_per_sender: u32,
     /// Pings sent from one client network that can be pending together.
     pub max_pending_per_origin_ip: u32,
-    /// Pings from one client site an otherwise empty inbox can hold.
-    pub max_pending_per_origin_ip_per_recipient: u32,
-    /// Pings one sender can have pending to one recipient.
-    pub max_pending_per_pair: u32,
+    /// Pings from one client site an inbox holding no other site's pings can
+    /// take.
+    pub max_pending_per_origin_ip_per_inbox: u32,
     /// Pings on the whole homeserver, checked approximately.
     pub max_pending_total: u64,
     /// Sends from one client network per minute.
@@ -111,17 +112,13 @@ impl InboxToml {
         )?;
 
         require(
-            self.max_pending_per_pair >= 1,
-            "max_pending_per_pair must be at least 1",
+            self.max_pending_per_inbox >= 1,
+            "max_pending_per_inbox must be at least 1",
         )?;
-        // A pair limit above the recipient or sender limit could never be reached.
+        // An inbox limit above the recipient limit could never be reached.
         require(
-            self.max_pending_per_pair <= self.max_pending_per_recipient,
-            "max_pending_per_pair must not exceed max_pending_per_recipient",
-        )?;
-        require(
-            self.max_pending_per_pair <= self.max_pending_per_sender,
-            "max_pending_per_pair must not exceed max_pending_per_sender",
+            self.max_pending_per_inbox <= self.max_pending_per_recipient,
+            "max_pending_per_inbox must not exceed max_pending_per_recipient",
         )?;
         require(
             u64::from(self.max_pending_per_recipient) <= self.max_pending_total,
@@ -136,10 +133,9 @@ impl InboxToml {
             u64::from(self.max_pending_per_origin_ip) <= self.max_pending_total,
             "max_pending_per_origin_ip must not exceed max_pending_total",
         )?;
-        // A lower value would keep one identity alone from using its slots in an inbox.
         require(
-            self.max_pending_per_origin_ip_per_recipient >= self.max_pending_per_pair,
-            "max_pending_per_origin_ip_per_recipient must be at least max_pending_per_pair",
+            self.max_pending_per_origin_ip_per_inbox >= 1,
+            "max_pending_per_origin_ip_per_inbox must be at least 1",
         )?;
 
         // Lower values would hold one identity below its own fixed limit.
@@ -203,10 +199,10 @@ mod tests {
 
     #[test]
     fn limits_that_could_never_be_reached_are_rejected() {
-        let error = parse("max_pending_per_pair = 2000").unwrap_err();
+        let error = parse("max_pending_per_inbox = 6000").unwrap_err();
 
         assert!(
-            error.contains("max_pending_per_pair must not exceed max_pending_per_recipient"),
+            error.contains("max_pending_per_inbox must not exceed max_pending_per_recipient"),
             "{error}"
         );
     }
