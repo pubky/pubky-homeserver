@@ -36,7 +36,7 @@ A Pubky homeserver stores and serves user data. Users choose which homeserver ho
 
 - Public-key based sign-up, sign-in and third-party app authorization.
 - File storage via HTTP `PUT`, `GET`, `DELETE`, and listing APIs (WebDAV-like).
-- An inbox where other users leave small encrypted pings for the homeserver's users.
+- An inbox where other users leave small pings for the homeserver's users.
 - PKARR/PKDNS publishing for homeserver discovery.
 - Admin and metrics endpoints for operators.
 

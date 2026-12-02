@@ -286,8 +286,8 @@ signer.pkdns().get_homeserver().await?;
 
 ## Inbox
 
-Send small encrypted pings to other users, and receive your own. An app opens an
-inbox in a directory of its user's storage, and senders ping that directory.
+Send small pings to other users, and receive your own. An app opens an inbox in
+a directory of its user's storage, and senders ping that directory.
 Sending needs write capability on the inbox, receiving read capability.
 `Inbox::send` finds the recipient's homeserver and signs in there for you. See
 [the inbox guide](../docs/INBOX.md).
@@ -308,7 +308,7 @@ session
     .send(&OutgoingPing {
         recipient,
         inbox: "/pub/my-app/chat/".into(),
-        payload: Some("<encrypted, encoded payload>".into()),
+        payload: Some("<your payload>".into()),
         ttl: None,
     })
     .await?;

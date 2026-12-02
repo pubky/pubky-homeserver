@@ -1,5 +1,5 @@
 //! Pings: sending, receiving with optional long polling, and acknowledging
-//! small encrypted wake-up signals to this homeserver's users.
+//! small wake-up signals to this homeserver's users.
 //!
 //! # Send
 //!
@@ -34,7 +34,7 @@
 //!   and the wait still wakes the request.
 //! - **Notifications are only hints.** A woken fetch reads the database, and a
 //!   recheck every few seconds covers lost notifications. Notifications carry
-//!   the recipient's identity, never ciphertext or paths.
+//!   the recipient's identity, never payloads or paths.
 //! - **No connection is held while waiting.**
 //! - **A session is checked again before pings are returned**, so a session
 //!   signed out or revoked during a wait gets `401` and no pings.

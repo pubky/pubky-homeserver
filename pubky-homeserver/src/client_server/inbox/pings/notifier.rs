@@ -3,7 +3,7 @@
 //! Sending a ping notifies the [`PING_CHANNEL`] with the recipient's identity
 //! in the same transaction, so the notification arrives only after commit.
 //! Notifications are hints, never the source of ping contents: a woken fetch
-//! reads the database. A notification carries no ciphertext and no path.
+//! reads the database. A notification carries no payload and no path.
 
 use std::{
     collections::HashMap,

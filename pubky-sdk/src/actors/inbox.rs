@@ -1,12 +1,11 @@
-//! Homeserver inbox: send small encrypted pings to other users, and receive
-//! your own.
+//! Homeserver inbox: send small pings to other users, and receive your own.
 //!
 //! **Experimental:** expect breaking changes in any release. See
 //! [the inbox guide](https://github.com/pubky/pubky-homeserver/blob/main/docs/INBOX.md).
 //!
-//! A ping is a wake-up signal of
-//! at most 512 bytes, usually pointing to new content elsewhere; the inbox
-//! never reads it, so encrypt payloads before you send them.
+//! A ping is a wake-up signal with an optional payload of at most 512 bytes,
+//! usually pointing to new content elsewhere. The recipient's homeserver
+//! stores the payload as you send it, so encrypt it if it's private.
 //!
 //! An app opens an inbox in a directory of the user's storage with
 //! [`Inbox::open`], for example `/pub/example.com/`, which writes a `.inbox`
@@ -26,8 +25,8 @@
 //! [`InboxSender`] is the lower-level sender session, for apps that manage
 //! sign-ins themselves.
 //!
-//! This module is a thin client of the HTTP API. Retries, an outgoing queue,
-//! and encryption are up to your application; see `docs/INBOX.md`.
+//! This module is a thin client of the HTTP API. Retries and an outgoing queue
+//! are up to your application; see `docs/INBOX.md`.
 //!
 //! Errors from the homeserver arrive as
 //! [`RequestError::Server`](crate::errors::RequestError::Server). Its message
@@ -95,8 +94,8 @@ pub struct OutgoingPing {
     /// on its `.inbox` file. A newer ping to the same inbox replaces your
     /// pending one.
     pub inbox: String,
-    /// 1 to 512 UTF-8 bytes, without NUL characters. Encrypt and encode it
-    /// first. `None` sends a ping whose inbox alone says what's new.
+    /// 1 to 512 UTF-8 bytes, without NUL characters, delivered unchanged.
+    /// `None` sends a ping whose inbox alone says what's new.
     pub payload: Option<String>,
     /// How long the ping stays pending. `None` uses the homeserver's default;
     /// longer requests are capped at its maximum.

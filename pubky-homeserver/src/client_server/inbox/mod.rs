@@ -1,4 +1,4 @@
-//! The inbox: other users send small encrypted pings to this homeserver's
+//! The inbox: other users send small pings to this homeserver's
 //! users, who fetch and acknowledge them.
 //!
 //! A ping is a wake-up signal of at most 512 bytes that usually points to new

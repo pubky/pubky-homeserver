@@ -215,7 +215,7 @@ dht_request_timeout_ms = 2000
 relay_request_timeout_ms = 5000
 
 [inbox]
-# Serve the inbox: other users send small encrypted pings to this
+# Serve the inbox: other users send small pings to this
 # homeserver's users, who fetch and acknowledge them. See docs/INBOX.md.
 # Experimental: these settings can change in any release.
 enabled = true
@@ -232,7 +232,7 @@ sign_in_burst_per_ip = 50
 
 # Expiry of a ping whose sender sets no `ttl_seconds`, and the longest expiry a
 # sender can request. Both must be between 1 hour and 365 days. Longer expiries
-# give recipients' apps more time to come back online, but keep ciphertext and
+# give recipients' apps more time to come back online, but keep payloads and
 # metadata longer, and let junk occupy inboxes and per-network allowances
 # longer.
 default_ttl_seconds = 604800 # 7 days

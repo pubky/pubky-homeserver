@@ -1876,9 +1876,8 @@ components:
           minLength: 1
           description: |-
             Optional. 1 to 512 UTF-8 bytes without NUL characters, stored and
-            delivered unchanged. Encrypt it, and pad every payload to 512 bytes
-            so its size reveals nothing. Without it, the path alone says
-            what's new.
+            delivered unchanged. The homeserver can read it, so encrypt it if
+            it's private. Without it, the path alone says what's new.
         ttl_seconds:
           type: integer
           minimum: 1

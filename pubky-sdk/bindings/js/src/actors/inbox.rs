@@ -99,8 +99,8 @@ pub struct OutgoingPing {
     /// on its `.inbox` file. A newer ping to the same inbox replaces your
     /// pending one.
     pub inbox: String,
-    /// 1 to 512 UTF-8 bytes, without NUL characters. Encrypt and encode it
-    /// first. Omit it to send a ping whose inbox alone says what's new.
+    /// 1 to 512 UTF-8 bytes, without NUL characters, delivered unchanged.
+    /// Omit it to send a ping whose inbox alone says what's new.
     #[tsify(optional)]
     pub payload: Option<String>,
     /// Seconds the ping stays pending. Defaults to the homeserver's default and
