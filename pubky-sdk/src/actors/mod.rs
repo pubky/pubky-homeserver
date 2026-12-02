@@ -34,5 +34,5 @@ pub use event_stream::{Event, EventCursor, EventStreamBuilder, EventType};
 pub use pkdns::Pkdns;
 pub use session::SessionInfo;
 pub use session::core::PubkySession;
-pub use signer::PubkySigner;
+pub use signer::{PubkySigner, auth::AuthApproval};
 pub use storage::core::{PublicStorage, SessionStorage};

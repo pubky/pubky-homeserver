@@ -354,8 +354,15 @@ let flow = PubkyGrantAuthFlow::builder(
 Approve an auth request
 
 ```rust ignore
-signer.approve_auth(authorization_url).await?;
+let approval = signer.approve_auth(authorization_url).await?;
 ```
+
+Both methods return the approved capabilities after relay delivery. Grant approvals also
+include `grant_id` and `client_id`. To confirm a direct grant exchange, look for its ID
+in `GrantManager::new(&root_session).list().await?`.
+
+`handle_deeplink()` returns `Some(approval)` for auth links and `None` after direct
+signup. Wrappers returning `Result<()>` can discard the result with `.await.map(|_| ())`.
 
 `approve_auth()` approves every requested capability. To approve fewer scopes
 or actions, use `approve_auth_with_capabilities()`:

@@ -10,6 +10,35 @@ use crate::js_error::JsResult;
 use crate::wrappers::{keys::Keypair, keys::PublicKey};
 use pubky::ClientId;
 
+/// Details of a signer approval accepted by the relay.
+#[wasm_bindgen]
+pub struct AuthApproval(pubky::AuthApproval);
+
+#[wasm_bindgen]
+impl AuthApproval {
+    /// Signed grant ID. Legacy cookie approvals return `undefined`.
+    #[wasm_bindgen(js_name = "grantId", getter)]
+    pub fn grant_id(&self) -> Option<String> {
+        self.0.grant_id.as_ref().map(ToString::to_string)
+    }
+
+    /// Client ID from the signed grant. Legacy cookie approvals return `undefined`.
+    #[wasm_bindgen(js_name = "clientId", getter)]
+    pub fn client_id(&self) -> Option<String> {
+        self.0.client_id.as_ref().map(ToString::to_string)
+    }
+
+    /// Capabilities the signer approved.
+    #[wasm_bindgen(getter)]
+    pub fn capabilities(&self) -> Vec<String> {
+        self.0
+            .capabilities
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+}
+
 /// Holds a user’s `Keypair` and performs identity operations:
 /// - `signup` creates a new homeserver user.
 /// - `signin` creates a homeserver session for an existing user.
@@ -124,10 +153,10 @@ impl Signer {
     }
 
     /// Approve all capabilities in a `pubkyauth://` auth request URL.
+    /// Resolves after the relay accepts the approval. The app exchanges the grant separately.
     #[wasm_bindgen(js_name = "approveAuthRequest")]
-    pub async fn approve_auth(&self, pubkyauth_url: String) -> JsResult<()> {
-        self.0.approve_auth(&pubkyauth_url).await?;
-        Ok(())
+    pub async fn approve_auth(&self, pubkyauth_url: String) -> JsResult<AuthApproval> {
+        Ok(AuthApproval(self.0.approve_auth(&pubkyauth_url).await?))
     }
 
     /// Approve selected capabilities in a `pubkyauth://` auth request URL.
@@ -144,23 +173,28 @@ impl Signer {
         &self,
         pubkyauth_url: String,
         approved_capabilities: String,
-    ) -> JsResult<()> {
+    ) -> JsResult<AuthApproval> {
         let capabilities =
             crate::wrappers::capabilities::parse_capabilities(&approved_capabilities)?;
-        self.0
+        let approval = self
+            .0
             .approve_auth_with_capabilities(&pubkyauth_url, &capabilities)
             .await?;
-        Ok(())
+        Ok(AuthApproval(approval))
     }
 
     /// Handle a `pubkyauth://` deep link.
     ///
     /// Auth requests are approved through their relay. A `direct_signup` link
     /// creates an account on its target homeserver.
+    /// Returns the delivered approval for auth links and `undefined` after direct signup.
     #[wasm_bindgen(js_name = "handleDeepLink")]
-    pub async fn handle_deeplink(&self, pubkyauth_url: String) -> JsResult<()> {
-        self.0.handle_deeplink(&pubkyauth_url).await?;
-        Ok(())
+    pub async fn handle_deeplink(&self, pubkyauth_url: String) -> JsResult<Option<AuthApproval>> {
+        Ok(self
+            .0
+            .handle_deeplink(&pubkyauth_url)
+            .await?
+            .map(AuthApproval))
     }
 
     /// Get a PKDNS actor bound to this signer's client & keypair (publishing enabled).

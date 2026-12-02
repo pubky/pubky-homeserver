@@ -102,7 +102,7 @@ async fn declining_keys_still_approves_storage() {
     let testnet = build_full_testnet().await;
     let (_, signer) = signed_up_user(&testnet).await;
     let flow = parent_flow(&testnet, Keypair::random());
-    signer
+    let approval = signer
         .approve_auth_with_capabilities(
             flow.authorization_url(),
             &"/pub/:rw,/priv/:rw".parse().unwrap(),
@@ -111,6 +111,12 @@ async fn declining_keys_still_approves_storage() {
         .unwrap();
 
     let parent = flow.await_parent_credential().await.unwrap();
+    assert_eq!(approval.grant_id.as_ref(), Some(&parent.claims().jti));
+    assert_eq!(
+        approval.client_id.as_ref(),
+        Some(&parent.claims().client_id)
+    );
+    assert_eq!(approval.capabilities.as_slice(), parent.claims().caps);
     assert_eq!(parent.claims().caps.len(), 2);
     assert_eq!(parent.encryption_keys().scopes().len(), 0);
 }

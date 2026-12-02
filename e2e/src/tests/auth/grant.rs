@@ -980,40 +980,46 @@ async fn root_session_can_list_and_revoke_scoped_grant() {
         .read_write("/pub/scoped.app/")
         .unwrap()
         .finish();
-    let auth = PubkyGrantAuthFlow::builder(
-        &scoped_caps,
-        AuthFlowKind::signin(),
-        ClientId::new("scoped.app").unwrap(),
-    )
-    .relay(http_relay_url)
-    .client(pubky.client().clone())
-    .start()
-    .unwrap();
-    signer
-        .approve_auth(&auth.authorization_url())
-        .await
+    let approve_request = async || {
+        let flow = PubkyGrantAuthFlow::builder(
+            &scoped_caps,
+            AuthFlowKind::signin(),
+            ClientId::new("scoped.app").unwrap(),
+        )
+        .relay(http_relay_url.clone())
+        .client(pubky.client().clone())
+        .start()
         .unwrap();
+        let approval = signer
+            .handle_deeplink(flow.authorization_url())
+            .await
+            .unwrap()
+            .unwrap();
+        (flow, approval.grant_id.unwrap())
+    };
+    let (auth, scoped_gid) = approve_request().await;
+    let (_pending, pending_gid) = approve_request().await;
+    assert_ne!(scoped_gid, pending_gid);
+    let manager = GrantManager::new(&root_session);
+    let root_gid = root_session.as_grant().unwrap().grant_id().await;
+    let before_exchange = manager.list().await.unwrap();
+    assert_eq!(before_exchange.len(), 1);
+    assert_eq!(before_exchange[0].grant_id, root_gid);
+
     let scoped_session = auth.await_approval().await.unwrap();
+    assert_eq!(
+        scoped_session.as_grant().unwrap().grant_id().await,
+        scoped_gid
+    );
 
     // Root can list grants — both sessions appear.
-    let grants = GrantManager::new(&root_session).list().await.unwrap();
-    assert!(
-        grants.len() >= 2,
-        "expected ≥2 grants, got {}",
-        grants.len()
-    );
-
-    let scoped_gid = scoped_session.as_grant().unwrap().grant_id().await;
-    assert!(
-        grants.iter().any(|g| g.grant_id == scoped_gid),
-        "scoped grant id should be present in list"
-    );
+    let grants = manager.list().await.unwrap();
+    assert!(grants.iter().any(|g| g.grant_id == root_gid));
+    assert!(grants.iter().any(|g| g.grant_id == scoped_gid));
+    assert!(!grants.iter().any(|g| g.grant_id == pending_gid));
 
     // Root revokes the scoped grant.
-    GrantManager::new(&root_session)
-        .revoke(&scoped_gid)
-        .await
-        .unwrap();
+    manager.revoke(&scoped_gid).await.unwrap();
 
     // Both the stale bearer and its recovery attempt must be rejected after revocation.
     let err = scoped_session
@@ -1061,12 +1067,9 @@ async fn root_session_can_list_and_revoke_scoped_grant() {
         .unwrap();
 
     // List shows only one grant now.
-    let grants_after = GrantManager::new(&root_session).list().await.unwrap();
-    assert!(
-        grants_after.len() < grants.len(),
-        "expected fewer grants after revocation, got {}",
-        grants_after.len()
-    );
+    let grants_after = manager.list().await.unwrap();
+    assert_eq!(grants_after.len(), 1);
+    assert_eq!(grants_after[0].grant_id, root_gid);
 }
 
 #[tokio::test]

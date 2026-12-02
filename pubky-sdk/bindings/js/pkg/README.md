@@ -239,8 +239,11 @@ for compatibility and expiry behavior.
 **Approve a pubkyauth request URL**
 
 ```js
-await signer.approveAuthRequest("pubkyauth://signin?caps=...&secret=...&relay=...");
+const { grantId, clientId, capabilities } = await signer.approveAuthRequest(authUrl);
 ```
+
+Both methods resolve after relay delivery. Cookie approvals have `undefined` IDs.
+To confirm a direct grant exchange, look for `grantId` in `await new GrantManager(rootSession).list()`.
 
 `approveAuthRequest()` approves every requested capability. To approve fewer
 scopes or actions, pass a capabilities string to `approveAuthWithCapabilities()`:
@@ -265,6 +268,9 @@ are approved through their relay (like `approveAuthRequest`), while a
 ```js
 await signer.handleDeepLink("pubkyauth://direct_signup?hs=...");
 ```
+
+Auth links resolve to the delivered approval. Direct signup resolves to `undefined`.
+In `Promise<void>` wrappers, await the signer call as a statement.
 
 ---
 
