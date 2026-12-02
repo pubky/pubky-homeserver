@@ -689,7 +689,7 @@ where
 
 /// The admin stream resumes each user from its own `user=<pk>:<cursor>` suffix:
 /// one user after their first event, the other from the beginning, private
-/// events included.
+/// events included. A global `cursor=` resumes every named user from that id.
 #[tokio::test]
 #[pubky_testnet::test]
 async fn admin_event_stream_resumes_per_user() {
@@ -723,31 +723,43 @@ async fn admin_event_stream_resumes_per_user() {
     }
     let (alice, bob) = (&users[0], &users[1]);
 
-    let body = PubkyHttpClient::new()
-        .unwrap()
-        .request(
-            Method::GET,
-            &format!("http://{admin_socket}/events-stream?user={alice}:1&user={bob}"),
-        )
-        .header("X-Admin-Password", &admin_password)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let alice_private = format!("pubky://{alice}/priv/alice.txt");
+    let bob_public = format!("pubky://{bob}/pub/bob.txt");
+    let bob_private = format!("pubky://{bob}/priv/bob.txt");
+    let cases = [
+        (
+            format!("user={alice}:1&user={bob}"),
+            vec![&alice_private, &bob_public, &bob_private],
+        ),
+        // A global cursor is the starting point of every named user.
+        (
+            format!("cursor=2&user={alice}&user={bob}"),
+            vec![&bob_public, &bob_private],
+        ),
+        (
+            format!("cursor=3&user={alice}&user={bob}"),
+            vec![&bob_private],
+        ),
+    ];
+    for (query, expected) in cases {
+        let body = PubkyHttpClient::new()
+            .unwrap()
+            .request(
+                Method::GET,
+                &format!("http://{admin_socket}/events-stream?{query}"),
+            )
+            .header("X-Admin-Password", &admin_password)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
 
-    let events: Vec<_> = body
-        .split_whitespace()
-        .filter(|word| word.starts_with("pubky://"))
-        .collect();
-    assert_eq!(
-        events,
-        [
-            format!("pubky://{alice}/priv/alice.txt"),
-            format!("pubky://{bob}/pub/bob.txt"),
-            format!("pubky://{bob}/priv/bob.txt"),
-        ],
-        "{body}"
-    );
+        let events: Vec<_> = body
+            .split_whitespace()
+            .filter(|word| word.starts_with("pubky://"))
+            .collect();
+        assert_eq!(events, expected, "{query}: {body}");
+    }
 }
