@@ -133,6 +133,7 @@ impl EventRepository {
         } else {
             sea_query::Order::Asc
         };
+        let limit = effective_list_limit(limit) as u64;
 
         let mut union_queries = Vec::new();
 
@@ -181,7 +182,21 @@ impl EventRepository {
                 }
             }
 
-            union_queries.push(statement);
+            // The page holds at most `limit` events of any one user, so each
+            // branch stops there. `idx_events_user_id` hands a user's events
+            // over in id order; without this the branch would read and sort
+            // everything after the cursor on every page.
+            statement
+                .order_by((EVENT_TABLE, EventIden::Id), order.clone())
+                .limit(limit);
+
+            // A subquery, because the builder leaves the first branch of a
+            // union unparenthesised and its `ORDER BY` would bind to the union.
+            let user_page = Query::select()
+                .column(sea_query::Asterisk)
+                .from_subquery(statement, "user_page")
+                .to_owned();
+            union_queries.push(user_page);
         }
 
         // Combine all user queries with UNION ALL and wrap in subquery
@@ -205,12 +220,21 @@ impl EventRepository {
             .column((subquery_alias.clone(), EventIden::ContentHash))
             .column((subquery_alias.clone(), UserIden::PublicKey))
             .order_by((subquery_alias, EventIden::Id), order)
-            .limit(effective_list_limit(limit) as u64)
+            .limit(limit)
             .to_owned();
 
         let (query, values) = combined_query.build_sqlx(PostgresQueryBuilder);
         let con = executor.get_con().await?;
-        let events: Vec<EventEntity> = sqlx::query_as_with(&query, values).fetch_all(con).await?;
+        // Not cached as a prepared statement: after five runs Postgres may
+        // switch a cached statement to a generic plan, which cannot turn a
+        // bound path prefix into an index range and instead reads each user's
+        // whole history looking for a page of matches. The global query's
+        // generic plan costs far more than its custom ones, so Postgres does
+        // not pick it and that statement stays cached.
+        let events: Vec<EventEntity> = sqlx::query_as_with(&query, values)
+            .persistent(false)
+            .fetch_all(con)
+            .await?;
         Ok(events)
     }
 
@@ -263,23 +287,17 @@ impl EventRepository {
         Ok(events)
     }
 
-    /// Get **all** events (public and private) by a single global cursor, with optional reverse,
-    /// path, and user-id filters. `path_filters` is a union — an event is returned if it matches
-    /// **any** of them (empty = no path restriction); each uses [`PathFilter`] file-vs-directory
-    /// matching. Backs the admin events stream.
+    /// Get **all** events (public and private) of every user by a single global cursor, with
+    /// optional reverse and path filters. `path_filters` is a union — an event is returned if it
+    /// matches **any** of them (empty = no path restriction); each uses [`PathFilter`]
+    /// file-vs-directory matching. Backs the event streams that name no user.
     pub async fn get_all_filtered_by_cursor<'a>(
         cursor: Option<EventCursor>,
         limit: Option<u16>,
         reverse: bool,
         path_filters: &[PathFilter],
-        user_ids: Option<&[i32]>,
         executor: &mut UnifiedExecutor<'a>,
     ) -> Result<Vec<EventEntity>, sqlx::Error> {
-        // An explicit empty user filter matches nothing; short-circuit before querying.
-        if matches!(user_ids, Some(ids) if ids.is_empty()) {
-            return Ok(Vec::new());
-        }
-
         let limit = effective_list_limit(limit);
         let order = if reverse { Order::Desc } else { Order::Asc };
 
@@ -320,12 +338,6 @@ impl EventRepository {
                 path_condition = path_condition.add(filter.to_condition());
             }
             statement = statement.cond_where(path_condition).to_owned();
-        }
-
-        if let Some(ids) = user_ids {
-            statement = statement
-                .and_where(Expr::col((EVENT_TABLE, EventIden::User)).is_in(ids.iter().copied()))
-                .to_owned();
         }
 
         let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
@@ -649,5 +661,69 @@ mod tests {
         assert!(events
             .iter()
             .all(|e| !e.path.path().as_str().starts_with("/priv/")));
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_get_by_user_cursors_pages_across_users_in_id_order() {
+        let db = SqlDb::test().await;
+        let user_service = UserService::new(db.clone());
+        let ka = Keypair::random().public_key();
+        let kb = Keypair::random().public_key();
+        let ua = user_service.create(&ka).await.unwrap();
+        let ub = user_service.create(&kb).await.unwrap();
+
+        // Ids 1..=6: three of A's events, then one of B's, then two more of A's,
+        // so a page of three must take from both users' own pages.
+        let mut ids = Vec::new();
+        for (k, uid) in [
+            (&ka, ua.id),
+            (&ka, ua.id),
+            (&ka, ua.id),
+            (&kb, ub.id),
+            (&ka, ua.id),
+            (&ka, ua.id),
+        ] {
+            let path = EntryPath::new(k.clone(), StoragePath::new("/pub/x").unwrap());
+            let event_type = EventType::Put {
+                content_hash: Hash::from_bytes([0; 32]),
+            };
+            let event = EventRepository::create(uid, event_type, &path, &mut db.pool().into())
+                .await
+                .unwrap();
+            ids.push(event.id);
+        }
+
+        let page = |user_cursors: Vec<(i32, Option<EventCursor>)>, reverse: bool| {
+            let db = db.clone();
+            async move {
+                EventRepository::get_by_user_cursors(
+                    user_cursors,
+                    Some(3),
+                    reverse,
+                    &[],
+                    &mut db.pool().into(),
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|event| event.id)
+                .collect::<Vec<u64>>()
+            }
+        };
+
+        // A resumes after its first event, B from the beginning. A has four
+        // events left, more than the page holds.
+        let a_cursor = Some(EventCursor::new(ids[0]));
+        assert_eq!(
+            page(vec![(ua.id, a_cursor), (ub.id, None)], false).await,
+            vec![ids[1], ids[2], ids[3]]
+        );
+        // Reverse pages run from the newest event down, each user below its cursor.
+        let a_cursor = Some(EventCursor::new(ids[5]));
+        assert_eq!(
+            page(vec![(ua.id, a_cursor), (ub.id, None)], true).await,
+            vec![ids[4], ids[3], ids[2]]
+        );
     }
 }
