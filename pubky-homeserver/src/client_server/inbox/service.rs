@@ -147,9 +147,15 @@ impl Inbox {
     /// over days belongs to a recipient who has been offline.
     ///
     /// It runs after the send's transaction and turn ended, so a flood of
-    /// sends to a full inbox doesn't hold locks while it's measured. Best
-    /// effort: if the measurement fails, it logs that instead.
+    /// sends to a full inbox doesn't hold locks while it's measured. Its
+    /// query takes a query slot, so such a flood can't take more connections
+    /// than fetches and acknowledgments may. Best effort: if the measurement
+    /// fails, it logs that instead.
     async fn measure_full_inbox(&self, ping: &PingSubmission) {
+        let Ok(_query_slot) = self.query_slots.acquire().await else {
+            tracing::warn!("no query slot came free in time to measure a full inbox");
+            return;
+        };
         match repository::inbox_origin_spread(&self.db, &ping.recipient, &ping.inbox).await {
             Ok(spread) => self.metrics.record_full_inbox(
                 spread.origins,
@@ -168,9 +174,10 @@ impl Inbox {
     /// and rechecks the database every [`RECHECK_INTERVAL`] in case a
     /// notification was lost. It ends early, with whatever is pending, when
     /// `shutdown` is cancelled, or when a newer long poll of the same grant
-    /// ends it. No database connection is held while waiting. A ping the
-    /// query doesn't ask for wakes the fetch too, which then finds nothing
-    /// new and waits again.
+    /// ends it. No database connection is held while waiting, and each check
+    /// of the database takes a query slot; see
+    /// [`query_slots`](super::query_slots). A ping the query doesn't ask for
+    /// wakes the fetch too, which then finds nothing new and waits again.
     ///
     /// The caller must check the recipient's session again before it returns
     /// the pings, because the session can end while the fetch waits.
@@ -185,6 +192,8 @@ impl Inbox {
     /// - [`FetchError::TooManyLongPolls`] instead of waiting, if the grant or
     ///   the recipient has too many waiting polls that can't be ended; see
     ///   [`LongPolls`](super::long_polls::LongPolls).
+    /// - [`FetchError::NoQuerySlot`] if a check of the database gets no query
+    ///   slot in time.
     pub(super) async fn fetch_pings(
         &self,
         recipient: &PublicKey,
@@ -214,8 +223,10 @@ impl Inbox {
         let mut long_poll: Option<LongPoll> = None;
 
         loop {
-            let pending =
-                repository::fetch_pending_pings(&self.db, recipient, &scope, query).await?;
+            let pending = {
+                let _query_slot = self.query_slots.acquire().await?;
+                repository::fetch_pending_pings(&self.db, recipient, &scope, query).await?
+            };
             let wait_is_over = Instant::now() >= deadline
                 || shutdown.is_cancelled()
                 || long_poll.as_ref().is_some_and(LongPoll::is_ended);
@@ -250,8 +261,10 @@ impl Inbox {
     /// Every entry is counted in the metrics as removed or ignored.
     ///
     /// # Errors
-    /// [`AcknowledgeError::InvalidBatch`] unless there are 1 to
-    /// [`ACK_BATCH_MAX_ENTRIES`] acknowledgments.
+    /// - [`AcknowledgeError::InvalidBatch`] unless there are 1 to
+    ///   [`ACK_BATCH_MAX_ENTRIES`] acknowledgments.
+    /// - [`AcknowledgeError::NoQuerySlot`] if the removal gets no query slot
+    ///   in time; see [`query_slots`](super::query_slots).
     pub(super) async fn acknowledge_pings(
         &self,
         recipient: &PublicKey,
@@ -265,8 +278,10 @@ impl Inbox {
             .iter()
             .filter(|ack| capabilities.permits(ack.inbox.as_storage_path(), Action::Write))
             .collect();
-        let removed =
-            repository::delete_acknowledged_pings(&self.db, recipient, &permitted).await?;
+        let removed = {
+            let _query_slot = self.query_slots.acquire().await?;
+            repository::delete_acknowledged_pings(&self.db, recipient, &permitted).await?
+        };
         self.metrics
             .record_acknowledgment(acknowledgments.len() as u64, removed);
         Ok(())

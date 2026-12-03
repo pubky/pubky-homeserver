@@ -3,11 +3,12 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::http::{Method, StatusCode};
+use futures_util::future::join_all;
 use pubky_common::{capabilities::Capability, crypto::Keypair};
 use serde_json::{json, Value};
 
 use super::support::{inbox_path, ping, TestApp, TestRecipient, TestSender};
-use crate::client_server::inbox::limits::MAX_LONG_POLLS_PER_GRANT;
+use crate::client_server::inbox::limits::{MAX_LONG_POLLS_PER_GRANT, QUERY_SLOT_TIMEOUT};
 
 /// A waiting fetch rechecks the database every 5 seconds. One that returns
 /// within this time was woken by a notification.
@@ -555,10 +556,19 @@ async fn a_sender_holds_at_most_the_sender_limit_across_recipients() {
 #[tokio::test]
 #[pubky_test_utils::test]
 async fn a_full_homeserver_rejects_new_pings_but_accepts_replacements() {
-    let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_total = 1).await;
+    let app = TestApp::with_inbox_config(|inbox| {
+        inbox.max_pending_total = 1;
+        // No other limit may exceed the homeserver's.
+        inbox.max_pending_per_recipient = 1;
+        inbox.max_pending_per_inbox = 1;
+        inbox.max_pending_per_origin_ip = 1;
+        inbox.max_pending_per_sender = 1;
+    })
+    .await;
     let (sender, recipient) = sender_and_recipient(&app).await;
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 
+    // The homeserver's limit is reported before the others this ping exceeds.
     let rejected = app
         .send_ping(&TestSender::new(), &ping(&recipient, "s1", "x"))
         .await;
@@ -823,8 +833,49 @@ async fn the_inbox_is_advertised_and_can_be_disabled() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
+async fn fetches_stalled_by_the_database_leave_connections_for_other_requests() {
+    let app = TestApp::new().await;
+    let recipient = app.sign_up_recipient().await;
+    let pool = app.context.sql_db.pool();
+    let pool_size = pool.options().get_max_connections() as usize;
+    let query_slots = pool_size / 4;
+    // A lock on the pings table stalls the query of every fetch.
+    let mut table_lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE inbox_pings IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *table_lock)
+        .await
+        .unwrap();
+
+    let fetches = join_all((0..pool_size).map(|_| app.fetch(&recipient.grant_token, "")));
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The stalled fetches hold only their share of the pool, so a query
+        // that doesn't touch the pings still gets a connection at once.
+        let other_query = sqlx::query("SELECT count(*) FROM users").execute(pool);
+        tokio::time::timeout(Duration::from_secs(1), other_query)
+            .await
+            .expect("a connection is free")
+            .unwrap();
+        // The fetches without a query slot give up before the lock is gone.
+        tokio::time::sleep(QUERY_SLOT_TIMEOUT + Duration::from_millis(300)).await;
+        table_lock.rollback().await.unwrap();
+    };
+    let (responses, ()) = tokio::join!(fetches, meanwhile);
+
+    let answered = responses
+        .iter()
+        .filter(|response| response.status == StatusCode::OK);
+    let gave_up = responses
+        .iter()
+        .filter(|response| response.error_code() == "storage_unavailable");
+    assert_eq!(answered.count(), query_slots);
+    assert_eq!(gave_up.count(), pool_size - query_slots);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
 async fn the_metrics_report_pending_pings_and_their_limit() {
-    let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_total = 1234).await;
+    let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_total = 12_345).await;
     let (sender, recipient) = sender_and_recipient(&app).await;
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 
@@ -838,7 +889,7 @@ async fn the_metrics_report_pending_pings_and_their_limit() {
             .to_owned()
     };
     assert_eq!(sample("inbox_pending_pings"), "1");
-    assert_eq!(sample("inbox_pending_pings_limit"), "1234");
+    assert_eq!(sample("inbox_pending_pings_limit"), "12345");
     assert_eq!(sample("inbox_pings_sent_total"), "1");
 }
 

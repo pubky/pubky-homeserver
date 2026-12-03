@@ -2,7 +2,8 @@
 
 use super::{
     capacity::CapacityExceeded, long_polls::TooManyLongPolls, ping_proof::PingProofError,
-    rate_limit::RateLimited, send_queue::NoSendTurn, types::InvalidPingPayload,
+    query_slots::NoQuerySlot, rate_limit::RateLimited, send_queue::NoSendTurn,
+    types::InvalidPingPayload,
 };
 
 /// Why a send wasn't stored.
@@ -66,6 +67,9 @@ pub(crate) enum FetchError {
     /// polls, and none can be ended yet.
     #[error("too many long polls are waiting for the same grant or recipient")]
     TooManyLongPolls(TooManyLongPolls),
+    /// The fetch's query didn't get a slot in time.
+    #[error(transparent)]
+    NoQuerySlot(#[from] NoQuerySlot),
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
 }
@@ -76,6 +80,9 @@ pub(crate) enum AcknowledgeError {
     /// The batch is empty, or has more entries than one request can carry.
     #[error("the batch is empty or too large")]
     InvalidBatch,
+    /// The acknowledgment's query didn't get a slot in time.
+    #[error(transparent)]
+    NoQuerySlot(#[from] NoQuerySlot),
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
 }

@@ -19,7 +19,7 @@ use crate::{
         sql::{DatabaseMode, Migrator, PgEventListener, SqlDb},
     },
     services::events_service::EventsService,
-    ConfigToml, PersistentDataDir,
+    ConfigToml, InvalidInboxToml, PersistentDataDir,
 };
 use pubky_common::crypto::Keypair;
 use std::path::PathBuf;
@@ -65,6 +65,9 @@ pub enum AppContextBuildError {
     /// Failed to initialize metrics.
     #[error("Failed to initialize metrics: {0}")]
     Metrics(MetricsInitError),
+    /// The `[inbox]` configuration is invalid.
+    #[error(transparent)]
+    InboxConfig(InvalidInboxToml),
     /// Failed to start the inbox.
     #[error("Failed to start the inbox: {0}")]
     Inbox(sqlx::Error),
@@ -230,6 +233,13 @@ impl AppContext {
         keypair: Keypair,
         db_mode: DatabaseMode,
     ) -> Result<Self, AppContextBuildError> {
+        // Parsing a config file validates `[inbox]`, but a config built in
+        // code hasn't been through that.
+        config
+            .inbox
+            .validate()
+            .map_err(AppContextBuildError::InboxConfig)?;
+
         let sql_db = SqlDb::connect(db_mode)
             .await
             .map_err(AppContextBuildError::SqlDb)?;
@@ -463,6 +473,26 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("db_server"), "{message}");
         assert!(!message.contains("secret-password"), "{message}");
+    }
+
+    /// A config built in code skips the validation that parsing a file runs.
+    /// The inbox divides by this rate, so it must not start with it.
+    #[tokio::test]
+    async fn an_invalid_inbox_config_built_in_code_is_rejected() {
+        let mut config = ConfigToml::minimal_test_config();
+        config.inbox.sends_per_origin_ip_per_minute = 0;
+
+        let error = AppContext::new_ephemeral(config, Keypair::random(), None)
+            .await
+            .err()
+            .expect("an invalid inbox config should be rejected");
+
+        assert!(matches!(error, AppContextBuildError::InboxConfig(_)));
+        let message = error.to_string();
+        assert!(
+            message.contains("sends_per_origin_ip_per_minute"),
+            "{message}"
+        );
     }
 
     /// Configs built from the embedded defaults carry the default

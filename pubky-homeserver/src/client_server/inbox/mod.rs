@@ -106,6 +106,7 @@ mod metrics;
 mod notifier;
 mod pending_ping_total;
 mod ping_proof;
+mod query_slots;
 mod rate_limit;
 mod repository;
 mod send_queue;
@@ -127,9 +128,16 @@ use sqlx::PgPool;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use self::{
-    capacity::PingCapacity, client_ip_hash::IpHashPepper, limits::SEND_TURN_TIMEOUT,
-    long_polls::LongPolls, metrics::InboxMetrics, notifier::PingNotifier, send_queue::SendQueues,
-    send_rate::SendRateLimit, ttl::TtlPolicy,
+    capacity::PingCapacity,
+    client_ip_hash::IpHashPepper,
+    limits::{QUERY_SLOT_TIMEOUT, SEND_TURN_TIMEOUT},
+    long_polls::LongPolls,
+    metrics::InboxMetrics,
+    notifier::PingNotifier,
+    query_slots::QuerySlots,
+    send_queue::SendQueues,
+    send_rate::SendRateLimit,
+    ttl::TtlPolicy,
 };
 use crate::{client_server::auth::AuthState, observability::Metrics, InboxToml};
 
@@ -148,6 +156,8 @@ pub(crate) struct Inbox {
     capacity: PingCapacity,
     send_rate_limit: SendRateLimit,
     send_queues: SendQueues,
+    /// Bounds the connections that fetches and acknowledgments use.
+    query_slots: QuerySlots,
     ip_hash_pepper: IpHashPepper,
     ttl_policy: TtlPolicy,
     metrics: InboxMetrics,
@@ -161,6 +171,8 @@ impl Inbox {
     /// count, the pruning of the send rates, and the cleanup of expired
     /// pings. The proofs senders sign must name `keypair`'s public key, and
     /// the client IP hashes are keyed with a secret derived from it.
+    ///
+    /// `config` must be valid; see [`InboxToml::validate`].
     ///
     /// # Errors
     /// Fails if the notifier can't connect or the pings can't be counted.
@@ -177,7 +189,7 @@ impl Inbox {
 
         let notifier = PingNotifier::start(&db, inbox_metrics.clone(), stop.clone()).await?;
         let capacity = PingCapacity::start(&db, config, stop.clone()).await?;
-        let send_queues = SendQueues::new(db.options().get_max_connections(), SEND_TURN_TIMEOUT);
+        let pool_size = db.options().get_max_connections();
         tokio::spawn(cleanup::run_cleanup_worker(
             db.clone(),
             inbox_metrics.clone(),
@@ -192,7 +204,8 @@ impl Inbox {
             long_polls: LongPolls::new(inbox_metrics.clone()),
             capacity,
             send_rate_limit: SendRateLimit::start(config, stop.clone()),
-            send_queues,
+            send_queues: SendQueues::new(pool_size, SEND_TURN_TIMEOUT),
+            query_slots: QuerySlots::new(pool_size, QUERY_SLOT_TIMEOUT),
             ip_hash_pepper: IpHashPepper::derive_from(keypair),
             ttl_policy: TtlPolicy::new(config),
             metrics: inbox_metrics,

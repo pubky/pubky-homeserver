@@ -74,9 +74,13 @@ pub(crate) struct InboxMetrics {
 
 impl InboxMetrics {
     /// Registers the inbox's instruments with the homeserver's metrics.
+    ///
+    /// The failure counters are exported as 0 from the start. A counter that
+    /// first appears with its first failure shows no increase to an alert
+    /// that watches for one.
     pub(crate) fn new(metrics: &Metrics) -> Self {
         let meter = metrics.meter();
-        Self {
+        let inbox_metrics = Self {
             pings_sent: meter
                 .u64_counter("inbox_pings_sent")
                 .with_description("Accepted sends, by whether they created a ping or replaced one")
@@ -128,7 +132,17 @@ impl InboxMetrics {
                 .u64_counter("inbox_ping_listener_errors")
                 .with_description("Failures of the connection that wakes waiting fetches")
                 .build(),
+        };
+        inbox_metrics.cleanup_failures.add(0, &[]);
+        for error in [
+            ListenerError::ConnectionLost,
+            ListenerError::ReconnectFailed,
+        ] {
+            inbox_metrics
+                .ping_listener_errors
+                .add(0, &[KeyValue::new("error", error.label())]);
         }
+        inbox_metrics
     }
 
     /// Reports the estimate of the pending pings and its limit at every
@@ -226,6 +240,11 @@ impl TestMetrics {
     /// `series`, for example `inbox_pings_expired_total`, or 0 if it wasn't
     /// recorded yet.
     pub(crate) fn sample(&self, series: &str) -> f64 {
+        self.exported_sample(series).unwrap_or(0.0)
+    }
+
+    /// Like [`Self::sample`], but `None` if the series isn't exported.
+    pub(crate) fn exported_sample(&self, series: &str) -> Option<f64> {
         let text = self.homeserver.render().expect("metrics render");
         text.lines()
             .filter(|line| !line.starts_with('#'))
@@ -234,8 +253,24 @@ impl TestMetrics {
                     .is_some_and(|rest| rest.starts_with(['{', ' ', ',']))
             })
             .and_then(|line| line.rsplit(' ').next())
-            .map_or(0.0, |value| {
-                value.parse().expect("a metric value is a number")
-            })
+            .map(|value| value.parse().expect("a metric value is a number"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_failure_counters_are_exported_before_the_first_failure() {
+        let metrics = TestMetrics::new();
+
+        for series in [
+            "inbox_cleanup_failures_total",
+            r#"inbox_ping_listener_errors_total{error="connection_lost""#,
+            r#"inbox_ping_listener_errors_total{error="reconnect_failed""#,
+        ] {
+            assert_eq!(metrics.exported_sample(series), Some(0.0), "{series}");
+        }
     }
 }

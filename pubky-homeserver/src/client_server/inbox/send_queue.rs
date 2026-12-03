@@ -45,7 +45,7 @@ pub(crate) struct SendQueues {
     senders: KeyedQueues<PublicKey>,
     recipients: KeyedQueues<PublicKey>,
     /// Limits concurrent send transactions to half the pool, so sends always
-    /// leave connections for fetches and acknowledgments.
+    /// leave connections for everything else.
     transaction_slots: Arc<Semaphore>,
     /// How long a send waits for its turn before it gives up.
     turn_timeout: Duration,

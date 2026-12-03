@@ -63,6 +63,10 @@ pub(crate) const SEND_QUEUE_MAX_LENGTH: usize = 32;
 /// keep up, and piling up more requests wouldn't help.
 pub(crate) const SEND_TURN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a fetch or an acknowledgment waits in memory for a query slot
+/// before it gives up with `503 storage_unavailable`, for the same reason.
+pub(crate) const QUERY_SLOT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The `Retry-After` of a send rejected for capacity, in seconds. It's
 /// advisory: capacity frees up when recipients acknowledge pings or pings
 /// expire, which the inbox can't predict, so a retry after this delay can

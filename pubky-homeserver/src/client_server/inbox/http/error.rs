@@ -21,6 +21,7 @@ use crate::client_server::inbox::{
         CAPACITY_RETRY_AFTER_SECONDS, PATH_MAX_BYTES, PAYLOAD_MAX_BYTES, SEND_QUEUE_RETRY_AFTER,
     },
     ping_proof::PingProofError,
+    query_slots::NoQuerySlot,
     send_queue::NoSendTurn,
     types::InvalidPingPayload,
 };
@@ -303,6 +304,7 @@ impl From<FetchError> for ApiError {
             FetchError::InvalidQuery => Self::invalid_request(),
             FetchError::InboxNotPermitted => Self::path_not_permitted(),
             FetchError::TooManyLongPolls(rejected) => Self::rate_limited(rejected.retry_after),
+            FetchError::NoQuerySlot(no_slot) => Self::from(no_slot),
             FetchError::Storage(error) => Self::from(error),
         }
     }
@@ -312,8 +314,19 @@ impl From<AcknowledgeError> for ApiError {
     fn from(error: AcknowledgeError) -> Self {
         match error {
             AcknowledgeError::InvalidBatch => Self::invalid_request(),
+            AcknowledgeError::NoQuerySlot(no_slot) => Self::from(no_slot),
             AcknowledgeError::Storage(error) => Self::from(error),
         }
+    }
+}
+
+impl From<NoQuerySlot> for ApiError {
+    fn from(_: NoQuerySlot) -> Self {
+        tracing::warn!(
+            "an inbox fetch or acknowledgment got no query slot in time; the database may be \
+             overloaded"
+        );
+        Self::storage_unavailable()
     }
 }
 
