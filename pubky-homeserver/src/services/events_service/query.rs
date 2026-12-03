@@ -2,8 +2,8 @@
 //!
 //! Both streams take the same `cursor`, repeatable `user`, `limit`, `live`,
 //! `reverse` and repeatable `path` parameters and resume in one of two ways
-//! ([`Resume`]). The servers differ only in auth and visibility, which the
-//! routes apply after parsing.
+//! ([`Resume`]). The servers differ only in auth, visibility and the client's
+//! default limit, which the routes apply after parsing.
 
 use pubky_common::crypto::PublicKey;
 use url::form_urlencoded;
@@ -123,7 +123,9 @@ impl EventStreamQuery {
     pub(crate) fn parse(query: &str) -> Result<Self, EventStreamError> {
         let mut user_cursors: Vec<(PublicKey, Option<EventCursor>)> = Vec::new();
         let mut cursor = None;
-        let mut shared = SharedParams::default();
+        let mut limit = None;
+        let (mut live, mut reverse) = (false, false);
+        let mut paths: Vec<StoragePath> = Vec::new();
 
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
@@ -134,13 +136,13 @@ impl EventStreamQuery {
                     };
                     let pubkey = parse_public_key(pubkey)?;
                     let suffix = suffix.map(parse_cursor).transpose()?;
-                    let known = user_cursors.iter().position(|(known, _)| *known == pubkey);
-                    match known {
+                    let position = user_cursors.iter().position(|(user, _)| *user == pubkey);
+                    match position {
                         // A bare repeat must not drop a suffix given earlier, or
                         // `user=<pk>:10&user=<pk>` would silently restart that user
                         // from the beginning.
-                        Some(known) => {
-                            let known = &mut user_cursors[known].1;
+                        Some(position) => {
+                            let known = &mut user_cursors[position].1;
                             *known = suffix.or(*known);
                         }
                         // Checked here, like the path cap, so the search for
@@ -152,11 +154,33 @@ impl EventStreamQuery {
                     }
                 }
                 "cursor" if !value.is_empty() => cursor = Some(parse_cursor(&value)?),
-                key => shared.parse(key, &value)?,
+                "limit" => limit = Some(parse_limit(&value)?),
+                "live" => live = is_true(&value),
+                "reverse" => reverse = is_true(&value),
+                "path" if !value.is_empty() => {
+                    // A repeated path counts once towards `MAX_EVENT_STREAM_PATHS`.
+                    // Checked here, not after the loop, so the search for repeats
+                    // never runs over more than the maximum.
+                    let path = parse_path(&value)?;
+                    if !paths.contains(&path) {
+                        if paths.len() == MAX_EVENT_STREAM_PATHS {
+                            return Err(EventStreamError::TooManyPaths);
+                        }
+                        paths.push(path);
+                    }
+                }
+                _ => {}
             }
         }
 
-        let mode = shared.mode()?;
+        // The incompatible combination is rejected here so nothing downstream
+        // can represent it.
+        let mode = match (live, reverse) {
+            (false, false) => Mode::Forward,
+            (true, false) => Mode::ForwardLive,
+            (false, true) => Mode::Reverse,
+            (true, true) => return Err(EventStreamError::LiveWithReverse),
+        };
 
         let has_suffix = user_cursors.iter().any(|(_, suffix)| suffix.is_some());
         if cursor.is_some() && has_suffix {
@@ -166,11 +190,7 @@ impl EventStreamQuery {
         let resume = if all_users {
             Resume::Global { cursor }
         } else {
-            // The events are the same as one query filtered by user would
-            // give, but the per-user query reads only the named users' rows
-            // through `idx_events_user_path_id`, where
-            // `user IN (..) ORDER BY id LIMIT n` can walk the primary key past
-            // every other user's events.
+            // A global cursor is each named user's starting point.
             let user_cursors = user_cursors
                 .into_iter()
                 .map(|(pubkey, suffix)| (pubkey, suffix.or(cursor)));
@@ -179,63 +199,10 @@ impl EventStreamQuery {
 
         Ok(Self {
             resume,
-            limit: shared.limit,
+            limit,
             mode,
-            paths: shared.paths,
+            paths,
         })
-    }
-}
-
-/// The parameters both streams accept, accumulated while walking the query.
-#[derive(Default)]
-struct SharedParams {
-    limit: Option<u16>,
-    live: bool,
-    reverse: bool,
-    paths: Vec<StoragePath>,
-}
-
-impl SharedParams {
-    /// Consume one key/value pair. Unknown keys are ignored.
-    fn parse(&mut self, key: &str, value: &str) -> Result<(), EventStreamError> {
-        match key {
-            "limit" => {
-                let parsed = value
-                    .parse::<u16>()
-                    .map_err(|_| EventStreamError::InvalidLimit(value.to_string()))?;
-                if parsed == 0 {
-                    return Err(EventStreamError::ZeroLimit);
-                }
-                self.limit = Some(parsed);
-            }
-            "live" => self.live = is_true(value),
-            "reverse" => self.reverse = is_true(value),
-            "path" if !value.is_empty() => {
-                // A repeated path counts once towards `MAX_EVENT_STREAM_PATHS`.
-                // Checked here, not after the loop, so the search for repeats
-                // never runs over more than the maximum.
-                let path = parse_path(value)?;
-                if !self.paths.contains(&path) {
-                    if self.paths.len() == MAX_EVENT_STREAM_PATHS {
-                        return Err(EventStreamError::TooManyPaths);
-                    }
-                    self.paths.push(path);
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Collapse the two flags into a mode; the incompatible combination is
-    /// rejected here so nothing downstream can represent it.
-    fn mode(&self) -> Result<Mode, EventStreamError> {
-        match (self.live, self.reverse) {
-            (false, false) => Ok(Mode::Forward),
-            (true, false) => Ok(Mode::ForwardLive),
-            (false, true) => Ok(Mode::Reverse),
-            (true, true) => Err(EventStreamError::LiveWithReverse),
-        }
     }
 }
 
@@ -255,6 +222,14 @@ pub(crate) fn parse_cursor(value: &str) -> Result<EventCursor, EventStreamError>
         .ok()
         .filter(|cursor| i64::try_from(cursor.id()).is_ok())
         .ok_or_else(|| EventStreamError::InvalidCursor(value.to_string()))
+}
+
+fn parse_limit(value: &str) -> Result<u16, EventStreamError> {
+    match value.parse::<u16>() {
+        Ok(0) => Err(EventStreamError::ZeroLimit),
+        Ok(limit) => Ok(limit),
+        Err(_) => Err(EventStreamError::InvalidLimit(value.to_string())),
+    }
 }
 
 fn parse_path(value: &str) -> Result<StoragePath, EventStreamError> {
