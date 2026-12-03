@@ -5,6 +5,7 @@ import {
   AuthFlowKind,
   ChildGrantRequest,
   Pubky,
+  setLogLevel,
   type Capabilities,
   type GrantAuthFlow,
   type Path,
@@ -14,6 +15,7 @@ import {
 
 const CALLBACK_PREFIX = "/auth/callback";
 const root = document.documentElement.dataset;
+setLogLevel("warn");
 const sdk = Pubky.testnet();
 
 // The callback page finishes the sign-in first, so nothing below sees the fragment.
@@ -31,11 +33,20 @@ function takeFault(name: string): boolean {
 }
 const realFetch = globalThis.fetch;
 let releaseExchange: (() => void) | undefined;
+let releaseLogout: (() => void) | undefined;
 globalThis.fetch = async (input, init) => {
   const request = input instanceof Request ? input : new Request(input, init);
   const isSession = new URL(request.url).pathname === "/auth/grant/session";
+  if (isSession && request.method === "DELETE" && takeFault("holdLogout")) {
+    await new Promise<void>(resolve => { releaseLogout = resolve; });
+    releaseLogout = undefined;
+  }
   if (isSession && request.method === "DELETE" && !takeFault("allowLogout") && takeFault("failLogout")) {
     throw new TypeError("Simulated failed sign-out request");
+  }
+  if (isSession && request.method === "POST" && takeFault("unavailableExchange")) {
+    // A response the SDK can read needs a URL, so the harness origin serves it.
+    return await realFetch(`${location.origin}/unavailable`);
   }
   const url = new URL(request.url);
   const response = url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname)
@@ -59,6 +70,9 @@ globalThis.fetch = async (input, init) => {
 };
 const realPut = IDBObjectStore.prototype.put;
 IDBObjectStore.prototype.put = function (value: any, key?: IDBValidKey) {
+  if (this.name === "redirectFlows" && value?.status === "cancelled" && takeFault("failCancel")) {
+    this.transaction.abort();
+  }
   if (this.name === "redirectFlows" && value?.logoutRecord && takeFault("failPrepare")) {
     throw new DOMException("Simulated interrupted exchange preparation", "QuotaExceededError");
   }
@@ -153,6 +167,11 @@ const parentApp = {
   async finishParent() {
     const parent = await parentFlow!.awaitParentGrant();
     return { id: (await sdk.parentGrantStore.save(parent)).id, capabilities: parent.capabilities };
+  },
+  /** Let an app the user removed sign in again, after the user confirms. */
+  async reconnect(clientId: string) {
+    const [saved] = await sdk.parentGrantStore.list();
+    await sdk.parentGrantStore.reconnectApp(saved.id, clientId);
   },
   /** Answer one request twice, as a holder replaying it would, without navigating. */
   async issueTwice(authorizationUrl: string) {
@@ -257,6 +276,8 @@ const app = {
   clearAll: () => sdk.browserSessionStore.clearAll(),
   exchangeHeld: () => releaseExchange !== undefined,
   releaseExchange: () => releaseExchange?.(),
+  logoutHeld: () => releaseLogout !== undefined,
+  releaseLogout: () => releaseLogout?.(),
   /** Save the in-memory session again, as a stale tab would. */
   save: async () => (await sdk.browserSessionStore.save(current!)).id,
   arm: (fault: string) => localStorage.setItem(`fault:${fault}`, "1"),

@@ -502,6 +502,12 @@ impl PubkyRedirectAuthFlow {
     /// with the same approval, for example after a lost response, replaces the
     /// child's bearer instead of creating another child.
     ///
+    /// A [`RequestError::Server`](crate::errors::RequestError::Server) with a
+    /// `4xx` status other than `408` and `429` is final, for example a blocked
+    /// app or a revoked parent: discard the saved flow and start a new sign-in.
+    /// Retry other failures, such as a network error or a `5xx`, with the same
+    /// approval.
+    ///
     /// # Errors
     /// - Rejects an approval that [`Self::accept`] returned for another request.
     /// - Propagates homeserver lookup, transport and server errors.

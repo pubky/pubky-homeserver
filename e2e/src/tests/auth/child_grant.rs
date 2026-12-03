@@ -6,7 +6,10 @@
 
 use super::*;
 use pubky_testnet::pubky_common::auth::{
-    grant::{ChildGrantClaims, GrantClaims},
+    grant::{
+        ChildGrantClaims, GrantClaims, MAX_ACTIVE_CHILDREN_PER_PARENT, MAX_GRANT_CAPABILITIES_LEN,
+        MAX_PARENT_GRANT_LIFETIME_SECS,
+    },
     grant_session_responses::{GrantKind, GrantSessionResponse},
     jws::{
         sign_jws, GrantId, PopNonce, CHILD_GRANT_JWS_TYP, PARENT_GRANT_JWS_TYP, POP_JWS_TYP,
@@ -15,7 +18,10 @@ use pubky_testnet::pubky_common::auth::{
     pop::{PopProofClaims, ReconnectProofClaims},
 };
 use serde_json::json;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const CHAT: &str = "chat";
 const SHOP: &str = "https://shop.example/auth/callback";
@@ -277,10 +283,19 @@ async fn rejected_chains_return_their_documented_statuses() {
     );
 
     // A changed child under an ID that is already recorded.
-    d.exchange(&app).await;
+    let active = d.exchange(&app).await;
     let mut changed = d.app(CHAT, "/priv/chat/:r");
     changed.child.grant.jti = app.child.grant.jti.clone();
     assert_eq!(d.exchange_status(&changed).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        d.delete_session(&d.chain_body(&changed)).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        d.storage_status(Method::PUT, "/priv/chat/after-signout", &active.token)
+            .await,
+        StatusCode::CREATED
+    );
 }
 
 #[tokio::test]
@@ -292,12 +307,138 @@ async fn overlong_parents_cannot_exchange_or_reconnect_but_can_sign_out() {
     let mut app = d.app(CHAT, "/priv/chat/:rw");
     app.child.grant.exp = app.child.grant.iat + 3600;
 
-    assert_eq!(d.exchange_status(&app).await, StatusCode::BAD_REQUEST);
+    let refusal = d.post("auth/grant/session", &d.chain_body(&app)).await;
+    assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+    assert!(refusal.headers().get("Retry-After").is_none());
+    assert!(refusal
+        .text()
+        .await
+        .unwrap()
+        .contains("request a new parent grant"));
     assert_eq!(d.reconnect_status(CHAT).await, StatusCode::BAD_REQUEST);
 
     let response = d.delete_session(&d.chain_body(&app)).await;
     assert_eq!(response.status(), StatusCode::OK);
     d.parent_signout().await.unwrap();
+}
+
+/// Distinct capabilities under `scope`, one per entry.
+fn many_caps(scope: &str, count: usize) -> String {
+    (0..count)
+        .map(|i| format!("{scope}{i:05}/:r"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn clock_ahead_parent_reports_when_its_expiry_will_be_accepted() {
+    let testnet = build_full_testnet().await;
+    let mut d = ParentGrant::new(&testnet).await;
+    d.parent.iat += 7200;
+    d.parent.exp = d.parent.iat + MAX_PARENT_GRANT_LIFETIME_SECS;
+    let app = d.app(CHAT, "/priv/chat/:rw");
+    let refusal = d.post("auth/grant/session", &d.chain_body(&app)).await;
+    assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+    let wait: u64 = refusal.headers()["Retry-After"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=3600).contains(&wait));
+    assert!(refusal
+        .text()
+        .await
+        .unwrap()
+        .contains(&format!("retry in {wait} seconds")));
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn empty_or_oversized_capability_lists_cannot_exchange_or_reconnect_but_can_sign_out() {
+    let testnet = build_full_testnet().await;
+    let oversized_parent = many_caps("/pub/", 400);
+
+    // A child naming nothing or too much under a usable parent.
+    let d = ParentGrant::new(&testnet).await;
+    for caps in ["", &many_caps("/priv/chat/", 20_000)] {
+        let app = d.app(CHAT, caps);
+        assert_eq!(d.exchange_status(&app).await, StatusCode::BAD_REQUEST);
+        let response = d.delete_session(&d.chain_body(&app)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // A parent naming nothing or too much.
+    for caps in ["", oversized_parent.as_str()] {
+        let mut d = ParentGrant::new(&testnet).await;
+        d.parent.caps = caps.parse::<Capabilities>().unwrap().to_vec();
+        let app = d.app(CHAT, caps.split(',').next().unwrap());
+        assert_eq!(d.exchange_status(&app).await, StatusCode::BAD_REQUEST);
+        assert_eq!(d.reconnect_status(CHAT).await, StatusCode::BAD_REQUEST);
+        let response = d.delete_session(&d.chain_body(&app)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let root = d
+            .signer
+            .signin(ClientId::new("root.test").unwrap())
+            .await
+            .unwrap();
+        let listed = GrantManager::new(&root).list().await.unwrap();
+        assert!(listed
+            .iter()
+            .all(|g| g.grant_id != d.parent.jti && g.grant_id != app.child.grant.jti));
+        d.parent_signout().await.unwrap();
+    }
+
+    // The usable parent also stays unregistered until an app signs in.
+    let root = d
+        .signer
+        .signin(ClientId::new("root.test").unwrap())
+        .await
+        .unwrap();
+    let grants = GrantManager::new(&root).list().await.unwrap();
+    assert!(grants
+        .iter()
+        .all(|grant| grant.capabilities.len() <= MAX_GRANT_CAPABILITIES_LEN));
+    assert!(grants.iter().all(|g| g.grant_id != d.parent.jti));
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn grant_manager_lists_multiple_parents_at_the_documented_limits() {
+    let testnet = build_full_testnet().await;
+    let mut d = ParentGrant::new(&testnet).await;
+    let root = d
+        .signer
+        .signin(ClientId::new("root.test").unwrap())
+        .await
+        .unwrap();
+    let caps = (0..16)
+        .map(|i| {
+            let name = "a".repeat(if i == 15 { 246 } else { 245 });
+            format!("/pub/{i:02}{name}/:r")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(caps.len(), MAX_GRANT_CAPABILITIES_LEN);
+    let mut expected = BTreeSet::from([root.as_grant().unwrap().grant_id().await.to_string()]);
+    for _ in 0..4 {
+        d.parent.jti = GrantId::generate();
+        expected.insert(d.parent.jti.to_string());
+        for i in 0..MAX_ACTIVE_CHILDREN_PER_PARENT {
+            let app = d.app(&format!("app-{i}"), &caps);
+            d.exchange(&app).await;
+            expected.insert(app.child.grant.jti.to_string());
+        }
+    }
+    let listed = GrantManager::new(&root).list().await.unwrap();
+    assert!(serde_json::to_vec(&listed).unwrap().len() > 1024 * 1024);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|g| g.grant_id.to_string())
+            .collect::<Vec<_>>(),
+        expected.into_iter().collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]
@@ -413,6 +554,28 @@ async fn deliberate_revocation_blocks_the_app_until_it_is_reconnected() {
             .await,
         StatusCode::CREATED
     );
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_parent_revoked_by_id_before_first_use_cannot_sign_in_apps() {
+    let testnet = build_full_testnet().await;
+    let d = ParentGrant::new(&testnet).await;
+    let root = d
+        .signer
+        .signin(ClientId::new("root.test").unwrap())
+        .await
+        .unwrap();
+
+    GrantManager::new(&root)
+        .revoke(&d.parent.jti)
+        .await
+        .unwrap();
+
+    let app = d.app(CHAT, "/priv/chat/:rw");
+    assert_eq!(d.exchange_status(&app).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(d.reconnect_status(CHAT).await, StatusCode::UNAUTHORIZED);
+    d.parent_signout().await.unwrap();
 }
 
 #[tokio::test]

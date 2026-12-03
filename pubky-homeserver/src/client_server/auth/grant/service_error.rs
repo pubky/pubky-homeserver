@@ -3,6 +3,8 @@
 //! These errors capture business-logic failure modes without any HTTP coupling.
 //! The HTTP status code mapping lives in [`error_mapping`](super::error_mapping).
 
+use pubky_common::auth::grant::MAX_ACTIVE_CHILDREN_PER_PARENT;
+
 use super::crypto::{grant_verifier, pop_verifier};
 use super::persistence::{grant::GrantStatus, grant_session::SessionIssueError};
 use crate::services::signup_service::SignupServiceError;
@@ -57,6 +59,10 @@ pub enum AuthServiceError {
     /// The user revoked this app under the parent; it needs an explicit reconnect.
     #[error("App must be reconnected before it can sign in")]
     AppBlocked,
+
+    /// The parent already has the maximum number of active apps.
+    #[error("The parent grant already has {MAX_ACTIVE_CHILDREN_PER_PARENT} active apps")]
+    TooManyActiveChildren,
 
     /// Signup grant violates sessionless signup policy.
     #[error("Invalid signup grant: {0}")]

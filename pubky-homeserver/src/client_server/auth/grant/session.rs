@@ -15,12 +15,16 @@ use super::crypto::session_token::SessionTokenHash;
 /// by the authentication middleware.
 #[derive(Clone, Debug)]
 pub struct GrantSession {
+    /// Database ID of the user that owns the grant.
+    pub(crate) user_id: i32,
     /// User public key.
     pub user_key: PublicKey,
     /// Capabilities from the underlying grant.
     pub capabilities: Capabilities,
     /// Grant ID (for revocation).
     pub grant_id: GrantId,
+    /// Parent grant whose revocation also ends this session.
+    pub(crate) parent_id: Option<GrantId>,
     /// When the bearer expires (Unix seconds).
     pub token_expires_at: u64,
     /// Hash identifying the exact persisted bearer session.
@@ -36,9 +40,11 @@ impl GrantSession {
         token_expires_at: u64,
     ) -> Self {
         Self {
+            user_id: 1,
             user_key,
             capabilities,
             grant_id,
+            parent_id: None,
             token_expires_at,
             token_hash: SessionBearer::generate().hash(),
         }

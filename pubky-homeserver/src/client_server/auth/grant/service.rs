@@ -5,8 +5,6 @@
 
 mod delegation;
 
-use std::collections::HashSet;
-
 use crate::persistence::sql::{signup_code::SignupCode, uexecutor, SqlDb, UnifiedExecutor};
 use crate::services::user_service::{UserEntity, UserService};
 use pubky_common::{
@@ -99,8 +97,9 @@ impl GrantAuthService {
         let grant = self.verify_grant_and_pop(grant_jws, pop_jws).await?;
         let user = self.find_user(&grant).await?;
         let new_grant = NewGrant::direct(&grant, user.id);
-        Self::store_grant(&new_grant, &mut self.sql_db.pool().into()).await?;
-        self.mint_session(&grant).await
+        let mut tx = self.sql_db.pool().begin().await?;
+        Self::store_grant(&new_grant, uexecutor!(tx)).await?;
+        self.mint_session(&grant, tx).await
     }
 
     /// Grant-based signup: verify → create user (all-or-nothing).
@@ -143,20 +142,46 @@ impl GrantAuthService {
     ///
     /// Revoking a child this way is the user's decision to remove the app, so it
     /// also blocks the app under that parent until it is reconnected.
+    ///
+    /// An ID the homeserver hasn't seen is recorded as revoked for this user, so
+    /// a grant with that ID is refused when it's first used. Nothing else is
+    /// revoked or blocked, because the homeserver can't tell what the ID was for.
     pub async fn revoke_user_grant(
         &self,
         grant_id: &GrantId,
         auth: &AuthSession,
     ) -> Result<(), AuthServiceError> {
-        let user_id = self.resolve_user_id(auth).await?;
-        let grant = self.get_grant(grant_id).await?;
-        if grant.user_id != user_id {
-            return Err(AuthServiceError::GrantOwnershipMismatch);
-        }
+        let user_id = auth.user_id();
         let mut tx = self.sql_db.pool().begin().await?;
-        Self::revoke_in_tx(&grant, true, &mut tx).await?;
+        let stored = GrantRepository::get_by_id(grant_id, uexecutor!(tx)).await;
+        match stored {
+            Ok(grant) if grant.user_id == user_id => {
+                Self::revoke_in_tx(&grant, true, &mut tx).await?;
+            }
+            Ok(_) => return Err(AuthServiceError::GrantOwnershipMismatch),
+            Err(sqlx::Error::RowNotFound) => {
+                Self::revoke_unseen_grant(user_id, grant_id, &mut tx).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Record the ID and close any stream opened by a concurrent first exchange.
+    async fn revoke_unseen_grant(
+        user_id: i32,
+        grant_id: &GrantId,
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<(), sqlx::Error> {
+        GrantRepository::record_revocation(user_id, grant_id, uexecutor!(*tx)).await?;
+        AuthRevocation::UnseenGrant {
+            user_id,
+            grant_id: grant_id.clone(),
+            parent_id: None,
+        }
+        .notify_in_transaction(uexecutor!(*tx))
+        .await
     }
 
     /// Revoke a grant and delete all its sessions atomically.
@@ -229,17 +254,16 @@ impl GrantAuthService {
     pub async fn list_active_grants(
         &self,
         user_id: i32,
+        cursor: Option<&GrantId>,
+        limit: Option<u16>,
     ) -> Result<Vec<GrantEntity>, AuthServiceError> {
-        let mut grants =
-            GrantRepository::list_active_for_user(user_id, &mut self.sql_db.pool().into()).await?;
-        let active: HashSet<GrantId> = grants.iter().map(|grant| grant.id.clone()).collect();
-        grants.retain(|grant| {
-            grant
-                .parent_id
-                .as_ref()
-                .is_none_or(|parent_id| active.contains(parent_id))
-        });
-        Ok(grants)
+        Ok(GrantRepository::list_active_for_user(
+            user_id,
+            cursor,
+            limit,
+            &mut self.sql_db.pool().into(),
+        )
+        .await?)
     }
 
     /// Return session info for a grant session.
@@ -287,23 +311,14 @@ impl GrantAuthService {
         let grant = self.validate_active_grant_session_entity(&session).await?;
 
         Ok(GrantSession {
+            user_id: grant.user_id,
             user_key: grant.user_pubkey.clone(),
             capabilities: grant.capabilities,
             grant_id: session.grant_id,
+            parent_id: grant.parent_id,
             token_expires_at: session.expires_at as u64,
             token_hash: session.token_hash,
         })
-    }
-
-    /// Resolve the database user ID from an auth session.
-    pub async fn resolve_user_id(&self, auth: &AuthSession) -> Result<i32, AuthServiceError> {
-        match auth {
-            AuthSession::Grant(b) => {
-                let grant = self.get_grant(&b.grant_id).await?;
-                Ok(grant.user_id)
-            }
-            AuthSession::Cookie(c) => Ok(c.user_id),
-        }
     }
 
     /// Check that the session has root capability.
@@ -447,6 +462,20 @@ impl GrantAuthService {
         )
     }
 
+    /// Child exchange and sign-out can lock the owner even before the parent has a row.
+    async fn lock_grant_owner(
+        &self,
+        grant: &GrantClaims,
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<UserEntity, AuthServiceError> {
+        map_not_found(
+            self.user_service
+                .get_for_no_key_update(&grant.iss, uexecutor!(*tx))
+                .await,
+            AuthServiceError::UserNotFound,
+        )
+    }
+
     /// Verify the PoP proof signature, audience, grant binding, and timestamp window,
     /// then record its nonce so the proof can't be replayed.
     async fn verify_and_track_pop(
@@ -517,21 +546,12 @@ impl GrantAuthService {
         Ok(stored)
     }
 
-    /// Generate a fresh opaque bearer, persist its hash, and return the wire response.
+    /// Replace the bearer and commit the grant registration and session together.
     async fn mint_session(
         &self,
         grant: &GrantClaims,
+        mut tx: Transaction<'static, Postgres>,
     ) -> Result<GrantSessionResponse, AuthServiceError> {
-        let (new_session, response) = self.prepare_session(grant);
-        GrantSessionRepository::replace_for_grant(&new_session, &self.sql_db).await?;
-        Ok(response)
-    }
-
-    /// Generate a bearer and build its session record and wire response.
-    ///
-    /// The bearer can't outlive `grant`. A child never outlives its parent, so
-    /// this also caps a child's bearer at the parent's expiry.
-    fn prepare_session(&self, grant: &GrantClaims) -> (NewGrantSession, GrantSessionResponse) {
         let now = Timestamp::now().as_seconds() as u64;
         let expires_at = (now + DEFAULT_SESSION_TOKEN_LIFETIME_SECS).min(grant.exp);
         let bearer = SessionBearer::generate();
@@ -542,7 +562,9 @@ impl GrantAuthService {
             grant_id: grant.jti.clone(),
             expires_at,
         };
-        let response = GrantSessionResponse {
+        GrantSessionRepository::replace_in_tx(&new_session, &mut tx).await?;
+        tx.commit().await?;
+        Ok(GrantSessionResponse {
             token: bearer.into_string(),
             session: GrantSessionInfo {
                 homeserver: self.homeserver_public_key.clone(),
@@ -554,8 +576,7 @@ impl GrantAuthService {
                 grant_expires_at: grant.exp,
                 created_at: now,
             },
-        };
-        (new_session, response)
+        })
     }
 }
 
@@ -1176,7 +1197,8 @@ mod tests {
             .await
             .unwrap();
 
-        service.mint_session(&raw_grant).await.unwrap();
+        let tx = service.sql_db.pool().begin().await.unwrap();
+        service.mint_session(&raw_grant, tx).await.unwrap();
 
         let err = service
             .validate_active_grant_session(&session)
@@ -1334,7 +1356,10 @@ mod tests {
             .await
             .unwrap();
 
-        let grants = service.list_active_grants(user_id).await.unwrap();
+        let grants = service
+            .list_active_grants(user_id, None, None)
+            .await
+            .unwrap();
         assert_eq!(grants.len(), 1);
     }
 
@@ -1391,10 +1416,7 @@ mod tests {
             .await
             .unwrap();
 
-        let resolved = service
-            .resolve_user_id(&AuthSession::Grant(session))
-            .await
-            .unwrap();
+        let resolved = AuthSession::Grant(session).user_id();
         assert_eq!(resolved, user_id);
     }
 
@@ -1433,7 +1455,8 @@ mod tests {
             .execute(service.sql_db.pool())
             .await
             .unwrap();
-        let b = service.mint_session(&grant).await.unwrap();
+        let tx = service.sql_db.pool().begin().await.unwrap();
+        let b = service.mint_session(&grant, tx).await.unwrap();
         assert!(service
             .resolve_grant_session_by_bearer(&SessionBearer::parse(&a.token).unwrap())
             .await
@@ -1458,8 +1481,9 @@ mod tests {
             .resolve_grant_session_by_bearer(&SessionBearer::parse(&b.token).unwrap())
             .await
             .is_err());
+        let tx = service.sql_db.pool().begin().await.unwrap();
         assert!(matches!(
-            service.mint_session(&grant).await,
+            service.mint_session(&grant, tx).await,
             Err(AuthServiceError::GrantRevoked)
         ));
     }

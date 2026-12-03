@@ -209,8 +209,8 @@ function cancelStoredRedirect(tx, flow, revoke) {
   const { authorizationUrl, keyId, clientPublicKey, approvalKeySecret,
     signedApproval, logoutRecord, parentJws, ...finished } = flow;
   if (revoke && logoutRecord) {
-    tx.objectStore(PUBKY_SESSIONS_STORE_NAME).put({ ...logoutRecord, redirectCallbackUrl: flow.callbackUrl });
-    finished.sessionId = logoutRecord.id;
+    tx.objectStore(PUBKY_SESSIONS_STORE_NAME).put({ ...logoutRecord, id: keyId, redirectCallbackUrl: flow.callbackUrl });
+    finished.sessionId = keyId;
   } else if (keyId) {
     tx.objectStore(PUBKY_SESSIONS_DELEGATED_KEYS_STORE_NAME).delete(keyId);
   }

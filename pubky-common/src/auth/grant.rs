@@ -20,6 +20,44 @@ use crate::{
 /// Maximum parent lifetime: 730 days, matching the SDK's default grant lifetime.
 pub const MAX_PARENT_GRANT_LIFETIME_SECS: u64 = 2 * 365 * 24 * 3600;
 
+/// Maximum length of a parent or child grant's capability list, in bytes of
+/// the comma-joined form that [`Capabilities`]' `Display` produces.
+///
+/// Bounds what the homeserver stores and returns per grant.
+pub const MAX_GRANT_CAPABILITIES_LEN: usize = 4096;
+
+/// Maximum number of active apps (unrevoked, unexpired children) under one parent.
+///
+/// Replacing an app's current child doesn't count against the limit.
+pub const MAX_ACTIVE_CHILDREN_PER_PARENT: usize = 64;
+
+/// Why a parent or child grant's capability list is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DelegatedCapsError {
+    /// The list names no capability.
+    #[error("a parent or child grant must name at least one capability")]
+    Empty,
+    /// The comma-joined list is longer than [`MAX_GRANT_CAPABILITIES_LEN`].
+    #[error("the capability list is longer than {MAX_GRANT_CAPABILITIES_LEN} bytes")]
+    TooLong,
+}
+
+/// Check a parent or child grant's capability list: not empty, and at most
+/// [`MAX_GRANT_CAPABILITIES_LEN`] bytes when comma-joined.
+///
+/// Direct grants don't have these limits.
+pub fn check_delegated_caps(caps: &[Capability]) -> Result<(), DelegatedCapsError> {
+    if caps.is_empty() {
+        return Err(DelegatedCapsError::Empty);
+    }
+    let separators = caps.len() - 1;
+    let len = caps.iter().map(|cap| cap.to_string().len()).sum::<usize>() + separators;
+    if len > MAX_GRANT_CAPABILITIES_LEN {
+        return Err(DelegatedCapsError::TooLong);
+    }
+    Ok(())
+}
+
 /// The most a parent grant can authorize. Excludes `/:rw`, so delegated
 /// sessions can't manage grants.
 pub fn parent_grant_ceiling() -> Capabilities {
@@ -192,6 +230,34 @@ mod tests {
 
         let decoded = GrantClaims::decode(&compact).unwrap();
         assert_eq!(decoded, grant);
+    }
+
+    /// A capability list whose comma-joined form is exactly `len` bytes.
+    fn caps_of_len(len: usize) -> Vec<Capability> {
+        // "/pub/" + name + "/:r" is 8 bytes plus the name.
+        let cap = |name_len: usize| -> Capability {
+            format!("/pub/{}/:r", "a".repeat(name_len)).parse().unwrap()
+        };
+        let mut caps = Vec::new();
+        let mut remaining = len;
+        // Path segments are at most 255 bytes.
+        while remaining > 250 {
+            caps.push(cap(200));
+            remaining -= 208 + 1;
+        }
+        caps.push(cap(remaining - 8));
+        assert_eq!(Capabilities::from(caps.clone()).to_string().len(), len);
+        caps
+    }
+
+    #[test]
+    fn delegated_caps_must_be_non_empty_and_bounded() {
+        assert_eq!(check_delegated_caps(&[]), Err(DelegatedCapsError::Empty));
+        check_delegated_caps(&caps_of_len(MAX_GRANT_CAPABILITIES_LEN)).unwrap();
+        assert_eq!(
+            check_delegated_caps(&caps_of_len(MAX_GRANT_CAPABILITIES_LEN + 1)),
+            Err(DelegatedCapsError::TooLong)
+        );
     }
 
     #[test]
