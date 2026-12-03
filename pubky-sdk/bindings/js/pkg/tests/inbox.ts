@@ -65,3 +65,18 @@ test("inbox: a closed inbox loses its pings and rejects new ones", async t => {
   }
   t.end();
 });
+
+test("inbox: waiting fetches run at the same time", async t => {
+  const sdk = Pubky.testnet();
+  const recipient = await signUp(sdk);
+  const waitSeconds = 2;
+
+  // The requests are identical. A browser that looked them up in its HTTP
+  // cache would run them one after the other.
+  const started = Date.now();
+  await Promise.all([1, 2, 3].map(() => recipient.inbox.fetch({ waitSeconds })));
+  const elapsedSeconds = (Date.now() - started) / 1000;
+
+  t.ok(elapsedSeconds < 2 * waitSeconds, `three waits of ${waitSeconds} s took ${elapsedSeconds} s`);
+  t.end();
+});

@@ -96,9 +96,9 @@ pub struct OutgoingPing {
     /// 1 to 512 UTF-8 bytes, without NUL characters, delivered unchanged.
     /// `None` sends a ping whose inbox alone says what's new.
     pub payload: Option<String>,
-    /// How long the ping stays pending, in whole seconds and at least one.
-    /// `None` uses the homeserver's default; longer requests are capped at
-    /// its maximum.
+    /// How long the ping stays pending: more than zero, and rounded up to
+    /// whole seconds. `None` uses the homeserver's default; longer requests
+    /// are capped at its maximum.
     pub ttl: Option<Duration>,
 }
 
@@ -108,7 +108,8 @@ pub struct FetchOptions {
     /// Maximum number of pings, 1 to 100. `None` returns up to 100.
     pub limit: Option<u32>,
     /// How long to wait for a ping if none is pending, up to
-    /// [`MAX_FETCH_WAIT`]. Whole seconds; `None` returns at once.
+    /// [`MAX_FETCH_WAIT`], rounded up to whole seconds. `None` returns at
+    /// once.
     pub wait: Option<Duration>,
     /// Only the pings in this inbox: a directory such as `/pub/example.com/`,
     /// ending in `/`. `None` returns pings from every inbox the session may
@@ -153,15 +154,34 @@ impl ReceivedPing {
 /// `inbox`.
 ///
 /// # Errors
-/// [`RequestError::Validation`] unless `inbox` is a directory path: absolute
-/// and ending in `/`.
+/// [`RequestError::Validation`] unless `inbox` is a directory path, absolute
+/// and ending in `/`, whose `.inbox` file path fits the homeserver's limit.
+/// The homeserver would store a longer file, but never deliver a ping to it.
 fn marker_path(inbox: &str) -> Result<String> {
-    wire::inbox_marker_path(inbox).ok_or_else(|| {
-        RequestError::Validation {
+    let Some(marker_path) = wire::inbox_marker_path(inbox) else {
+        return Err(RequestError::Validation {
             message: format!("an inbox is a directory such as /pub/example.com/, not {inbox:?}"),
         }
-        .into()
-    })
+        .into());
+    };
+    if marker_path.len() > wire::PATH_MAX_BYTES {
+        return Err(RequestError::Validation {
+            message: format!(
+                "the path of an inbox's .inbox file can be at most {} bytes, and {marker_path:?} \
+                 has {}",
+                wire::PATH_MAX_BYTES,
+                marker_path.len()
+            ),
+        }
+        .into());
+    }
+    Ok(marker_path)
+}
+
+/// `duration` in whole seconds, rounded up: the homeserver counts in seconds,
+/// and a wait or a TTL must not get shorter than the caller asked for.
+fn whole_seconds_rounded_up(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
 }
 
 /// **Experimental:** expect breaking changes in any release.
@@ -199,7 +219,8 @@ impl Inbox {
     /// directory with a random name and share it with them.
     ///
     /// # Errors
-    /// - [`RequestError::Validation`] unless `inbox` ends in `/`.
+    /// - [`RequestError::Validation`] unless `inbox` ends in `/` and the path
+    ///   of its `.inbox` file is at most 255 bytes.
     /// - The storage errors of writing a file, for example `403` without write
     ///   capability on the directory.
     pub async fn open(&self, inbox: &str) -> Result<()> {
@@ -238,10 +259,10 @@ impl Inbox {
     /// must be roughly right.
     ///
     /// # Errors
-    /// - [`RequestError::Validation`] if `inbox` doesn't end in `/`, the
-    ///   session isn't grant-backed, the recipient has no published
-    ///   homeserver, or the grant can't sign the ping, for example because it
-    ///   expired or is a child grant.
+    /// - [`RequestError::Validation`] if `inbox` doesn't end in `/`, the TTL
+    ///   is zero, the session isn't grant-backed, the recipient has no
+    ///   published homeserver, or the grant can't sign the ping, for example
+    ///   because it expired or is a child grant.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
     ///   `401 invalid_authentication` for a wrong clock,
     ///   `403 path_not_permitted` when your grant can't write to the inbox,
@@ -316,7 +337,7 @@ impl Inbox {
                 query.append_pair("limit", &limit.to_string());
             }
             if let Some(wait) = options.wait {
-                query.append_pair("wait", &wait.as_secs().to_string());
+                query.append_pair("wait", &whole_seconds_rounded_up(wait).to_string());
             }
             if let Some(inbox) = &options.inbox {
                 query.append_pair("path", &marker_path(inbox)?);
@@ -337,18 +358,22 @@ impl Inbox {
     /// Removes `pings` from the inbox, but only in the revision you received:
     /// a ping its sender replaced since stays pending. Needs write capability
     /// on each inbox's `.inbox` file; pings outside it, unknown, and repeated
-    /// entries are ignored. Acknowledge at most 100 at once, and only pings
-    /// you no longer need the homeserver to keep.
+    /// entries are ignored. Acknowledge only pings you no longer need the
+    /// homeserver to keep.
+    ///
+    /// The homeserver takes 100 pings a request, so more are sent in several
+    /// requests, one after the other. Without pings, no request is sent.
     ///
     /// # Errors
+    /// - [`RequestError::Validation`] if a ping's `inbox` isn't a directory
+    ///   path. No request is sent then.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
-    ///   `400` for an empty or oversized batch.
+    ///   `401` for a signed-out session.
     /// - Transport errors.
+    ///
+    /// If a request fails, the pings of the requests before it stay
+    /// acknowledged. Acknowledging all of them again is safe.
     pub async fn acknowledge(&self, pings: &[ReceivedPing]) -> Result<()> {
-        // The homeserver rejects an empty batch, and there is nothing to do.
-        if pings.is_empty() {
-            return Ok(());
-        }
         let entries = pings
             .iter()
             .map(|ping| {
@@ -359,10 +384,16 @@ impl Inbox {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let request = wire::AcknowledgeRequest { pings: entries };
         let url = self.endpoint(wire::ACKNOWLEDGMENTS_ROUTE)?;
-        let response = self.request(Method::POST, url, Some(&request)).await?;
-        read_response_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox acknowledgment").await?;
+        for batch in entries.chunks(wire::ACK_BATCH_MAX_ENTRIES) {
+            let request = wire::AcknowledgeRequest {
+                pings: batch.to_vec(),
+            };
+            let response = self
+                .request(Method::POST, url.clone(), Some(&request))
+                .await?;
+            read_response_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox acknowledgment").await?;
+        }
         Ok(())
     }
 
@@ -377,10 +408,17 @@ impl Inbox {
         body: Option<&impl Serialize>,
     ) -> Result<Response> {
         let client = self.session.client();
-        let mut request = client.cross_request(method, url).await?;
-        if let Some(body) = body {
-            request = request.json(body);
-        }
+        let request = client.cross_request(method, url).await?;
+        // A browser looks a GET up in its HTTP cache first, one request per
+        // URL at a time. A waiting fetch would hold back every equal one
+        // until it returns, in other tabs too. Inbox responses are never
+        // stored, so the lookup can only cost time: skip it.
+        #[cfg(target_arch = "wasm32")]
+        let request = request.fetch_cache_no_store();
+        let request = match body {
+            Some(body) => request.json(body),
+            None => request,
+        };
         let response = self.session.credential().send(request, client).await?;
         client.check_http_status(response).await
     }
@@ -389,8 +427,15 @@ impl Inbox {
 /// `ping` as its proof signs it.
 ///
 /// # Errors
-/// [`RequestError::Validation`] unless `ping.inbox` is a directory path.
+/// [`RequestError::Validation`] unless `ping.inbox` is a directory path, or
+/// if `ping.ttl` is zero.
 fn signed_ping(ping: &OutgoingPing) -> Result<SignedPing> {
+    if ping.ttl.is_some_and(|ttl| ttl.is_zero()) {
+        return Err(RequestError::Validation {
+            message: "a ping's TTL must be more than zero".into(),
+        }
+        .into());
+    }
     Ok(SignedPing {
         path: marker_path(&ping.inbox)?,
         recipient: ping.recipient.z32(),
@@ -398,7 +443,7 @@ fn signed_ping(ping: &OutgoingPing) -> Result<SignedPing> {
         // A TTL beyond what fits is beyond every homeserver's maximum too.
         ttl_seconds: ping
             .ttl
-            .map(|ttl| i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)),
+            .map(|ttl| i64::try_from(whole_seconds_rounded_up(ttl)).unwrap_or(i64::MAX)),
     })
 }
 
@@ -440,6 +485,32 @@ mod tests {
                 ttl_seconds: Some(3600),
             }
         );
+    }
+
+    #[test]
+    fn a_ttl_is_rounded_up_to_whole_seconds_and_must_not_be_zero() {
+        let ping_with_ttl = |ttl| OutgoingPing {
+            recipient: pubky_common::crypto::Keypair::random().public_key(),
+            inbox: "/pub/example.com/chat/".into(),
+            payload: None,
+            ttl: Some(ttl),
+        };
+
+        let signed = signed_ping(&ping_with_ttl(Duration::from_millis(1500))).unwrap();
+        assert_eq!(signed.ttl_seconds, Some(2));
+        let signed = signed_ping(&ping_with_ttl(Duration::from_millis(1))).unwrap();
+        assert_eq!(signed.ttl_seconds, Some(1));
+        signed_ping(&ping_with_ttl(Duration::ZERO)).unwrap_err();
+    }
+
+    #[test]
+    fn an_inbox_whose_marker_path_exceeds_the_limit_is_rejected() {
+        // "/pub/" + name + "/.inbox" is 255 bytes with a name of 243.
+        let longest = format!("/pub/{}/", "k".repeat(243));
+        let too_long = format!("/pub/{}/", "k".repeat(244));
+
+        assert_eq!(marker_path(&longest).unwrap().len(), wire::PATH_MAX_BYTES);
+        marker_path(&too_long).unwrap_err();
     }
 
     #[test]

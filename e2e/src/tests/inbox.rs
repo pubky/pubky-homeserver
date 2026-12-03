@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use pubky_testnet::pubky::errors::{Error, RequestError};
 use pubky_testnet::pubky::{
-    ClientId, FetchOptions, Keypair, OutgoingPing, PubkySession, StatusCode,
+    ClientId, FetchOptions, Keypair, OutgoingPing, PubkySession, ReceivedPing, StatusCode,
 };
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
@@ -177,4 +177,51 @@ async fn a_recipient_reads_one_inbox_and_past_unacknowledged_pings() {
         .await
         .unwrap();
     assert_eq!(after_oldest, news);
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn more_pings_than_one_request_takes_are_acknowledged_in_several() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let sender = sign_up(&testnet, &homeserver).await;
+    let recipient = sign_up(&testnet, &homeserver).await;
+    sender
+        .inbox()
+        .send(&chat_ping(&recipient, "x"))
+        .await
+        .unwrap();
+    let inbox = recipient.inbox();
+    let pending = inbox.fetch(FetchOptions::default()).await.unwrap();
+    // 100 pings fill a request. The homeserver ignores these, because their
+    // revision isn't pending, and the pending ping needs a second request.
+    let not_pending = ReceivedPing {
+        revision: "00000000-0000-4000-8000-000000000000".into(),
+        ..pending[0].clone()
+    };
+    let mut pings = vec![not_pending; 100];
+    pings.extend(pending);
+
+    inbox.acknowledge(&pings).await.unwrap();
+
+    let remaining = inbox.fetch(FetchOptions::default()).await.unwrap();
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn an_inbox_that_could_never_receive_is_not_opened() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let recipient = sign_up(&testnet, &homeserver).await;
+    // The path of this inbox's `.inbox` file is one byte over the 255 a
+    // homeserver delivers pings to.
+    let too_long = format!("/pub/{}/", "k".repeat(244));
+
+    let error = recipient.inbox().open(&too_long).await.unwrap_err();
+
+    assert!(
+        matches!(error, Error::Request(RequestError::Validation { .. })),
+        "{error}"
+    );
 }

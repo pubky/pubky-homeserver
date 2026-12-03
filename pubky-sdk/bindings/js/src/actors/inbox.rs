@@ -101,8 +101,8 @@ pub struct OutgoingPing {
     /// Omit it to send a ping whose inbox alone says what's new.
     #[tsify(optional)]
     pub payload: Option<String>,
-    /// Seconds the ping stays pending. Defaults to the homeserver's default and
-    /// is capped at its maximum.
+    /// Seconds the ping stays pending, at least 1. Defaults to the
+    /// homeserver's default and is capped at its maximum.
     #[tsify(optional)]
     pub ttl_seconds: Option<u32>,
 }
@@ -207,6 +207,10 @@ impl Inbox {
     /// replaced since stays pending. Needs write capability on each inbox's
     /// `.inbox` file; others are ignored. Acknowledge only pings you no
     /// longer need the homeserver to keep.
+    ///
+    /// The homeserver takes 100 pings a request, so more are sent in several
+    /// requests, one after the other. If one fails, the pings of the
+    /// requests before it stay acknowledged.
     pub async fn acknowledge(&self, pings: Ts<ReceivedPings>) -> JsResult<()> {
         let ReceivedPings(pings) = deserialize_ts(&pings)?;
         let pings: Vec<pubky::ReceivedPing> = pings.into_iter().map(Into::into).collect();
