@@ -97,6 +97,28 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
 
 #[tokio::test]
 #[pubky_testnet::test]
+async fn a_user_pings_their_own_inbox() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let user = sign_up(&testnet, &homeserver).await;
+
+    user.inbox()
+        .send(&chat_ping(&user, "note to self"))
+        .await
+        .unwrap();
+
+    let pings = user.inbox().fetch(FetchOptions::default()).await.unwrap();
+    assert_eq!(pings.len(), 1);
+    assert_eq!(pings[0].sender, user.public_key().z32());
+    assert_eq!(pings[0].payload.as_deref(), Some("note to self"));
+
+    user.inbox().acknowledge(&pings).await.unwrap();
+    let remaining = user.inbox().fetch(FetchOptions::default()).await.unwrap();
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
 async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
     let testnet = EphemeralTestnet::builder().build().await.unwrap();
     let homeserver = testnet.homeserver_app().public_key();
