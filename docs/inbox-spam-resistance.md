@@ -68,7 +68,7 @@ through.
 | 2. Limits per identity | What one sender or recipient can hold and do: pending pings, waiting long polls, and sends per minute | `limits.rs`, `capacity.rs`, `long_polls.rs`, `send_rate.rs` |
 | 3. Limits per recipient | How many pings can wait in one inbox | `capacity.rs` |
 | 4. Homeserver-wide backstops | Total storage and memory, when everything else fails | `pending_ping_total.rs`, `rate_limit.rs` |
-| 5. Request size and cost | The work one request can cause, and the connections requests can hold | `limits.rs`, `ping_proof.rs`, `http/extract.rs`, `send_queue.rs`, the reverse proxy |
+| 5. Request size and cost | The work one request can cause, and the connections requests can hold | `limits.rs`, `ping_proof.rs`, `http/extract.rs`, `send_queue.rs`, `query_slots.rs`, the reverse proxy |
 
 ### 1. Limits per IP
 
@@ -157,9 +157,12 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
   two signature checks each and the attacker nothing.
 - **An origin without sends left is rejected before its body is read**, so it
   costs neither parsing nor a signature check.
-- **The sender's rate is checked before a send is taken from the origin**, so
-  a sender over its own rate can't use up the rate its origin shares with
-  others.
+- **A sender over its own rate uses up its origin's rate too.** The homeserver
+  has checked both signatures by the time it knows the sender. If those sends
+  were free for the origin, one sender could repeat one signed request for as
+  long as its proof is accepted, and every repeat would cost the homeserver
+  two signature checks. So a client that keeps sending past its own rate also
+  slows down the other senders behind its address.
 - **Its minimums are one sender's rate.** The homeserver refuses to start with
   lower values.
 
@@ -167,7 +170,9 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
 
 - At most 100 pending pings per sender to all recipients together
   (`inbox.max_pending_per_sender`), and one per inbox: a new ping to the same
-  inbox replaces the pending one.
+  inbox replaces the pending one. Pings to a recipient who was disabled since
+  count until they expire or the recipient acknowledges them, and their
+  sender can't replace them.
 - At most 30 sends a minute and 10 at once per sender.
 - At most 16 waiting long polls per grant, that is per app on one device.
   Another one ends the app's oldest, once it has waited 5 seconds; until then,
@@ -214,6 +219,25 @@ however many inboxes its apps open. When either is reached, new pings get
 A recipient recovers by acknowledging pings, including junk ones, or by
 closing an inbox, which deletes its pings.
 
+### Which limit a sender is told
+
+A new ping that exceeds several limits on pending pings is told one of them,
+in this order:
+
+1. The homeserver's cap: `503 service_capacity_exceeded`.
+2. The sender's limit: `429 sender_limit`.
+3. The origin's limit, per `/64` and then per `/48`: `429 ip_limit`.
+4. The recipient's limit, and then the inbox's: `429 inbox_full`.
+5. The origin's share of the inbox: `429 ip_limit`.
+
+The limits closest to the sender come first, because the sender can act on
+them. A full inbox comes before the origin's share of it: no origin has room
+in a full inbox, and the sender should learn that switching networks won't
+help. A sender who clears one limit can therefore run into the next.
+
+A send to a closed inbox gets `404 inbox_not_found` before any of them, and
+the send rates are checked before the inbox is looked up.
+
 ### 4. Homeserver-wide backstops
 
 | Cap | Default | When reached |
@@ -254,15 +278,16 @@ A sender signs each ping with a proof that names this homeserver and contains
 the ping. The homeserver accepts it for 120 seconds, as often as it arrives,
 and keeps no record of the proofs it has seen.
 
-- **A captured request can only send the same ping again.** That replaces the
-  pending ping with an equal one, or stores it again if the recipient
-  acknowledged it meanwhile.
+- **A captured request can only send its own ping again.** That replaces the
+  sender's pending ping in that inbox with the captured one, also if the
+  sender sent a newer one meanwhile. If the recipient acknowledged the ping
+  meanwhile, or closed and reopened the inbox, it stores the ping again.
 - **Capturing a request takes whoever ends its TLS connection:** the
   homeserver or its reverse proxy, which can drop or delay pings anyway.
 - **Recording proofs would cost a database write per send**, and a table that
   free identities could fill.
 
-#### Sends can't take the connection pool
+#### Inbox requests can't take the connection pool
 
 Every send takes the advisory locks of its sender and its recipient. A request
 that waited for one in the database would hold a pooled connection while
@@ -273,17 +298,29 @@ for their turn in memory first:
   without a connection, in arrival order.
 - At most 32 sends per sender and per recipient can be in progress. The next
   one gets `429 rate_limited` right away.
-- All sends together use at most half the pool, so file storage and fetches
-  always have connections left.
+- All sends together use at most half the pool.
 - A request that doesn't get its turn within 5 seconds fails with
   `503 storage_unavailable` instead of piling up.
 
 The advisory locks stay, for correctness across replicas.
 
+Fetches and acknowledgments take no locks and run one short query each. While
+the database is slow, each query still holds a connection for as long as it
+takes, so their queries share a quarter of the pool, and at least one
+connection. A query that gets none within 5 seconds fails with
+`503 storage_unavailable`. A waiting fetch holds a connection only while it
+checks for pings, not while it waits.
+
+With the default pool of 10 connections, sends use up to 5 and these queries
+up to 2. The other 3 stay free for file storage and sign-in, however slow the
+pings table is.
+
 #### The proxy limits requests per network
 
-The inbox doesn't limit fetches or acknowledgments per network. Each costs a session lookup and usually a query, so one network that
-floods them could take the connection pool. The operator's reverse proxy
+The inbox doesn't limit fetches or acknowledgments per network. Each costs a
+session lookup before its own query, and the share of the pool above doesn't
+cover that lookup, so one network that floods them could still take the
+connection pool. The operator's reverse proxy
 limits requests per network instead, as for the rest of the homeserver. The
 operator's `drive.rate_limits` don't apply to the inbox routes.
 
@@ -314,10 +351,11 @@ to content on the sender's homeserver, and a returning client catches up from
 there. Senders choose expiries of up to a year by default, so junk can stay
 that long unless the recipient's apps acknowledge it.
 
-For each new ping rejected because an inbox is full, the metrics record how
-many origin sites hold pings in it, how many the largest one holds, and how
-long its pings have piled up, without identifying the recipient, the senders,
-or their addresses. Pings that piled up over days belong to a recipient who has
+For each new ping rejected because an inbox reached its own limit, the metrics
+record how many origin sites hold pings in it, how many the largest one holds,
+and how long its pings have piled up, without identifying the recipient, the
+senders, or their addresses. A ping rejected for the recipient's total across
+inboxes isn't measured. Pings that piled up over days belong to a recipient who has
 been offline. If inboxes fill up within hours with many origins, attackers
 have more addresses than the limit stops.
 
@@ -360,3 +398,8 @@ A send is verified from its grant and proof alone. The sender's grant usually
 belongs to another homeserver, so this homeserver can't see whether it was
 revoked. A client that still holds the grant and its key can send until the
 grant expires, within the same limits as any sender.
+
+This also holds for a grant of one of this homeserver's own users, which the
+homeserver could look up. A send is verified without a database query, and
+whether a revoked grant can send shouldn't depend on where the sender's
+account is. Signing out doesn't stop a client from sending either.

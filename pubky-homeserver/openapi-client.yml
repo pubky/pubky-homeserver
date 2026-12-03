@@ -122,7 +122,9 @@ info:
 
     Inbox routes return errors as `InboxError` JSON with a stable `code`, carry
     `Cache-Control: no-store`, and apply their own limits per client network
-    instead of the operator's path limits below.
+    instead of the operator's path limits below. A method that an inbox route
+    doesn't support gets `405 method_not_allowed` with an `Allow` header. A
+    homeserver whose `/info` doesn't list `inbox` has no inbox routes.
 
     ## Rate Limits
 
@@ -1384,7 +1386,9 @@ paths:
 
         A proof is accepted until it's 120 seconds old, and rejected if it's
         dated more than 30 seconds in the future. Proofs aren't recorded, so
-        the same request can be sent again while its proof is accepted.
+        the same request can be sent again while its proof is accepted. A
+        request sent again after a newer ping to the same inbox replaces the
+        newer ping.
 
         Creating a ping must fit the limits on pending pings: per sender, per
         client network, per recipient across their inboxes, per inbox, per
@@ -1409,10 +1413,10 @@ paths:
                 "$ref": "#/components/schemas/InboxAcceptedPing"
         '400':
           description: |-
-            `invalid_request`: the body is malformed, or the signed ping has a
-            missing or unknown field. `invalid_path`, `invalid_recipient`,
-            `invalid_payload`, or `invalid_ttl`: a field of the signed ping is
-            invalid.
+            `invalid_request`: the body isn't a JSON object of this schema, or
+            the signed ping has a missing or unknown field. `invalid_path`,
+            `invalid_recipient`, `invalid_payload`, or `invalid_ttl`: a field
+            of the signed ping is invalid.
           content:
             application/json:
               schema:
@@ -1468,7 +1472,8 @@ paths:
             `rate_limited`: the identity sends more than 30 pings a minute or 10
             at once, or too many sends of it or to the recipient are in progress.
             `ip_rate_limited`: the client network sends too often, 300 a minute
-            and 100 at once by default. Rejected sends count too.
+            and 100 at once by default. Rejected sends count too, also those
+            of an identity that sends too often itself.
           headers:
             Retry-After:
               "$ref": "#/components/headers/InboxRetryAfter"
@@ -1478,7 +1483,7 @@ paths:
                 "$ref": "#/components/schemas/InboxError"
         '503':
           description: |-
-            `storage_unavailable`: retry with backoff.
+            `storage_unavailable`: the database is busy; retry with backoff.
             `service_capacity_exceeded`: the homeserver holds the maximum number
             of pending pings; retry after `Retry-After`, which only this code
             carries.
@@ -1555,8 +1560,8 @@ paths:
         '400':
           description: |-
             `invalid_request`: an unknown parameter, a value out of range, or
-            an invalid `after`. `invalid_path`: `path` isn't the path of a
-            `.inbox` file.
+            an `after` that isn't a cursor the homeserver returned.
+            `invalid_path`: `path` isn't the path of a `.inbox` file.
           content:
             application/json:
               schema:
@@ -1583,7 +1588,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/InboxError"
         '503':
-          description: "`storage_unavailable`: retry with backoff."
+          description: "`storage_unavailable`: the database is busy; retry with backoff."
           content:
             application/json:
               schema:
@@ -1614,9 +1619,9 @@ paths:
           description: Acknowledgments applied.
         '400':
           description: |-
-            `invalid_request`: malformed JSON, an unknown field, an invalid
-            sender or revision, or not 1 to 100 entries. `invalid_path`: an
-            invalid path.
+            `invalid_request`: malformed JSON, a body or an entry that isn't a
+            JSON object, an unknown field, an invalid sender or revision, or
+            not 1 to 100 entries. `invalid_path`: an invalid path.
           content:
             application/json:
               schema:
@@ -1640,7 +1645,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/InboxError"
         '503':
-          description: "`storage_unavailable`: retry with backoff."
+          description: "`storage_unavailable`: the database is busy; retry with backoff."
           content:
             application/json:
               schema:
@@ -1719,7 +1724,9 @@ components:
     InboxRevision:
       type: string
       format: uuid
-      description: One version of a ping. Compare revisions only for equality.
+      description: |-
+        One version of a ping, in the hyphenated lower-case form the
+        homeserver returns. Compare revisions only for equality.
     InboxSendPingRequest:
       type: object
       additionalProperties: false
@@ -1883,6 +1890,7 @@ components:
               - invalid_ttl
               - invalid_payload
               - inbox_not_found
+              - method_not_allowed
               - path_not_permitted
               - unauthenticated
               - invalid_authentication

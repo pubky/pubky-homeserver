@@ -94,6 +94,10 @@ The inbox is experimental. Expect breaking changes to its routes and its
 `[inbox]` settings in any release, and pending pings might not survive an
 upgrade.
 
+An inbox is a file named `.inbox` in a user's storage. Files with that name
+that your users stored before the upgrade become open inboxes with it, so
+other users can send pings to those directories.
+
 Before you open the inbox to the internet, check these settings:
 
 - **Client identity.** The inbox limits stored pings and sends per client
@@ -107,6 +111,10 @@ Before you open the inbox to the internet, check these settings:
 - **Request limits at the proxy.** The inbox limits sends itself, but not
   fetches and acknowledgments. Limit requests per client network at the
   proxy, for example 10 requests a second with a burst of 100.
+- **Database connections.** Sends use at most half of the homeserver's
+  connection pool, and fetches and acknowledgments a quarter, so a slow
+  inbox doesn't stall file storage. An inbox request that waits more than 5
+  seconds for its share fails with `503 storage_unavailable`.
 - **Ping limits.** The `[inbox]` section sets how long pings stay pending and
   how many can wait. `max_pending_total` bounds the disk the inbox uses, about
   1 KB per ping; size it to your disk. See

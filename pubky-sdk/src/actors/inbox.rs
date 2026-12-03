@@ -28,6 +28,12 @@
 //! [`RequestError::Server`](crate::errors::RequestError::Server). Its message
 //! holds the JSON error body, whose `error.code`, for example `inbox_full`,
 //! says what to do next; `retry_after` carries the `Retry-After` delay.
+//!
+//! A session that was signed out, or whose grant expired, fails differently:
+//! the SDK tries to refresh it first, so opening, closing, fetching, and
+//! acknowledging return
+//! [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh) with
+//! status 401.
 
 use std::time::Duration;
 
@@ -318,9 +324,10 @@ impl Inbox {
     /// - [`RequestError::Validation`] if `wait` exceeds [`MAX_FETCH_WAIT`], or
     ///   `inbox` doesn't end in `/`.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
-    ///   `401` for a signed-out session, `403 path_not_permitted` for an
-    ///   `inbox` the session can't read, or `429 rate_limited` when this app
-    ///   has too many waiting fetches.
+    ///   `403 path_not_permitted` for an `inbox` the session can't read, or
+    ///   `429 rate_limited` when this app has too many waiting fetches.
+    /// - [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh)
+    ///   with status 401 for a signed-out session.
     /// - Transport errors, and [`RequestError::Oversized`] or
     ///   [`RequestError::DecodeJson`] for unexpected responses.
     pub async fn fetch(&self, options: FetchOptions) -> Result<Vec<ReceivedPing>> {
@@ -367,8 +374,9 @@ impl Inbox {
     /// # Errors
     /// - [`RequestError::Validation`] if a ping's `inbox` isn't a directory
     ///   path. No request is sent then.
-    /// - [`RequestError::Server`] for the homeserver's rejections, for example
-    ///   `401` for a signed-out session.
+    /// - [`RequestError::Server`] for the homeserver's rejections.
+    /// - [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh)
+    ///   with status 401 for a signed-out session.
     /// - Transport errors.
     ///
     /// If a request fails, the pings of the requests before it stay

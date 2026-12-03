@@ -14,7 +14,9 @@ limits protect recipients and the homeserver, see
 [inbox-spam-resistance.md](inbox-spam-resistance.md).
 
 A homeserver advertises the inbox as `inbox` in `GET /info`. Operators can
-turn it off with `[inbox] enabled = false`.
+turn it off with `[inbox] enabled = false`. A homeserver without the inbox has
+no inbox routes: requests to them fail with other errors than the ones in
+[Handle errors](#handle-errors).
 
 ## What a ping is
 
@@ -83,7 +85,8 @@ closes the inbox in the same way.
 
 An app can open several inboxes, one per purpose, for example one for chat
 messages and one for follow requests. The path of each `.inbox` file can be at
-most 255 bytes.
+most 255 bytes. The SDKs refuse to open an inbox with a longer one, because it
+could never receive a ping.
 
 ### Who can use an inbox
 
@@ -162,6 +165,8 @@ A received ping looks like this:
   ping, the new one has another revision.
 - `cursor` is the ping's position in the order you receive pings in; see
   [Read past unacknowledged pings](#read-past-unacknowledged-pings).
+- `expiresAt` is rounded down to the second, so a fetch can still return a
+  ping for up to a second after it.
 
 Fetching doesn't remove pings. Until you acknowledge them, the next fetch
 returns the same pings.
@@ -197,6 +202,9 @@ session.inbox().acknowledge(&pings).await?;
 
 In a real client, also handle errors as described in
 [Handle errors](#handle-errors).
+
+A request acknowledges at most 100 pings. If you pass more, the SDKs send them
+in several requests, one after the other.
 
 ### When to acknowledge
 
@@ -307,9 +315,11 @@ proof a ping needs
 ([#887](https://github.com/pubky/pubky-homeserver/issues/887)). They can still
 receive.
 
-Revoking a grant on your homeserver doesn't stop it from sending: other
-homeservers can't see the revocation. A client that still holds the grant and
-its key can send pings until the grant expires.
+Revoking a grant, or signing out, doesn't stop the grant from sending. A
+homeserver verifies a send from the grant and the proof alone: other
+homeservers can't see a revocation, and your own doesn't look it up for a
+send. A client that still holds the grant and its key can send pings until the
+grant expires.
 
 ### Send without the SDK
 
@@ -322,6 +332,12 @@ Content-Type: application/json
 
 { "grant": "<grant JWS>", "pop": "<proof JWS>" }
 ```
+
+Send the request to the recipient's homeserver. To find it, resolve the
+recipient's public key with Pkarr; in the SDK, `pubky.getHomeserverOf(recipient)`
+returns the homeserver's public key. The SDK's client reaches the homeserver
+at `https://<homeserver's public key in z-base-32>/inbox/pings`. Without the
+SDK, use the HTTPS endpoint that the homeserver's Pkarr record publishes.
 
 Create the proof with your grant's `createCustomPop` from this data, with no
 other fields:
@@ -339,22 +355,31 @@ other fields:
 }
 ```
 
-- `audience` has no `pubky` prefix. The homeserver compares it byte for byte,
-  so a proof for one homeserver can't send at another.
+- `audience` is the public key of the recipient's homeserver, without the
+  `pubky` prefix. The homeserver compares it byte for byte, so a proof for one
+  homeserver can't send at another.
 - `path` is the path of the inbox's `.inbox` file. The HTTP API names an inbox
   by this file, and the SDK by its directory.
 - `payload` and `ttl_seconds` are optional.
+
+The response is JSON with `accepted_at` and `expires_at`; the SDKs return them
+as `acceptedAt` and `expiresAt`.
 
 Sign a new proof for each ping, right before you send it. The homeserver
 accepts a proof for 120 seconds, and rejects one dated more than 30 seconds in
 the future, so the device's clock must be roughly right. Within the 120
 seconds, you can send the same request again, for example after a timeout.
 
+Don't send an older request again after a newer ping to the same inbox: the
+homeserver keeps no record of the proofs it has seen, so the older ping would
+replace the newer one. Sign the latest ping again instead.
+
 ### Choose an expiry
 
 Each homeserver has a default expiry, 7 days unless the operator changed it,
 and a maximum, 365 days unless changed. Omit `ttlSeconds` to use the default; a
-longer one is capped at the maximum, so check `expiresAt` in the response.
+longer one is capped at the maximum, so check `expiresAt` in the response. The
+shortest expiry is 1 second.
 Choose a longer expiry when the recipient's app may stay offline for long and
 must still process the ping when it returns.
 
@@ -399,23 +424,26 @@ Inbox errors are JSON with a stable `code`:
 { "error": { "code": "inbox_full", "message": "The recipient inbox has reached its capacity." } }
 ```
 
-The SDKs report them as server errors with the status, the body as the message,
-and the `Retry-After` delay.
+The SDKs report them as server errors with the status, a message that ends
+with the body, and the `Retry-After` delay. To branch on the `code`, parse the
+JSON at the end of the message.
+
+These responses depend on the state of the inbox, the limits, or your session:
 
 | Response | Meaning and what to do |
 | --- | --- |
-| `401 unauthenticated` | For a fetch or acknowledgment: the grant session ended. Refresh it, or sign the user in again. |
-| `401 invalid_authentication` | For a send: the homeserver rejected the ping's signature. The grant expired, the device's clock is off by more than the homeserver accepts, or the proof names another homeserver. |
+| `401 unauthenticated` | For a fetch or acknowledgment: the grant session ended. Refresh it, or sign the user in again. The SDKs have tried to refresh it by then, and report this as a credential-refresh error with status 401, not as a server error. |
+| `401 invalid_authentication` | For a send: the homeserver rejected the ping's proof. The grant expired, the device's clock is off by more than the homeserver accepts, the proof names another homeserver, or the proof is malformed. |
 | `413 credential_too_large` | For a send: your grant is larger than 16 KiB. Request fewer capabilities. |
 | `403 path_not_permitted` | Your grant doesn't cover the inbox's `.inbox` file: it needs `w` to send, and `r` to fetch from that inbox. |
 | `404 inbox_not_found` | The recipient has no open inbox in that directory on this homeserver. Check the directory, or look up their homeserver again. |
-| `429 sender_limit` | You have 100 pending pings to all recipients together. |
+| `429 sender_limit` | You have 100 pending pings to all recipients together. Pings to a recipient who was disabled since count until they expire. |
 | `429 inbox_full` | The inbox holds 1,000 pending pings, or the recipient's inboxes hold 5,000 together. |
 | `429 ip_limit` | Pings sent from your network have reached their limit; see [Switch networks](#switch-networks). |
-| `429 rate_limited` | You send more than 30 pings a minute or 10 at once, or your app or account has too many waiting fetches. |
+| `429 rate_limited` | You send more than 30 pings a minute or 10 at once, the homeserver is busy with other sends to this recipient, or your app or account has too many waiting fetches. |
 | `429 ip_rate_limited` | Your network sends too often, counting rejected sends too; see [Switch networks](#switch-networks). |
 | `503 service_capacity_exceeded` | The homeserver holds its maximum number of pings. |
-| `503 storage_unavailable` | Retry with backoff. |
+| `503 storage_unavailable` | The homeserver's database is busy. Retry with backoff. |
 
 For every `429` and for `503 service_capacity_exceeded`, keep the ping queued
 and retry after the `Retry-After` delay. For the capacity errors, the delay is a
@@ -423,7 +451,24 @@ hint: capacity frees up when recipients acknowledge pings or pings expire. A
 rejected new ping also tells you that your earlier ping to that inbox is no
 longer pending, because a replacement would have succeeded.
 
-Limits are the defaults; each homeserver can change them.
+Limits are the defaults; each homeserver can change them. When a ping exceeds
+several limits, the homeserver reports one of them, so the next attempt can
+fail for another.
+
+These responses mean that the request itself is wrong. Fix it; retrying the
+same request fails again:
+
+| Response | Meaning |
+| --- | --- |
+| `400 invalid_request` | The body isn't the JSON object the route expects, a field is missing or unknown, or a parameter is out of range. |
+| `400 invalid_path` | The path isn't a `.inbox` file under `/pub/` or `/priv/`, or is longer than 255 bytes. |
+| `400 invalid_recipient` | The recipient isn't a public key in z-base-32, without prefix. |
+| `400 invalid_payload` | The payload is empty or contains a NUL character. |
+| `400 invalid_ttl` | The expiry is below 1 second. |
+| `405 method_not_allowed` | The route doesn't support the HTTP method. |
+| `413 payload_too_large` | The payload is longer than 512 bytes. |
+| `413 request_too_large` | The request body is too large. |
+| `415 unsupported_media_type` | The request's `Content-Type` isn't `application/json`. |
 
 ### Switch networks
 
