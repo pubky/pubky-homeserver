@@ -18,10 +18,10 @@ const INDEX_NAME: &str = "idx_events_path_id";
 /// Changing the column type discards its planner statistics, and without them
 /// the planner keeps choosing the primary-key walk, so the migration analyzes
 /// the table instead of waiting for autovacuum.
-pub struct M20261113EventsPathIndexMigration;
+pub struct M20261203EventsPathIndexMigration;
 
 #[async_trait]
-impl MigrationTrait for M20261113EventsPathIndexMigration {
+impl MigrationTrait for M20261203EventsPathIndexMigration {
     async fn up(&self, tx: &mut Transaction<'static, sqlx::Postgres>) -> anyhow::Result<()> {
         sqlx::query(r#"ALTER TABLE events ALTER COLUMN path TYPE varchar COLLATE "C""#)
             .execute(&mut **tx)
@@ -34,7 +34,7 @@ impl MigrationTrait for M20261113EventsPathIndexMigration {
     }
 
     fn name(&self) -> &str {
-        "m20261113_events_path_index"
+        "m20261203_events_path_index"
     }
 }
 
@@ -103,7 +103,7 @@ mod tests {
                 Box::new(M20250806CreateUserMigration),
                 Box::new(M20250814CreateEventMigration),
                 Box::new(M20251014EventsTableIndexAndContentHashMigration),
-                Box::new(M20261113EventsPathIndexMigration),
+                Box::new(M20261203EventsPathIndexMigration),
             ])
             .await
             .expect("Should run successfully");
