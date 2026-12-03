@@ -259,23 +259,17 @@ impl EventRepository {
         Ok(events)
     }
 
-    /// Get **all** events (public and private) by a single global cursor, with optional reverse,
-    /// path, and user-id filters. `path_filters` is a union — an event is returned if it matches
-    /// **any** of them (empty = no path restriction); each uses [`PathFilter`] file-vs-directory
-    /// matching. Backs the event streams that resume from a global cursor.
+    /// Get **all** events (public and private) of every user by a single global cursor, with
+    /// optional reverse and path filters. `path_filters` is a union — an event is returned if it
+    /// matches **any** of them (empty = no path restriction); each uses [`PathFilter`]
+    /// file-vs-directory matching. Backs the event streams that name no user.
     pub async fn get_all_filtered_by_cursor<'a>(
         cursor: Option<EventCursor>,
         limit: Option<u16>,
         reverse: bool,
         path_filters: &[PathFilter],
-        user_ids: Option<&[i32]>,
         executor: &mut UnifiedExecutor<'a>,
     ) -> Result<Vec<EventEntity>, sqlx::Error> {
-        // An explicit empty user filter matches nothing; short-circuit before querying.
-        if matches!(user_ids, Some(ids) if ids.is_empty()) {
-            return Ok(Vec::new());
-        }
-
         let limit = effective_list_limit(limit);
         let order = if reverse { Order::Desc } else { Order::Asc };
 
@@ -316,12 +310,6 @@ impl EventRepository {
                 path_condition = path_condition.add(filter.to_condition());
             }
             statement = statement.cond_where(path_condition).to_owned();
-        }
-
-        if let Some(ids) = user_ids {
-            statement = statement
-                .and_where(Expr::col((EVENT_TABLE, EventIden::User)).is_in(ids.iter().copied()))
-                .to_owned();
         }
 
         let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
