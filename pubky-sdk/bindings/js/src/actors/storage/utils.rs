@@ -1,4 +1,4 @@
-use crate::js_error::JsResult;
+use crate::js_error::{JsResult, PubkyError};
 use futures_util::StreamExt;
 use js_sys::Uint8Array;
 #[cfg(target_arch = "wasm32")]
@@ -14,7 +14,7 @@ use web_sys::{Headers, Response, ResponseInit};
 #[cfg(target_arch = "wasm32")]
 use crate::client::http::{js_fetch_with_init, map_fetch_error};
 #[cfg(target_arch = "wasm32")]
-use crate::js_error::{PubkyError, PubkyErrorName};
+use crate::js_error::PubkyErrorName;
 
 pub(crate) async fn apply_list_options(
     mut builder: pubky::ListBuilder<'_>,
@@ -50,7 +50,8 @@ pub(crate) fn response_to_web_response(resp: reqwest::Response) -> JsResult<Resp
 
     let stream = resp.bytes_stream().map(|chunk| match chunk {
         Ok(bytes) => Ok(JsValue::from(Uint8Array::from(bytes.as_ref()))),
-        Err(err) => Err(JsValue::from_str(&err.to_string())),
+        // A `PubkyError`, so a body cut short by the request deadline keeps its reason.
+        Err(err) => Err(PubkyError::from(err).into()),
     });
 
     let readable_stream = ReadableStream::from_stream(stream);

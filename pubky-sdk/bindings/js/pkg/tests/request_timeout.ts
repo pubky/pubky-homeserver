@@ -1,6 +1,6 @@
 import test, { type Test } from "tape";
 import { AuthFlowKind, Client, Keypair, Pubky, PublicKey, type Address } from "../index.js";
-import { assertPubkyError, createSignupToken, sleep } from "./utils.js";
+import { IS_BROWSER, assertPubkyError, createSignupToken, serve, sleep } from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
 const TESTNET_HTTP_RELAY = "http://localhost:15412/inbox";
@@ -65,11 +65,15 @@ async function sessionWithRequestTimeout(deadlineMs: number) {
   return session;
 }
 
-async function assertTimeout(t: Test, request: Promise<unknown>, deadlineMs: number) {
-  const started = Date.now();
+async function assertTimeout(
+  t: Test,
+  request: Promise<unknown>,
+  deadlineMs: number,
+  started = Date.now(),
+) {
   try {
     await request;
-    t.fail("unanswered request must reject");
+    t.fail("request must reject at the deadline");
   } catch (error) {
     assertPubkyError(t, error);
     t.equal(error.name, "RequestError", "timeout is a RequestError");
@@ -89,6 +93,61 @@ test("requestTimeout rejects a request the server never answers", async (t) => {
 
   mockUnansweredFetch(t, (request) => new URL(request.url).pathname.endsWith(PATH));
   await assertTimeout(t, publicStorage.get(address), REQUEST_TIMEOUT_MS);
+  t.end();
+});
+
+test("requestTimeout rejects a stalled response body as a Timeout", async (t) => {
+  t.timeoutAfter(REQUEST_TIMEOUT_MS * 20);
+  const signer = Pubky.testnet().signer(Keypair.random());
+  await signer.signup(HOMESERVER, await createSignupToken());
+  const address: Address = `pubky${signer.publicKey.z32()}${PATH}`;
+  const publicStorage = sdkWithRequestTimeout().publicStorage;
+
+  // The headers arrive at once; the body never finishes until the request aborts.
+  mockFetch(t, (request, signal) => {
+    if (!new URL(request.url).pathname.endsWith(PATH)) return undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        onAbort(signal, (reason) => controller.error(reason));
+      },
+    });
+    const response = new Response(body);
+    // The HTTP layer parses the response URL, which a constructed `Response` leaves empty.
+    Object.defineProperty(response, "url", { value: request.url });
+    return response;
+  });
+  // The deadline runs from sending, not from the body read.
+  const started = Date.now();
+  const response = await publicStorage.get(address);
+  t.equal(response.status, 200, "the response arrives before the deadline");
+  await assertTimeout(t, response.text(), REQUEST_TIMEOUT_MS, started);
+  t.end();
+});
+
+// The mocked case above hands the abort reason to the body unchanged; this one checks
+// that Node's own fetch delivers it in the form the SDK recognises.
+test("requestTimeout rejects a body a real server stalls as a Timeout", { skip: IS_BROWSER }, async (t) => {
+  t.timeoutAfter(REQUEST_TIMEOUT_MS * 20);
+  const signer = Pubky.testnet().signer(Keypair.random());
+  await signer.signup(HOMESERVER, await createSignupToken());
+  const address: Address = `pubky${signer.publicKey.z32()}${PATH}`;
+  const publicStorage = sdkWithRequestTimeout().publicStorage;
+
+  const server = await serve(t, (_request, response) => {
+    response.writeHead(200);
+    response.write("partial"); // Never ended.
+  });
+  // Send the read to the stalling server. Keep each request alive and pass its signal in
+  // `init`, so garbage collection cannot drop the deadline (see `mockFetch`).
+  const requests: Request[] = [];
+  mockFetch(t, (request) => {
+    if (!new URL(request.url).pathname.endsWith(PATH)) return undefined;
+    requests.push(request);
+    return fetch(server, { signal: request.signal });
+  });
+  const started = Date.now();
+  const response = await publicStorage.get(address);
+  await assertTimeout(t, response.text(), REQUEST_TIMEOUT_MS, started);
   t.end();
 });
 

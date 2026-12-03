@@ -59,7 +59,8 @@ impl SessionStorage {
 
     /// GET a streaming response for an absolute session path.
     ///
-    /// Reading the returned response body can still fail after this resolves.
+    /// Reading the returned response body can still fail after this resolves; the read
+    /// rejects with a `PubkyError`, such as `RequestError` reason `Timeout`.
     ///
     /// @param {Path} path
     /// @returns {Promise<Response>} A successful response with an unread body.
