@@ -89,6 +89,14 @@ impl ApiError {
         )
     }
 
+    pub(super) const fn method_not_allowed() -> Self {
+        Self::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "This route doesn't support this method.",
+        )
+    }
+
     const fn path_not_permitted() -> Self {
         Self::new(
             StatusCode::FORBIDDEN,

@@ -150,9 +150,48 @@ async fn receiving_needs_a_grant_session_and_sending_a_proof() {
         .await;
     assert_eq!(ack.status, StatusCode::UNAUTHORIZED);
 
-    // No credentials at all.
+    // No credentials at all. The session is checked before the rest of the
+    // request, so an invalid query or body doesn't change the answer.
     let anonymous = app.request(Method::GET, "/inbox/pings", None, None).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let invalid_query = app
+        .request(Method::GET, "/inbox/pings?limit=0", None, None)
+        .await;
+    assert_eq!(invalid_query.status, StatusCode::UNAUTHORIZED);
+    let invalid_body = app
+        .request(
+            Method::POST,
+            "/inbox/pings/ack",
+            None,
+            Some(&json!({ "other": 1 })),
+        )
+        .await;
+    assert_eq!(invalid_body.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn an_unsupported_method_gets_the_inbox_error_envelope() {
+    let app = TestApp::new().await;
+
+    for (method, route) in [
+        (Method::PUT, "/inbox/pings"),
+        (Method::DELETE, "/inbox/pings"),
+        (Method::GET, "/inbox/pings/ack"),
+    ] {
+        let response = app.request(method.clone(), route, None, None).await;
+
+        assert_eq!(
+            response.status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {route}"
+        );
+        assert_eq!(response.error_code(), "method_not_allowed");
+        let allowed = response.headers[axum::http::header::ALLOW]
+            .to_str()
+            .unwrap();
+        assert!(allowed.contains("POST"), "{allowed}");
+    }
 }
 
 #[tokio::test]
@@ -268,6 +307,12 @@ async fn invalid_sends_and_fetches_are_rejected() {
             StatusCode::BAD_REQUEST,
             "invalid_recipient",
         ),
+        // A recipient is the key alone, not a URL that contains it.
+        (
+            json!({ "path": inbox_path("s1"), "recipient": format!("pubky://{}", recipient.identity()), "payload": "x" }),
+            StatusCode::BAD_REQUEST,
+            "invalid_recipient",
+        ),
         (
             json!({ "path": inbox_path("s1"), "recipient": recipient.identity(), "payload": "x", "ttl_seconds": 0 }),
             StatusCode::BAD_REQUEST,
@@ -283,6 +328,12 @@ async fn invalid_sends_and_fetches_are_rejected() {
     let ping_as_array = json!([inbox_path("s1"), recipient.identity()]);
     let response = app.send_ping(&sender, &ping_as_array).await;
     assert_eq!(response.error_code(), "invalid_request");
+    // So is the request body.
+    let request = sender.send_request(&app.homeserver(), &ping(&recipient, "s1", "x"));
+    let request_as_array = json!([request["grant"], request["pop"]]);
+    let response = app.post_send_request(&request_as_array).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(response.error_code(), "invalid_request");
 
     for query in [
         "?limit=0",
@@ -290,6 +341,7 @@ async fn invalid_sends_and_fetches_are_rejected() {
         "?wait=26",
         "?other=1",
         "?after=abc",
+        "?after=-1",
     ] {
         let response = app.fetch(&recipient.grant_token, query).await;
         assert_eq!(response.status, StatusCode::BAD_REQUEST, "{query}");
@@ -316,8 +368,24 @@ async fn invalid_acknowledgments_are_rejected() {
         (json!([]), "invalid_request"),
         (json!(vec![entry.clone(); 101]), "invalid_request"),
         (json!([with("sender", json!("alice"))]), "invalid_request"),
+        (
+            json!([with("sender", json!(format!("pk:{}", sender.identity())))]),
+            "invalid_request",
+        ),
         (json!([with("revision", json!("1"))]), "invalid_request"),
+        (
+            json!([with(
+                "revision",
+                json!("{1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b}")
+            )]),
+            "invalid_request",
+        ),
         (json!([with("extra", json!(1))]), "invalid_request"),
+        // An entry is an object, also where its fields would fit an array.
+        (
+            json!([[sender.identity(), inbox_path("s1"), entry["revision"]]]),
+            "invalid_request",
+        ),
         (
             json!([with("path", json!("/pub/test.app/s1/file"))]),
             "invalid_path",
@@ -336,6 +404,17 @@ async fn invalid_acknowledgments_are_rejected() {
         assert_eq!(response.status, StatusCode::BAD_REQUEST, "{pings}");
         assert_eq!(response.error_code(), code, "{pings}");
     }
+    // The request body is an object too.
+    let body_as_array = app
+        .request(
+            Method::POST,
+            "/inbox/pings/ack",
+            Some(&recipient.grant_token),
+            Some(&json!([[entry]])),
+        )
+        .await;
+    assert_eq!(body_as_array.status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_as_array.error_code(), "invalid_request");
 }
 
 #[tokio::test]

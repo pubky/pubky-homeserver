@@ -57,6 +57,24 @@ impl InboxPath {
     }
 }
 
+/// Parses a public key as the wire format writes it: its 52 z-base-32
+/// characters and nothing else.
+///
+/// [`PublicKey::try_from_z32`] also reads a key out of a URL or a host name.
+/// Accepting those would let clients depend on forms the format doesn't
+/// define.
+pub(crate) fn parse_public_key(value: &str) -> Option<PublicKey> {
+    let key = PublicKey::try_from_z32(value).ok()?;
+    (key.z32() == value).then_some(key)
+}
+
+/// Parses a ping's revision as the homeserver writes it: a hyphenated,
+/// lower-case UUID. [`Uuid::parse_str`] accepts other spellings too.
+pub(crate) fn parse_revision(value: &str) -> Option<Uuid> {
+    let revision = Uuid::parse_str(value).ok()?;
+    (revision.to_string() == value).then_some(revision)
+}
+
 /// A position in a recipient's receive order: the time a ping was received.
 /// A fetch can ask for the pings after one.
 ///
@@ -84,7 +102,9 @@ impl PingCursor {
     }
 
     pub(crate) fn parse(value: &str) -> Result<Self, InvalidPingCursor> {
-        let microseconds: i64 = value.parse().map_err(|_| InvalidPingCursor)?;
+        // No ping was received before 1970, and PostgreSQL can't compare with
+        // every earlier time this type can hold.
+        let microseconds: u64 = value.parse().map_err(|_| InvalidPingCursor)?;
         OffsetDateTime::from_unix_timestamp_nanos(i128::from(microseconds) * 1_000)
             .map(Self)
             .map_err(|_| InvalidPingCursor)
@@ -323,8 +343,44 @@ mod tests {
             "1.5",
             "2026-12-02T10:30:00Z",
             "9223372036854775807",
+            // Before 1970: PostgreSQL can't compare with the earliest of them.
+            "-1",
+            "-210900000000000000",
         ] {
             assert!(PingCursor::parse(cursor).is_err(), "{cursor:?}");
+        }
+    }
+
+    #[test]
+    fn a_public_key_is_its_z_base_32_characters_and_nothing_else() {
+        let key = pubky_common::crypto::Keypair::random().public_key();
+        let z32 = key.z32();
+
+        assert_eq!(parse_public_key(&z32), Some(key));
+        for other_form in [
+            format!("pubky{z32}"),
+            format!("pubky://{z32}"),
+            format!("https://{z32}"),
+            format!("{z32}/pub/example.com/"),
+            format!("{z32}."),
+            z32.to_uppercase(),
+        ] {
+            assert_eq!(parse_public_key(&other_form), None, "{other_form:?}");
+        }
+    }
+
+    #[test]
+    fn a_revision_is_a_hyphenated_lower_case_uuid() {
+        let revision = "1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b";
+
+        assert!(parse_revision(revision).is_some());
+        for other_spelling in [
+            "1B4E28BA-2FA1-4D3B-A3F5-EF19B5A7633B",
+            "1b4e28ba2fa14d3ba3f5ef19b5a7633b",
+            "{1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b}",
+            "urn:uuid:1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b",
+        ] {
+            assert_eq!(parse_revision(other_spelling), None, "{other_spelling:?}");
         }
     }
 }

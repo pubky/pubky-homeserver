@@ -24,11 +24,11 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use pubky_common::{auth::custom_pop::CustomPop, crypto::PublicKey, inbox as wire};
+use pubky_common::{auth::custom_pop::CustomPop, inbox as wire};
 use serde::Deserialize;
+use serde_json::Value;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use self::{
     error::ApiError,
@@ -37,7 +37,10 @@ use self::{
 use super::{
     limits::{ACK_BODY_MAX_BYTES, FETCH_LIMIT_MAX, SEND_BODY_MAX_BYTES},
     send_rate::AdmittedSend,
-    types::{Acknowledgment, FetchQuery, InboxPath, PendingPing, PingCursor},
+    types::{
+        parse_public_key, parse_revision, Acknowledgment, FetchQuery, InboxPath, PendingPing,
+        PingCursor,
+    },
     Inbox,
 };
 use crate::client_server::{
@@ -74,7 +77,8 @@ pub(super) fn router(inbox: Inbox, auth: AuthState, shutdown: CancellationToken)
         .route(
             wire::PINGS_ROUTE,
             post(send_ping.layer(DefaultBodyLimit::max(SEND_BODY_MAX_BYTES)))
-                .get(fetch_pings.layer(grant_authentication.clone())),
+                .get(fetch_pings.layer(grant_authentication.clone()))
+                .fallback(method_not_allowed),
         )
         .route(
             wire::ACKNOWLEDGMENTS_ROUTE,
@@ -82,7 +86,8 @@ pub(super) fn router(inbox: Inbox, auth: AuthState, shutdown: CancellationToken)
                 acknowledge_pings
                     .layer(grant_authentication)
                     .layer(DefaultBodyLimit::max(ACK_BODY_MAX_BYTES)),
-            ),
+            )
+            .fallback(method_not_allowed),
         )
         .layer(middleware::map_response(no_store))
         .with_state(routes)
@@ -97,12 +102,27 @@ async fn no_store(mut response: Response) -> Response {
     response
 }
 
-/// The recipient's grant session. Cookie sessions are deprecated and never
-/// had inbox access.
-fn recipient_session(session: Option<AuthSession>) -> Result<GrantSession, ApiError> {
-    match session {
-        Some(AuthSession::Grant(session)) => Ok(session),
-        Some(AuthSession::Cookie(_)) | None => Err(ApiError::unauthenticated()),
+/// Answers a method that a route doesn't support in the inbox's error
+/// envelope. axum adds the `Allow` header.
+async fn method_not_allowed() -> ApiError {
+    ApiError::method_not_allowed()
+}
+
+/// The recipient's grant session, or `401 unauthenticated` without one.
+/// Cookie sessions are deprecated and never had inbox access.
+///
+/// Handlers list it before the query and the body, so axum runs it first: a
+/// request without a session is rejected before anything else in it is read.
+struct RecipientSession(GrantSession);
+
+impl<S: Send + Sync> FromRequestParts<S> for RecipientSession {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<AuthSession>() {
+            Some(AuthSession::Grant(session)) => Ok(Self(session.clone())),
+            Some(AuthSession::Cookie(_)) | None => Err(ApiError::unauthenticated()),
+        }
     }
 }
 
@@ -233,10 +253,9 @@ fn pending_ping_response(ping: PendingPing) -> wire::PendingPing {
 /// from the others.
 async fn fetch_pings(
     State(routes): State<InboxRoutes>,
-    session: Option<AuthSession>,
+    RecipientSession(session): RecipientSession,
     ApiQuery(parameters): ApiQuery<FetchParameters>,
 ) -> Result<Json<wire::PendingPings>, ApiError> {
-    let session = recipient_session(session)?;
     let (query, wait) = parameters.into_query_and_wait()?;
 
     let pending = routes
@@ -276,10 +295,9 @@ async fn fetch_pings(
 /// removes data.
 async fn acknowledge_pings(
     State(routes): State<InboxRoutes>,
-    session: Option<AuthSession>,
-    ApiJson(request): ApiJson<wire::AcknowledgeRequest>,
+    RecipientSession(session): RecipientSession,
+    ApiJson(request): ApiJson<wire::AcknowledgeRequest<Value>>,
 ) -> Result<StatusCode, ApiError> {
-    let session = recipient_session(session)?;
     let acknowledgments = request
         .pings
         .iter()
@@ -293,11 +311,13 @@ async fn acknowledge_pings(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn parse_acknowledgment(entry: &wire::Acknowledgment) -> Result<Acknowledgment, ApiError> {
+fn parse_acknowledgment(entry: &Value) -> Result<Acknowledgment, ApiError> {
+    let entry: wire::Acknowledgment =
+        wire::from_json_object(entry).ok_or_else(ApiError::invalid_request)?;
     Ok(Acknowledgment {
-        sender: PublicKey::try_from_z32(&entry.sender).map_err(|_| ApiError::invalid_request())?,
+        sender: parse_public_key(&entry.sender).ok_or_else(ApiError::invalid_request)?,
         inbox: InboxPath::parse(&entry.path).map_err(|_| ApiError::invalid_path())?,
-        revision: Uuid::parse_str(&entry.revision).map_err(|_| ApiError::invalid_request())?,
+        revision: parse_revision(&entry.revision).ok_or_else(ApiError::invalid_request)?,
     })
 }
 

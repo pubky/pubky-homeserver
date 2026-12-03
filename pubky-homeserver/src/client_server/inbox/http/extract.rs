@@ -7,7 +7,9 @@ use axum::{
     extract::{FromRequest, FromRequestParts, Query, Request},
     http::{header::CONTENT_TYPE, request::Parts, HeaderMap, StatusCode},
 };
+use pubky_common::inbox::from_json_object;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use super::error::ApiError;
 use crate::client_server::client_identity::client_ip;
@@ -18,9 +20,9 @@ use crate::client_server::client_identity::client_ip;
 /// - `413 request_too_large` if the body exceeds the route's
 ///   [`DefaultBodyLimit`](axum::extract::DefaultBodyLimit). The limit is
 ///   enforced while reading, so an oversized body is never fully buffered.
-/// - `400 invalid_request` for malformed JSON or a body that doesn't match `T`.
-///   Request types use `#[serde(deny_unknown_fields)]`, so unknown fields are
-///   rejected too.
+/// - `400 invalid_request` for malformed JSON, or a body that isn't a JSON
+///   object that matches `T`. Request types use
+///   `#[serde(deny_unknown_fields)]`, so unknown fields are rejected too.
 pub(crate) struct ApiJson<T>(pub T);
 
 impl<T, S> FromRequest<S> for ApiJson<T>
@@ -43,8 +45,10 @@ where
                     _ => ApiError::invalid_request(),
                 })?;
 
-        let value = serde_json::from_slice(&body).map_err(|_| ApiError::invalid_request())?;
-        Ok(Self(value))
+        let json: Value = serde_json::from_slice(&body).map_err(|_| ApiError::invalid_request())?;
+        from_json_object(&json)
+            .map(Self)
+            .ok_or_else(ApiError::invalid_request)
     }
 }
 

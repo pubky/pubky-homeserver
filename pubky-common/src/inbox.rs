@@ -10,10 +10,12 @@
 //! - **Receive:** `GET /inbox/pings` returns a [`PendingPings`].
 //! - **Acknowledge:** `POST /inbox/pings/ack` takes an [`AcknowledgeRequest`].
 //!
-//! Requests reject unknown fields. Responses don't, so a client keeps working
-//! when a homeserver adds one.
+//! Requests are JSON objects and reject unknown fields; see
+//! [`from_json_object`]. Responses accept unknown fields, so a client keeps
+//! working when a homeserver adds one.
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
 
 /// The route that sends a ping (`POST`) and fetches pending pings (`GET`).
 pub const PINGS_ROUTE: &str = "/inbox/pings";
@@ -71,6 +73,20 @@ pub fn inbox_directory(marker_path: &str) -> Option<&str> {
     marker_path
         .strip_suffix(INBOX_MARKER_FILE_NAME)
         .filter(|directory| directory.starts_with('/') && directory.ends_with('/'))
+}
+
+/// Deserializes one structure of a request from `value`, if it's a JSON
+/// object that matches `T`.
+///
+/// Serde also reads a struct from a JSON array of its fields in order. The
+/// wire format only defines objects, so a homeserver reads requests with
+/// this function to reject arrays.
+#[must_use]
+pub fn from_json_object<T: DeserializeOwned>(value: &Value) -> Option<T> {
+    if !value.is_object() {
+        return None;
+    }
+    T::deserialize(value).ok()
 }
 
 /// The data a ping's custom proof signs.
@@ -146,11 +162,14 @@ pub struct PendingPing {
 }
 
 /// The pings a recipient acknowledges.
+///
+/// `Entry` is [`Acknowledgment`], or [`Value`] for a homeserver that checks
+/// each entry with [`from_json_object`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AcknowledgeRequest {
+pub struct AcknowledgeRequest<Entry = Acknowledgment> {
     /// 1 to 100 entries.
-    pub pings: Vec<Acknowledgment>,
+    pub pings: Vec<Entry>,
 }
 
 /// One version of one ping, as its recipient received it.

@@ -7,7 +7,7 @@ use pubky_common::{
     auth::{custom_pop::CustomPop, jws::GrantId},
     capabilities::{Action, Capabilities},
     crypto::PublicKey,
-    inbox::SignedPing,
+    inbox::{from_json_object, SignedPing},
 };
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
@@ -20,21 +20,21 @@ use super::{
     error::{AcknowledgeError, FetchError, InvalidPing, SendError},
     limits::{ACK_BATCH_MAX_ENTRIES, FETCH_LIMIT_MAX, MAX_WAIT_SECONDS, RECHECK_INTERVAL},
     long_polls::LongPoll,
-    ping_proof::{from_json_object, verify_ping_proof},
+    ping_proof::verify_ping_proof,
     rate_limit::RateLimited,
     repository,
     send_rate::AdmittedSend,
     types::{
-        AcceptedPing, Acknowledgment, FetchQuery, InboxPath, PathScope, PendingPing, PingPayload,
-        PingSubmission, SendOutcome,
+        parse_public_key, AcceptedPing, Acknowledgment, FetchQuery, InboxPath, PathScope,
+        PendingPing, PingPayload, PingSubmission, SendOutcome,
     },
     Inbox,
 };
 
 impl Inbox {
-    /// Admits a request to send from `client_ip`, if that IP has a send left.
-    /// Call it before reading the request's body, and pass the result to
-    /// [`Self::send_ping`].
+    /// Admits a request to send from `client_ip` by taking a send from that
+    /// IP's send rate. Call it before reading the request's body, and pass
+    /// the result to [`Self::send_ping`].
     ///
     /// # Errors
     /// Reports when the IP's next send is allowed if it has none left.
@@ -122,8 +122,7 @@ impl Inbox {
         let signed_ping: SignedPing =
             from_json_object(&signed_ping).ok_or(InvalidPing::Malformed)?;
         let inbox = InboxPath::parse(&signed_ping.path).map_err(|_| InvalidPing::Path)?;
-        let recipient =
-            PublicKey::try_from_z32(&signed_ping.recipient).map_err(|_| InvalidPing::Recipient)?;
+        let recipient = parse_public_key(&signed_ping.recipient).ok_or(InvalidPing::Recipient)?;
         let payload = signed_ping.payload.map(PingPayload::new).transpose()?;
         let ttl_seconds = self
             .ttl_policy
