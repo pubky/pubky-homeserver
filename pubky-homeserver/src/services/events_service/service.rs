@@ -172,12 +172,14 @@ impl EventsService {
         limit: Option<u16>,
         reverse: bool,
         path_filters: &[PathFilter],
+        user_ids: Option<&[i32]>,
     ) -> Result<Vec<EventEntity>, sqlx::Error> {
         EventRepository::get_all_filtered_by_cursor(
             cursor,
             limit,
             reverse,
             path_filters,
+            user_ids,
             &mut self.sql_db.pool().into(),
         )
         .await
@@ -364,7 +366,7 @@ mod tests {
 
         // No filters: every event, private ones included, in id order.
         let events = events_service
-            .get_all_events(None, None, false, &[])
+            .get_all_events(None, None, false, &[], None)
             .await
             .unwrap();
         let returned: Vec<&str> = events.iter().map(|e| e.path.path().as_str()).collect();
@@ -375,7 +377,7 @@ mod tests {
 
         // reverse=true returns newest first.
         let events = events_service
-            .get_all_events(None, None, true, &[])
+            .get_all_events(None, None, true, &[], None)
             .await
             .unwrap();
         let returned: Vec<&str> = events.iter().map(|e| e.path.path().as_str()).collect();
@@ -387,7 +389,7 @@ mod tests {
         // A union of path filters scopes to those roots (here a single private directory).
         let path_filters = [PathFilter::from(StoragePath::new("/priv/").unwrap())];
         let events = events_service
-            .get_all_events(None, None, false, &path_filters)
+            .get_all_events(None, None, false, &path_filters, None)
             .await
             .unwrap();
         let returned: Vec<&str> = events.iter().map(|e| e.path.path().as_str()).collect();
@@ -399,10 +401,17 @@ mod tests {
             PathFilter::from(StoragePath::new("/priv/").unwrap()),
         ];
         let events = events_service
-            .get_all_events(None, None, false, &path_filters)
+            .get_all_events(None, None, false, &path_filters, None)
             .await
             .unwrap();
         let returned: Vec<&str> = events.iter().map(|e| e.path.path().as_str()).collect();
         assert_eq!(returned, vec!["/pub/a", "/priv/x", "/priv/y"]);
+
+        // user_ids filters to those users.
+        let events = events_service
+            .get_all_events(None, None, false, &[], Some(&[user.id]))
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 5);
     }
 }
