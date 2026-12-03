@@ -9,6 +9,12 @@
 //!
 //! Waits are bounded: a request that gets no slot within the timeout gives
 //! up, like one that gets no pooled connection in time.
+//!
+//! A send that measures a full inbox runs its query in a slot too, but only
+//! while one is free, and never waits for one; see
+//! [`QuerySlots::try_acquire`]. Sends need no account, so if they waited in
+//! line here, a flood of them could keep recipients from fetching and
+//! acknowledging.
 
 use std::{sync::Arc, time::Duration};
 
@@ -59,6 +65,16 @@ impl QuerySlots {
             Err(_) => Err(NoQuerySlot),
         }
     }
+
+    /// Takes a slot if one is free right now, without waiting.
+    ///
+    /// A slot that frees up goes to the requests waiting in
+    /// [`Self::acquire`] first, so a query that asks this way never makes
+    /// them wait behind it in line.
+    pub(crate) fn try_acquire(&self) -> Option<QuerySlot> {
+        let permit = Arc::clone(&self.slots).try_acquire_owned().ok()?;
+        Some(QuerySlot { _permit: permit })
+    }
 }
 
 #[cfg(test)]
@@ -79,6 +95,34 @@ mod tests {
 
         drop(first);
         assert!(slots.acquire().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_query_that_wont_wait_gets_a_slot_only_while_one_is_free() {
+        // A pool of 4 leaves 1 slot.
+        let slots = QuerySlots::new(4, SETTLE);
+        let only_slot = slots.try_acquire().unwrap();
+
+        assert!(slots.try_acquire().is_none());
+
+        drop(only_slot);
+        assert!(slots.try_acquire().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_freed_slot_goes_to_a_waiting_request_first() {
+        let slots = QuerySlots::new(4, Duration::from_secs(5));
+        let only_slot = slots.acquire().await.unwrap();
+        let waiting_request = tokio::spawn({
+            let slots = slots.clone();
+            async move { slots.acquire().await }
+        });
+        tokio::time::sleep(SETTLE).await;
+
+        drop(only_slot);
+
+        assert!(slots.try_acquire().is_none());
+        assert!(waiting_request.await.unwrap().is_ok());
     }
 
     #[tokio::test]

@@ -147,13 +147,15 @@ impl Inbox {
     /// over days belongs to a recipient who has been offline.
     ///
     /// It runs after the send's transaction and turn ended, so a flood of
-    /// sends to a full inbox doesn't hold locks while it's measured. Its
-    /// query takes a query slot, so such a flood can't take more connections
-    /// than fetches and acknowledgments may. Best effort: if the measurement
-    /// fails, it logs that instead.
+    /// sends to a full inbox doesn't hold locks while it's measured.
+    ///
+    /// Best effort. Its query takes a query slot only if one is free right
+    /// now, and the inbox goes unmeasured otherwise: sends need no account,
+    /// so if they waited in line for the slots, a flood of them could keep
+    /// recipients from fetching and acknowledging. If the measurement fails,
+    /// it logs that instead.
     async fn measure_full_inbox(&self, ping: &PingSubmission) {
-        let Ok(_query_slot) = self.query_slots.acquire().await else {
-            tracing::warn!("no query slot came free in time to measure a full inbox");
+        let Some(_query_slot) = self.query_slots.try_acquire() else {
             return;
         };
         match repository::inbox_origin_spread(&self.db, &ping.recipient, &ping.inbox).await {

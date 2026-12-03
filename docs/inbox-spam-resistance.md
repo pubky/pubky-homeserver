@@ -311,6 +311,13 @@ connection. A query that gets none within 5 seconds fails with
 `503 storage_unavailable`. A waiting fetch holds a connection only while it
 checks for pings, not while it waits.
 
+A send that a full inbox rejects runs one more query, which measures the inbox
+for the metrics. That query takes one of the connections of fetches and
+acknowledgments only if one is free at that moment, and never waits for one.
+Otherwise the inbox goes unmeasured. Sends need no account, so if they waited
+in line there, a flood of them could keep recipients from fetching and
+acknowledging.
+
 With the default pool of 10 connections, sends use up to 5 and these queries
 up to 2. The other 3 stay free for file storage and sign-in, however slow the
 pings table is.
@@ -355,9 +362,10 @@ For each new ping rejected because an inbox reached its own limit, the metrics
 record how many origin sites hold pings in it, how many the largest one holds,
 and how long its pings have piled up, without identifying the recipient, the
 senders, or their addresses. A ping rejected for the recipient's total across
-inboxes isn't measured. Pings that piled up over days belong to a recipient who has
-been offline. If inboxes fill up within hours with many origins, attackers
-have more addresses than the limit stops.
+inboxes isn't measured, and neither is one rejected while fetches and
+acknowledgments use all their database connections. Pings that piled up over
+days belong to a recipient who has been offline. If inboxes fill up within
+hours with many origins, attackers have more addresses than the limit stops.
 
 ### Many addresses can fill the homeserver-wide ping cap
 

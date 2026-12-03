@@ -475,6 +475,39 @@ async fn a_full_inbox_rejects_new_pings_but_accepts_replacements_and_other_inbox
 
 #[tokio::test]
 #[pubky_test_utils::test]
+async fn a_send_to_a_full_inbox_measures_it_without_waiting_for_a_query_slot() {
+    let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_per_inbox = 1).await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
+    let new_ping = ping(&recipient, "s1", "x");
+    let full_inboxes_measured = || {
+        let text = app.context.metrics.render().unwrap();
+        text.lines()
+            .find(|line| line.starts_with("inbox_full_inbox_origins_count{"))
+            .and_then(|line| line.rsplit(' ').next())
+            .map_or(0, |count| count.parse::<u64>().unwrap())
+    };
+
+    // While fetches and acknowledgments use every query slot, a send is
+    // answered at once and the inbox goes unmeasured.
+    let inbox = app.context.inbox.as_ref().unwrap();
+    let pool_size = app.context.sql_db.pool().options().get_max_connections();
+    let busy_query_slots = join_all((0..pool_size / 4).map(|_| inbox.query_slots.acquire())).await;
+    let send = async { app.send_ping(&TestSender::new(), &new_ping).await };
+    let full = tokio::time::timeout(QUERY_SLOT_TIMEOUT / 2, send)
+        .await
+        .expect("the send is answered without waiting for a query slot");
+    assert_eq!(full.error_code(), "inbox_full");
+    assert_eq!(full_inboxes_measured(), 0);
+
+    drop(busy_query_slots);
+    let full = app.send_ping(&TestSender::new(), &new_ping).await;
+    assert_eq!(full.error_code(), "inbox_full");
+    assert_eq!(full_inboxes_measured(), 1);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
 async fn a_recipients_inboxes_together_hold_at_most_the_recipient_limit() {
     let app = TestApp::with_inbox_config(|inbox| {
         inbox.max_pending_per_recipient = 2;
