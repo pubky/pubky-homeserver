@@ -96,7 +96,9 @@ impl PubkyHttpClient {
     }
 }
 
-fn homeserver_url(homeserver: &PublicKey, path: &str) -> Result<Url> {
+/// The URL of `path` on `homeserver` itself, rather than on a user's
+/// `_pubky` name.
+pub(crate) fn homeserver_url(homeserver: &PublicKey, path: &str) -> Result<Url> {
     let path = if path.starts_with('/') {
         path.to_string()
     } else {

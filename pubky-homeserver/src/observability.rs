@@ -21,6 +21,8 @@ pub enum MetricsInitError {
     PrometheusExporter(String),
 }
 
+const METER_NAME: &str = "pubky_homeserver";
+
 pub const EVENTS_DB_QUERY_DURATION: &str = "events_db_query_duration_ms";
 pub const EVENT_STREAM_DB_QUERY_DURATION: &str = "event_stream_db_query_duration_ms";
 pub const EVENT_STREAM_BROADCAST_LAGGED_COUNT: &str = "event_stream_broadcast_lagged_count";
@@ -53,7 +55,7 @@ pub(crate) enum StorageAuthMethod {
 #[derive(Clone, Debug)]
 pub struct Metrics {
     registry: Arc<Registry>,
-    _provider: Arc<SdkMeterProvider>,
+    provider: Arc<SdkMeterProvider>,
     events_db_query_duration: Histogram<f64>,
     event_stream_db_query_duration: Histogram<f64>,
     event_stream_broadcast_lagged_count: Counter<u64>,
@@ -113,7 +115,7 @@ impl Metrics {
 
         Ok(Self {
             registry: Arc::new(registry),
-            _provider: Arc::new(provider),
+            provider: Arc::new(provider),
             events_db_query_duration,
             event_stream_db_query_duration,
             event_stream_broadcast_lagged_count,
@@ -201,6 +203,12 @@ impl Metrics {
         );
     }
 
+    /// The meter that subsystems with their own instruments, such as the
+    /// inbox, register them with, so they appear in [`Self::render`].
+    pub(crate) fn meter(&self) -> Meter {
+        self.provider.meter(METER_NAME)
+    }
+
     /// Render Prometheus metrics in text format
     pub fn render(&self) -> Result<String, String> {
         let metric_families = self.registry.gather();
@@ -235,7 +243,7 @@ fn init_metrics() -> Result<(Registry, SdkMeterProvider, Meter), MetricsInitErro
         .build()
         .map_err(|e| MetricsInitError::PrometheusExporter(e.to_string()))?;
     let provider = SdkMeterProvider::builder().with_reader(exporter).build();
-    let meter = provider.meter("pubky_homeserver");
+    let meter = provider.meter(METER_NAME);
     Ok((registry, provider, meter))
 }
 

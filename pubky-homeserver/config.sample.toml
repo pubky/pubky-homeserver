@@ -214,6 +214,51 @@ dht_request_timeout_ms = 2000
 # If omitted, Pkarr's default is used. Does not change DHT UDP timeouts.
 relay_request_timeout_ms = 5000
 
+[inbox]
+# Serve the inbox: other users send small pings to this
+# homeserver's users, who fetch and acknowledge them. See docs/INBOX.md.
+# Experimental: these settings can change in any release.
+enabled = true
+
+# Pings are limited per client network: an IPv4 address or an IPv6 /64. All
+# /64s in one IPv6 /48 share 16 times a network's allowance. Behind a reverse
+# proxy, configure drive.icann_client_identity and drive.pubky_client_identity,
+# or every sender shares the proxy's allowance.
+
+# Expiry of a ping whose sender sets no `ttl_seconds`, and the longest expiry a
+# sender can request. Both must be between 1 hour and 365 days. Longer expiries
+# give recipients' apps more time to come back online, but keep payloads and
+# metadata longer, and let junk occupy inboxes and per-network allowances
+# longer.
+default_ttl_seconds = 604800 # 7 days
+max_ttl_seconds = 31536000 # 365 days
+
+# How many pings can be pending at once. An inbox is a `.inbox` file a user's
+# app writes, and each sender holds at most one pending ping in it. A send that
+# would exceed a limit is rejected; replacing a pending ping always works.
+#
+# Pings one inbox can hold, from all senders together.
+max_pending_per_inbox = 1000
+# Pings one user's inboxes can hold together.
+max_pending_per_recipient = 5000
+# Pings one sender can have pending, to all recipients together.
+max_pending_per_sender = 100
+# Pings sent from one client network that can be pending together. New
+# identities cost nothing, so this bounds what one network can store.
+max_pending_per_origin_ip = 2000
+# Pings from one client network that an inbox holding no other network's pings
+# can take. The more other networks hold, the fewer: once they hold half, a
+# network can only grow to a quarter as many.
+max_pending_per_origin_ip_per_inbox = 50
+# Pings on the whole homeserver, about 1 KB each including indexes. Checked
+# against a count refreshed every 10 seconds, so it can be overshot slightly.
+max_pending_total = 10000000
+
+# Sends from one client network per minute, and at once, replacements
+# included. Must be at least 30 and 10, what one identity alone can send.
+sends_per_origin_ip_per_minute = 300
+send_burst_per_origin_ip = 100
+
 [logging]
 # Global runtime log level sets the default minimum logging level for all messages across the executable.
 # Available options: "trace", "debug", "info", "warn", "error"

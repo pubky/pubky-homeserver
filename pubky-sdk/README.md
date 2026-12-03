@@ -284,6 +284,44 @@ signer.pkdns().get_homeserver().await?;
 # Ok(()) }
 ```
 
+## Inbox
+
+Send small pings to other users, and receive your own. An app opens an inbox in
+a directory of its user's storage, and senders ping that directory.
+Sending and acknowledging need write capability on the inbox, fetching read
+capability. `Inbox::send` finds the recipient's homeserver and sends the ping
+there, signed with your grant. See [the inbox guide](../docs/INBOX.md).
+
+> [!WARNING]
+> The inbox is experimental. Expect breaking changes in any release.
+
+```rust no_run
+use std::time::Duration;
+use pubky::{FetchOptions, OutgoingPing, PubkySession, PublicKey};
+# async fn run(session: PubkySession, recipient: PublicKey) -> pubky::Result<()> {
+// Open an inbox, so others can ping you there.
+session.inbox().open("/pub/my-app/chat/").await?;
+
+// Send to another user's inbox.
+session
+    .inbox()
+    .send(&OutgoingPing {
+        recipient,
+        inbox: "/pub/my-app/chat/".into(),
+        payload: Some("<your payload>".into()),
+        ttl: None,
+    })
+    .await?;
+
+// Receive: wait up to 25 seconds, store, then acknowledge.
+let pings = session
+    .inbox()
+    .fetch(FetchOptions { wait: Some(Duration::from_secs(25)), ..FetchOptions::default() })
+    .await?;
+session.inbox().acknowledge(&pings).await?;
+# Ok(()) }
+```
+
 ### Pubky QR auth for third-party and keyless apps
 
 Request an authorization URL and await approval.

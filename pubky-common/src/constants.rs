@@ -30,6 +30,10 @@ pub mod features {
     /// Homeserver serves each user's static websites from `/pub/website/`
     /// when the `Host` is `<user-key>` or `<label>.<user-key>`.
     pub const WEBSITES: &str = "websites";
+    /// Homeserver accepts pings for its users at `/inbox/...`: senders sign
+    /// each ping with a custom grant proof, recipients use their grant
+    /// session. See [`crate::inbox`].
+    pub const INBOX: &str = "inbox";
 }
 
 /// Local test network's hardcoded port numbers for local development.

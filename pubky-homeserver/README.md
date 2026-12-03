@@ -31,6 +31,8 @@ ignore unknown identifiers.
 - [PKARR republishing](../docs/REPUBLISHING.md) — cache-first resolution, network fallback, and retry behavior.
 - [Storage-addressing migration](../docs/STORAGE_ADDRESSING_MIGRATION.md) — adoption metrics, migration clock, and legacy-removal review.
 - [Websites](../docs/WEBSITES.md) — static sites served from `/pub/website/` by `Host`.
+- [Inbox](../docs/INBOX.md) — small pings to this homeserver's users; see also
+  [its spam and abuse resistance](../docs/inbox-spam-resistance.md).
 
 ## Library Usage
 

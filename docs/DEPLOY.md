@@ -83,4 +83,47 @@ Restart the homeserver after changing `config.toml`. See
 [Run](INSTALL.md#run) in the install guide. For all configuration options, see
 [`config.sample.toml`](../pubky-homeserver/config.sample.toml).
 
+## Inbox
+
+The homeserver keeps an [inbox](INBOX.md) for its users: other users send them
+small pings at `/inbox/...`. It's on by default. To turn it off,
+set `enabled = false` in the `[inbox]` section of `config.toml`; its tables
+stay, but its routes and background tasks don't run.
+
+The inbox is experimental. Expect breaking changes to its routes and its
+`[inbox]` settings in any release, and pending pings might not survive an
+upgrade.
+
+An inbox is a file named `.inbox` in a user's storage. Files with that name
+that your users stored before the upgrade become open inboxes with it, so
+other users can send pings to those directories.
+
+Before you open the inbox to the internet, check these settings:
+
+- **Client identity.** The inbox limits stored pings and sends per client
+  network. With the default `direct` identity behind a reverse proxy,
+  all senders share the proxy's IP and hit those limits almost at once.
+  Configure the listeners' client identity as described in
+  [Client addresses and rate limits](#client-addresses-and-rate-limits).
+- **Proxy timeouts.** A fetch can wait up to 25 seconds for a ping. Keep the
+  reverse proxy's read timeout above 30 seconds. Caddy and Cloudflare Tunnel
+  allow that by default.
+- **Request limits at the proxy.** The inbox limits sends itself, but not
+  fetches and acknowledgments. Limit requests per client network at the
+  proxy, for example 10 requests a second with a burst of 100.
+- **Database connections.** Sends use at most half of the homeserver's
+  connection pool, and fetches and acknowledgments a quarter, so a slow
+  inbox doesn't stall file storage. An inbox request that waits more than 5
+  seconds for its share fails with `503 storage_unavailable`.
+- **Ping limits.** The `[inbox]` section sets how long pings stay pending and
+  how many can wait. `max_pending_total` bounds the disk the inbox uses, about
+  1 KB per ping; size it to your disk. See
+  [inbox-spam-resistance.md](inbox-spam-resistance.md) before you change the
+  other limits.
+
+With the metrics server enabled, the inbox reports `inbox_*` metrics. Load
+[`deploy/inbox-alerts.yaml`](deploy/inbox-alerts.yaml) into Prometheus to be
+alerted when pending pings approach their limit or the inbox's background
+tasks fail.
+
 [caddy-proxy]: https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#the-http-transport
