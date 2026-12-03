@@ -62,14 +62,13 @@ impl Session {
     /// @returns {Promise<void>}
     #[wasm_bindgen]
     pub async fn signout(&self) -> JsResult<()> {
-        let callback = match self.0.as_grant() {
-            Some(grant)
-                if grant.parent_grant().is_some()
-                    && grant.export_delegated_restore_state().await.is_some() =>
-            {
-                Some(grant.session_info().await.client_id)
-            }
-            _ => None,
+        let child = if let Some(grant) = self.0.as_grant()
+            && let Some(parent) = grant.parent_grant()
+            && grant.export_delegated_restore_state().await.is_some()
+        {
+            Some((grant.session_info().await.client_id, parent.to_owned()))
+        } else {
+            None
         };
         let result = self
             .0
@@ -77,9 +76,15 @@ impl Session {
             .signout()
             .await
             .map_err(|(error, _)| PubkyError::from(error));
-        let cleanup = match callback {
-            Some(callback) => {
-                super::redirect_auth_flow::finish_signout(self.0.client(), callback.as_str()).await
+        let cleanup = match child {
+            Some((client_id, parent)) => {
+                super::redirect_auth_flow::finish_signout(
+                    self.0.client(),
+                    client_id.as_str(),
+                    &parent,
+                    None,
+                )
+                .await
             }
             None => Ok(()),
         };

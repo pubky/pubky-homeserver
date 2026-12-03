@@ -6,7 +6,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::{AuthRevocation, PG_AUTH_REVOCATION_CHANNEL};
+use super::{AuthRevocation, PG_AUTH_REVOCATION_CHANNEL, PG_UNSEEN_GRANT_CHANNEL};
 
 /// Sized to absorb short revocation bursts without forcing unrelated streams
 /// through a database revalidation round-trip.
@@ -119,6 +119,7 @@ impl ListenerActor {
         // existing private streams can be closed before a notification gap is
         // silently accepted.
         listener.eager_reconnect(false);
+        listener.listen(PG_UNSEEN_GRANT_CHANNEL).await?;
         listener.listen(PG_AUTH_REVOCATION_CHANNEL).await?;
 
         let (notifications_tx, _) = broadcast::channel(AUTH_REVOCATION_CHANNEL_CAPACITY);
@@ -190,6 +191,7 @@ impl ListenerActorHandle {
 mod tests {
     use super::*;
     use crate::persistence::sql::SqlDb;
+    use pubky_common::auth::jws::GrantId;
     use tokio::time::{sleep, timeout};
 
     async fn receive_revocation(receiver: &mut RevocationReceiver) -> AuthRevocation {
@@ -263,22 +265,36 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn listeners_on_two_instances_receive_the_same_revocation() {
+    async fn listeners_receive_the_revocation_kinds_their_version_supports() {
         let db = SqlDb::test().await;
         let listener_a = RevocationListener::start(db.pool()).await.unwrap();
         let listener_b = RevocationListener::start(db.pool()).await.unwrap();
         let mut receiver_a = listener_a.subscribe().await.unwrap();
         let mut receiver_b = listener_b.subscribe().await.unwrap();
 
-        notify_cookie_revocation(db.pool(), 42).await;
-
+        let mut legacy = PgListener::connect_with(db.pool()).await.unwrap();
+        legacy.listen(PG_AUTH_REVOCATION_CHANNEL).await.unwrap();
+        let unseen = AuthRevocation::UnseenGrant {
+            user_id: 1,
+            grant_id: GrantId::generate(),
+            parent_id: None,
+        };
+        let cookie = AuthRevocation::CookieSession(42);
+        for event in [&unseen, &cookie] {
+            event
+                .notify_in_transaction(&mut db.pool().into())
+                .await
+                .unwrap();
+            assert_eq!(receive_revocation(&mut receiver_a).await, *event);
+            assert_eq!(receive_revocation(&mut receiver_b).await, *event);
+        }
+        let notification = timeout(Duration::from_secs(5), legacy.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            receive_revocation(&mut receiver_a).await,
-            AuthRevocation::CookieSession(42)
-        );
-        assert_eq!(
-            receive_revocation(&mut receiver_b).await,
-            AuthRevocation::CookieSession(42)
+            serde_json::from_str::<AuthRevocation>(notification.payload()).unwrap(),
+            cookie
         );
     }
 

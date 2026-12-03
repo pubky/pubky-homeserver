@@ -64,7 +64,7 @@ impl PopProof {
         check_bindings(raw, context)
     }
 
-    /// Verify a `pubky-reconnect` proof and return the app callback it unblocks.
+    /// Verify a `pubky-reconnect` proof and return the client ID it unblocks.
     ///
     /// Applies the same signature, audience, grant and timestamp checks as
     /// [`Self::verify`]. `context` names the parent grant.

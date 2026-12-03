@@ -12,6 +12,13 @@ use crate::{
     crypto::PublicKey,
 };
 
+/// Largest page accepted by the grant listing endpoint.
+pub const MAX_GRANT_LIST_PAGE_SIZE: u16 = 64;
+/// The limit applied to a paginated response, including its final page.
+pub const GRANT_LIST_LIMIT_HEADER: &str = "pubky-page-limit";
+/// Carries the last grant ID when the listing has another page.
+pub const GRANT_LIST_CURSOR_HEADER: &str = "pubky-next-cursor";
+
 /// Response from `POST /session` for grant-based authentication.
 ///
 /// # JSON representation
@@ -60,7 +67,7 @@ impl GrantKind {
 pub struct GrantInfo {
     /// Grant identifier (revocation target).
     pub grant_id: GrantId,
-    /// Application identifier: a domain string, or a child grant's exact callback URL.
+    /// Application identifier chosen by the app.
     pub client_id: String,
     /// Capabilities this grant authorizes, formatted as a comma-separated string.
     pub capabilities: String,

@@ -21,6 +21,14 @@ pub enum AuthSession {
 }
 
 impl AuthSession {
+    /// Database ID of the authenticated user.
+    pub(crate) fn user_id(&self) -> i32 {
+        match self {
+            Self::Cookie(session) => session.user_id,
+            Self::Grant(session) => session.user_id,
+        }
+    }
+
     /// Capabilities regardless of auth method.
     pub fn capabilities(&self) -> &Capabilities {
         match self {

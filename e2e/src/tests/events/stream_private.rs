@@ -7,7 +7,11 @@ use crate::tests::auth::child_grant::ParentGrant;
 use eventsource_stream::{Event, Eventsource};
 use futures::{Stream, StreamExt};
 use pubky_testnet::pubky::ClientId;
-use std::{fmt::Debug, future::Future, time::Duration};
+use std::{
+    fmt::Debug,
+    future::Future,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::time::{sleep, timeout};
 
 /// Sign up a fresh user and return an authenticated grant session plus the
@@ -30,6 +34,28 @@ async fn signed_in_user(
         .unwrap();
     let bearer = session.as_grant().unwrap().current_bearer().await;
     (signer.public_key(), session, bearer)
+}
+
+/// Open an anonymous live stream of a user's events: no `path`, so public-only.
+async fn public_stream(
+    testnet: &pubky_testnet::EphemeralTestnet,
+    user: &pubky_testnet::pubky::PublicKey,
+) -> impl Stream<Item = Result<Event, impl Debug>> + Unpin {
+    let url = format!(
+        "https://{}/events-stream?user={}&live=true",
+        testnet.homeserver_app().public_key().z32(),
+        user.z32()
+    );
+    let response = testnet
+        .sdk()
+        .unwrap()
+        .client()
+        .request(Method::GET, &url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.bytes_stream().eventsource()
 }
 
 async fn assert_revocation_closes_private_stream<StreamError, Revoke, RevokeError>(
@@ -317,31 +343,14 @@ async fn events_stream_private_path_forbidden_cases() {
 #[tokio::test]
 #[pubky_testnet::test]
 async fn events_stream_live_excludes_private_for_anonymous() {
-    use eventsource_stream::Eventsource;
     use futures::StreamExt;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
     let testnet = build_full_testnet().await;
-    let server = testnet.homeserver_app();
-    let pubky = testnet.sdk().unwrap();
-    let server_host = server.public_key().z32();
     let (user, session, _bearer) = signed_in_user(&testnet, "live-leak.test").await;
 
-    // Anonymous live subscription, no path → public-only.
-    let url = format!(
-        "https://{}/events-stream?user={}&live=true",
-        server_host,
-        user.z32()
-    );
-    let response = pubky
-        .client()
-        .request(Method::GET, &url)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut stream = response.bytes_stream().eventsource();
+    let mut stream = public_stream(&testnet, &user).await;
 
     // Let the (empty) historical phase drain and transition to live.
     sleep(Duration::from_millis(300)).await;
@@ -688,7 +697,6 @@ async fn events_stream_live_closes_when_cookie_session_is_revoked() {
 #[tokio::test]
 #[pubky_testnet::test]
 async fn events_stream_live_public_remains_open_after_auth_revocation() {
-    use eventsource_stream::Eventsource;
     use futures::StreamExt;
     use pubky_testnet::pubky::GrantManager;
     use std::time::Duration;
@@ -697,7 +705,6 @@ async fn events_stream_live_public_remains_open_after_auth_revocation() {
     let testnet = build_full_testnet().await;
     let server = testnet.homeserver_app();
     let pubky = testnet.sdk().unwrap();
-    let server_host = server.public_key().z32();
 
     let signer = pubky.signer(Keypair::random());
     signer.signup(&server.public_key(), None).await.unwrap();
@@ -711,19 +718,7 @@ async fn events_stream_live_public_remains_open_after_auth_revocation() {
         .await
         .unwrap();
 
-    let url = format!(
-        "https://{}/events-stream?user={}&live=true",
-        server_host,
-        user.z32()
-    );
-    let response = pubky
-        .client()
-        .request(Method::GET, &url)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut stream = response.bytes_stream().eventsource();
+    let mut stream = public_stream(&testnet, &user).await;
 
     sleep(Duration::from_millis(300)).await;
     let revoked_grant = revoked_session.as_grant().unwrap().grant_id().await;
@@ -822,4 +817,96 @@ async fn events_stream_live_closes_when_parent_is_revoked() {
         "/priv/app/after-parent-revoke.txt",
     )
     .await;
+}
+
+/// Exchange a child grant that expires `lifetime_secs` from now and open a live
+/// private stream with its bearer. The bearer is minted to expire with the grant.
+async fn short_lived_child_stream(
+    testnet: &pubky_testnet::EphemeralTestnet,
+    d: &ParentGrant,
+    lifetime_secs: u64,
+) -> impl Stream<Item = Result<Event, impl Debug>> + Unpin {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let mut app = d.app("https://chat.example/auth/callback", "/priv/app/:r");
+    app.child.grant.exp = now.as_secs() + lifetime_secs;
+    let session = d.exchange(&app).await;
+    assert_eq!(session.session.token_expires_at, app.child.grant.exp);
+    child_stream(testnet, d, &session.token).await
+}
+
+/// A private stream delivers matching events until its grant expires, then
+/// closes: a later private write through another valid session never arrives.
+#[tokio::test]
+#[pubky_testnet::test]
+async fn events_stream_live_closes_when_grant_expires() {
+    let testnet = build_full_testnet().await;
+    let d = ParentGrant::new(&testnet).await;
+    let writer = d
+        .signer
+        .signin(ClientId::new("stream-writer.test").unwrap())
+        .await
+        .unwrap();
+    let mut stream = short_lived_child_stream(&testnet, &d, 5).await;
+
+    sleep(Duration::from_millis(300)).await;
+    writer
+        .storage()
+        .put("/priv/app/before-expiry.txt", vec![1])
+        .await
+        .unwrap();
+    let before = timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("private stream should receive a live event before expiry")
+        .expect("private stream should not close before expiry")
+        .expect("private stream should decode its live event");
+    assert!(before.data.contains("/priv/app/before-expiry.txt"));
+
+    // Outlast the grant, so the write below can only reach an expired stream.
+    sleep(Duration::from_secs(6)).await;
+    writer
+        .storage()
+        .put("/priv/app/after-expiry.txt", vec![2])
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("expired private stream should be closed")
+            .is_none(),
+        "expired stream must not receive later private events"
+    );
+}
+
+/// An idle private stream closes at expiry with no storage event or revocation
+/// to wake it, while an anonymous public stream opened alongside stays open.
+#[tokio::test]
+#[pubky_testnet::test]
+async fn events_stream_live_idle_private_closes_at_expiry_and_public_stays_open() {
+    let testnet = build_full_testnet().await;
+    let d = ParentGrant::new(&testnet).await;
+    let writer = d
+        .signer
+        .signin(ClientId::new("stream-writer.test").unwrap())
+        .await
+        .unwrap();
+
+    let mut public_stream = public_stream(&testnet, &d.parent.iss).await;
+    let mut private_stream = short_lived_child_stream(&testnet, &d, 5).await;
+
+    let closed = timeout(Duration::from_secs(10), private_stream.next())
+        .await
+        .expect("expiry should close an idle private stream");
+    assert!(closed.is_none(), "expired private stream should close");
+
+    writer
+        .storage()
+        .put("/pub/after-expiry.txt", vec![1])
+        .await
+        .unwrap();
+    let event = timeout(Duration::from_secs(5), public_stream.next())
+        .await
+        .expect("public stream should stay open")
+        .expect("public stream should emit an event")
+        .expect("public stream event should decode");
+    assert!(event.data.contains("/pub/after-expiry.txt"));
 }

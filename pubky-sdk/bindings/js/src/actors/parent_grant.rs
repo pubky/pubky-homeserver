@@ -294,7 +294,7 @@ impl ParentGrant {
         self.0.claims().jti.to_string()
     }
 
-    /// The holder's exact callback URL.
+    /// The holder's client ID.
     #[wasm_bindgen(js_name = "clientId", getter)]
     pub fn client_id(&self) -> String {
         self.0.claims().client_id.to_string()
@@ -326,8 +326,8 @@ impl ParentGrant {
 
     /// Issue a child grant and return the callback URL that delivers it to the app.
     ///
-    /// Check `request.clientId` and `request.capabilities` against your app
-    /// catalog first. The child lasts until `expiresAt` (Unix seconds), or until
+    /// Use `ChildGrantRequest.parse` with the registered ID and callback,
+    /// then check the requested capabilities. The child lasts until `expiresAt` (Unix seconds), or until
     /// the parent expires when omitted. Navigate to the returned URL and don't
     /// log it: its fragment carries the encrypted approval.
     ///
@@ -369,29 +369,35 @@ fn parent_record_id(claims: &GrantClaims) -> String {
 #[wasm_bindgen]
 pub struct ChildGrantRequest(pubky::deep_links::ChildGrantRequest);
 
+fn invalid_child_request(error: impl std::fmt::Display) -> PubkyError {
+    PubkyError::new(
+        PubkyErrorName::InvalidInput,
+        format!("Invalid child grant request: {error}"),
+    )
+}
+
 #[wasm_bindgen]
 impl ChildGrantRequest {
-    /// Parse the URL the app redirected to, usually `location.href`.
-    ///
-    /// @throws {PubkyError} `InvalidInput` for malformed requests and callbacks
-    /// that aren't exact HTTPS URLs.
-    #[wasm_bindgen(js_name = "parse")]
-    pub fn parse(url: &str) -> JsResult<ChildGrantRequest> {
-        let invalid = |error: String| {
-            PubkyError::new(
-                PubkyErrorName::InvalidInput,
-                format!("Invalid child grant request: {error}"),
-            )
-        };
-        let url = Url::parse(url).map_err(|error| invalid(error.to_string()))?;
-        pubky::deep_links::ChildGrantRequest::parse(&url)
+    /// Parse an authorization URL for the catalog entry selected by its `cid`.
+    /// Supply the registered client ID and HTTPS callback from that entry.
+    /// @throws {PubkyError} `InvalidInput` if the request is malformed or either
+    /// value differs. Show the error on the holder's page.
+    pub fn parse(url: &str, client_id: &str, callback_url: &str) -> JsResult<ChildGrantRequest> {
+        let url = Url::parse(url).map_err(invalid_child_request)?;
+        pubky::deep_links::ChildGrantRequest::parse(&url, client_id, callback_url)
             .map(Self)
-            .map_err(|error| invalid(error.to_string()))
+            .map_err(invalid_child_request)
     }
 
-    /// The app's exact callback URL, which becomes the child's client ID.
+    /// The app's client ID, which the parent signs into the child grant.
     #[wasm_bindgen(js_name = "clientId", getter)]
     pub fn client_id(&self) -> String {
+        self.0.client_id().to_string()
+    }
+
+    /// The exact HTTPS URL that receives approvals and denials.
+    #[wasm_bindgen(js_name = "callbackUrl", getter)]
+    pub fn callback_url(&self) -> String {
         self.0.callback().to_string()
     }
 
@@ -407,9 +413,8 @@ impl ChildGrantRequest {
 
     /// Build the callback URL that tells the app no child grant was issued.
     ///
-    /// The URL points at the callback the request named. Redirect to it only
-    /// after you've found `clientId` in your app catalog, or Accounts becomes an
-    /// open redirect. For an unknown callback, show an error instead.
+    /// Use `parse` to verify the destination against the catalog before
+    /// sending a denial or cancellation.
     ///
     /// @param {string} reason `access_denied`, `cancelled` or `insufficient_permissions`.
     #[wasm_bindgen(js_name = "declinedUrl")]
@@ -448,7 +453,7 @@ impl ParentGrantInfo {
         self.0.grant_id.clone()
     }
 
-    /// The holder's exact callback URL.
+    /// The holder's client ID.
     #[wasm_bindgen(js_name = "clientId", getter)]
     pub fn client_id(&self) -> String {
         self.0.client_id.clone()
@@ -598,12 +603,12 @@ impl ParentGrantStore {
 
     /// Let an app sign in again after the user removed it, for example in Ring.
     ///
-    /// Removing an app blocks new child grants for that callback under this
+    /// Removing an app blocks new child grants for its client ID under this
     /// parent. Call this only after the user confirms the reconnection, then issue
     /// a new child. You can retry this call safely.
     ///
     /// @param {string} id The saved parent's ID, from `save` or `list`.
-    /// @param {string} clientId The app's exact callback URL.
+    /// @param {string} clientId The app's registered client ID.
     /// @throws {PubkyError} `InvalidInput` if `clientId` isn't a valid client ID.
     #[wasm_bindgen(js_name = "reconnectApp")]
     pub async fn reconnect_app(&self, id: String, client_id: String) -> JsResult<()> {

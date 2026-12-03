@@ -108,9 +108,15 @@ pub(crate) trait SessionCredential: Debug + Send + Sync {
         Ok(false)
     }
 
+    /// Homeserver selected when the session was established. Legacy cookie
+    /// sessions may have no recorded binding.
+    async fn bound_homeserver(&self) -> Option<PublicKey>;
+
     /// Whether this credential may be attached to a request targeting
     /// `homeserver`.
-    async fn can_attach_to(&self, homeserver: &PublicKey) -> bool;
+    async fn can_attach_to(&self, homeserver: &PublicKey) -> bool {
+        self.bound_homeserver().await.as_ref() == Some(homeserver)
+    }
 
     /// Round-trip the homeserver to verify this credential is still valid.
     ///

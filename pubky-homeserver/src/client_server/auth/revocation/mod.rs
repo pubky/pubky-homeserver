@@ -24,3 +24,5 @@ pub(crate) use notification::AuthRevocation;
 
 /// Postgres channel used for committed authentication revocations.
 pub(super) const PG_AUTH_REVOCATION_CHANNEL: &str = "auth_revocations";
+/// Older listeners close their private streams on an unknown revocation kind.
+pub(super) const PG_UNSEEN_GRANT_CHANNEL: &str = "unseen_grant_revocations";

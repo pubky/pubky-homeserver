@@ -263,7 +263,7 @@ impl Pubky {
             .await
     }
 
-    /// Start and save a redirect request using the supplied Accounts and callback URLs.
+    /// Start and save a redirect request using the parent app's authorization URL and the app's callback URL.
     #[wasm_bindgen(js_name = "startRedirectAuthFlow")]
     pub async fn start_redirect_auth_flow(
         &self,
@@ -314,7 +314,7 @@ impl Pubky {
         redirect_auth_flow::cancel(&self.0, &callback_url).await
     }
 
-    /// Browser-backed store for parent grants, used by holders such as Pubky Accounts.
+    /// Browser-backed store for parent grants, used by parent apps such as Pubky Suite.
     #[wasm_bindgen(js_name = "parentGrantStore", getter)]
     pub fn parent_grant_store(&self) -> ParentGrantStore {
         ParentGrantStore(self.0.clone())

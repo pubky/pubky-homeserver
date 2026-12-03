@@ -1,6 +1,6 @@
 //! Parent grant credential: authority to issue child grants, without a session.
 //!
-//! The holder, such as Pubky Accounts, keeps the signed approval that Ring sent
+//! The parent app, such as Pubky Suite, keeps the signed approval that Ring sent
 //! it, with the keys for every approved `e` scope. It signs each child grant with
 //! the key in the parent's `cnf`, and narrows the keys to the child's `e` scopes.
 //! A parent can't create storage sessions.
@@ -180,7 +180,7 @@ impl ParentGrantCredential {
         let claims = ChildGrantClaims {
             grant: GrantClaims {
                 iss: parent.iss.clone(),
-                client_id: request.callback().clone(),
+                client_id: request.client_id().clone(),
                 caps: request.capabilities().to_vec(),
                 cnf: request.client_pk().clone(),
                 jti: GrantId::generate(),
@@ -227,14 +227,18 @@ impl ParentGrantCredential {
 
     /// Let an app sign in again after the user removed it, for example in Ring.
     ///
-    /// Removing an app blocks new child grants for that callback under this
+    /// Removing an app blocks new child grants for its client ID under this
     /// parent. Call this only after the user confirms the reconnection, then issue
     /// a new child. A revoked child stays revoked. Clearing a block that doesn't
     /// exist succeeds, so you can retry this call.
     ///
     /// # Errors
     /// Propagates homeserver lookup, signing, transport and server errors.
-    pub async fn reconnect_app(&self, client: &PubkyHttpClient, callback: &ClientId) -> Result<()> {
+    pub async fn reconnect_app(
+        &self,
+        client: &PubkyHttpClient,
+        client_id: &ClientId,
+    ) -> Result<()> {
         let homeserver = Pkdns::with_client(client.clone())
             .require_homeserver_of(&self.claims.iss)
             .await?;
@@ -245,7 +249,7 @@ impl ParentGrantCredential {
                 nonce: PopNonce::generate(),
                 iat: now_unix(),
             },
-            client_id: callback.clone(),
+            client_id: client_id.clone(),
         };
         let proof = self.sign(RECONNECT_JWS_TYP, &claims).await?;
         let response = client
@@ -335,7 +339,7 @@ mod tests {
         approval_envelope::ParentApprovalEnvelope,
     };
 
-    const ACCOUNTS: &str = "https://accounts.example/auth/callback";
+    const PARENT_ID: &str = "https://parent.example/auth/callback";
     const CHAT: &str = "https://chat.example/auth/callback";
 
     fn holder(user: &Keypair, caps: &str) -> ParentGrantCredential {
@@ -343,7 +347,7 @@ mod tests {
         let now = now_unix();
         let claims = GrantClaims {
             iss: user.public_key(),
-            client_id: ClientId::new(ACCOUNTS).unwrap(),
+            client_id: ClientId::new(PARENT_ID).unwrap(),
             caps: caps.parse::<crate::Capabilities>().unwrap().to_vec(),
             cnf: key.public_key(),
             jti: GrantId::generate(),
@@ -362,7 +366,8 @@ mod tests {
         let (secret, public_key) = ApprovalRecipientSecret::generate();
         let request = ChildGrantRequest::new(
             caps.parse().unwrap(),
-            ClientId::new(CHAT).unwrap(),
+            ClientId::new("chat").unwrap(),
+            Url::parse(CHAT).unwrap(),
             Keypair::random().public_key(),
             public_key,
             "state-1".into(),
@@ -414,7 +419,7 @@ mod tests {
         assert_eq!(child.parent_jti, holder.claims().jti);
         assert_eq!(child.grant.iss, user.public_key());
         assert_eq!(&child.grant.cnf, request.client_pk());
-        assert_eq!(&child.grant.client_id, request.callback());
+        assert_eq!(&child.grant.client_id, request.client_id());
         assert_eq!(child.grant.exp, holder.claims().exp);
         let scope = StoragePath::new("/priv/chat/v1/").unwrap();
         assert!(envelope.encryption_keys.scopes().eq([&scope]));
@@ -492,7 +497,7 @@ mod tests {
         let key = Keypair::random();
         let claims = GrantClaims {
             iss: user.public_key(),
-            client_id: ClientId::new(ACCOUNTS).unwrap(),
+            client_id: ClientId::new(PARENT_ID).unwrap(),
             caps: vec!["/pub/:rw".parse().unwrap()],
             cnf: key.public_key(),
             jti: GrantId::generate(),
@@ -564,7 +569,7 @@ mod tests {
         let now = now_unix();
         let claims = GrantClaims {
             iss: user.public_key(),
-            client_id: ClientId::new(ACCOUNTS).unwrap(),
+            client_id: ClientId::new(PARENT_ID).unwrap(),
             caps: vec!["/priv/:rwe".parse().unwrap()],
             cnf: key.public_key(),
             jti: GrantId::generate(),
