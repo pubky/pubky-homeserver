@@ -60,11 +60,11 @@ impl Inbox {
     ///    [`ping_proof`](super::ping_proof). The sender is whoever signed its
     ///    grant.
     /// 2. The signed ping must be valid.
-    /// 3. The send takes a token from the send rates of its sender and its
-    ///    origin IP. They count every send from here on: replacements, sends
-    ///    to inboxes the sender may not write, and sends to unknown
-    ///    recipients included. A send that failed before this step takes a
-    ///    token from its origin when `send` is dropped.
+    /// 3. The send takes a token from its sender's send rate. The rate counts
+    ///    every send from here on: replacements, sends to inboxes the sender
+    ///    may not write, and sends to unknown recipients included. Its origin
+    ///    IP paid for the request when it was admitted, so a send that fails
+    ///    at any step has used up the origin's rate.
     /// 4. The sender's capabilities must allow writing to the inbox's path,
     ///    as for a file there, so one app can't put pings into another app's
     ///    namespace.
@@ -81,9 +81,11 @@ impl Inbox {
         credentials: &CustomPop,
     ) -> Result<AcceptedPing, SendError> {
         let verified = verify_ping_proof(credentials, &self.homeserver)?;
-        let ping = self.validate_ping(verified.ping, verified.sender, send.origin().clone())?;
+        let ping = self.validate_ping(verified.ping, verified.sender, send.into_origin())?;
 
-        send.charge_to(&ping.sender, std::time::Instant::now())?;
+        self.send_rate_limit
+            .take_from_sender(&ping.sender, std::time::Instant::now())
+            .map_err(SendError::SenderRateLimited)?;
 
         if !verified
             .sender_capabilities

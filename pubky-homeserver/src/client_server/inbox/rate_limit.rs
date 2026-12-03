@@ -271,17 +271,6 @@ impl PerIpRateLimiter {
         self.networks.try_take(&client_ip.network, now)?;
         self.sites.try_take(&client_ip.site, now)
     }
-
-    /// Reports whether the client's network and site both have a token at
-    /// `now`, without taking one.
-    pub(crate) fn check(
-        &self,
-        client_ip: &ClientIpHashes,
-        now: Instant,
-    ) -> Result<(), RateLimited> {
-        self.sites.check(&client_ip.site, now)?;
-        self.networks.check(&client_ip.network, now)
-    }
 }
 
 #[cfg(test)]

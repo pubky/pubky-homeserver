@@ -179,3 +179,36 @@ async fn rejected_requests_count_against_their_origins_send_rate() {
         .await;
     assert_eq!(other_origin.status, StatusCode::OK, "{}", other_origin.body);
 }
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_sender_over_its_own_rate_still_uses_up_its_origins_send_rate() {
+    let app = TestApp::with_inbox_config(|inbox| {
+        inbox.sends_per_origin_ip_per_minute = 30;
+        inbox.send_burst_per_origin_ip = 12;
+    })
+    .await;
+    let recipient = app.sign_up_recipient().await;
+    let ping = ping(&recipient, "s1", "x");
+    let busy_sender = TestSender::new();
+    // The sender uses up its own 10 sends from another network.
+    for _ in 0..10 {
+        let sent = app
+            .send_ping_from("198.51.100.2", &busy_sender, &ping)
+            .await;
+        assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    }
+
+    // Each further send is verified and then rejected for the sender's rate.
+    // It takes one of the origin's 12 sends all the same, or one sender could
+    // have the homeserver verify signatures without end.
+    let origin = "198.51.100.1";
+    for _ in 0..12 {
+        let rejected = app.send_ping_from(origin, &busy_sender, &ping).await;
+        assert_eq!(rejected.error_code(), "rate_limited", "{}", rejected.body);
+    }
+    let limited = app.send_ping_from(origin, &TestSender::new(), &ping).await;
+
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.error_code(), "ip_rate_limited");
+}

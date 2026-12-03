@@ -133,13 +133,12 @@ struct SendPingRequest {
     pop: String,
 }
 
-/// Admits a send if its client IP has a send left, and rejects it with
-/// `429 ip_rate_limited` otherwise.
+/// Admits a send by taking a send from its client IP's rate, and rejects it
+/// with `429 ip_rate_limited` if the IP has none left.
 ///
 /// Handlers list it before the body, so axum runs it first: a request from
 /// an IP without sends is rejected before its body is read, and one whose
-/// body is rejected still takes a send from its IP, because the
-/// [`AdmittedSend`] is dropped then.
+/// body is rejected has used up a send of its IP.
 impl FromRequestParts<InboxRoutes> for AdmittedSend {
     type Rejection = ApiError;
 

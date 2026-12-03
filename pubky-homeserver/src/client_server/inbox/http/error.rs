@@ -22,7 +22,6 @@ use crate::client_server::inbox::{
     },
     ping_proof::PingProofError,
     send_queue::NoSendTurn,
-    send_rate::SendRateRejection,
     types::InvalidPingPayload,
 };
 
@@ -262,12 +261,7 @@ impl From<SendError> for ApiError {
                 InvalidPing::Payload(InvalidPingPayload::TooLarge) => Self::payload_too_large(),
                 InvalidPing::Ttl => Self::invalid_ttl(),
             },
-            SendError::RateLimited(SendRateRejection::Sender(limited)) => {
-                Self::rate_limited(limited.retry_after)
-            }
-            SendError::RateLimited(SendRateRejection::Origin(limited)) => {
-                Self::ip_rate_limited(limited.retry_after)
-            }
+            SendError::SenderRateLimited(limited) => Self::rate_limited(limited.retry_after),
             SendError::InboxNotPermitted => Self::path_not_permitted(),
             SendError::NoInbox => Self::inbox_not_found(),
             SendError::CapacityExceeded(limit) => match limit {

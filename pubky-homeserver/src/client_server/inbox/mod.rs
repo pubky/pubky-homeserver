@@ -41,14 +41,11 @@
 //!
 //! - **The sender is whoever signed the grant of the ping's proof.** The
 //!   signed ping rejects unknown fields, including `sender`.
-//! - **A request that gets past the origin's send rate takes a send from
-//!   it**, also one with an invalid proof or an invalid ping, so rejected
-//!   requests use up the origin's rate like accepted ones. Only a send its
-//!   sender's own rate rejects takes none: a sender over its rate then can't
-//!   use up the rate its origin shares with others.
-//!   [`send_rate::AdmittedSend`] enforces both. Requests admitted at the
-//!   same moment can outnumber the sends the origin has left, by at most
-//!   the requests in progress; the ones beyond take nothing.
+//! - **Every request to send takes a send from its origin's rate before its
+//!   body is read**, so rejected requests use up the origin's rate like
+//!   accepted ones: those with an invalid proof or an invalid ping, and
+//!   those whose sender sends too often. Only [`send_rate::SendRateLimit`]
+//!   creates the [`send_rate::AdmittedSend`] that a send needs.
 //! - **A replacement never turns into a creation.** The send locks the
 //!   pending ping it replaces, so an acknowledgment can't remove that ping
 //!   before the replacement, which skips the capacity checks, is stored.

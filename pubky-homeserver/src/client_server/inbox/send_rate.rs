@@ -7,21 +7,16 @@
 //!
 //! The limit per origin IP also bounds the work requests can cause before
 //! their sender is known: reading a body and checking its signatures. Senders
-//! are free to make up, so only the origin can pay for a request that is
-//! rejected that early. An [`AdmittedSend`] makes rejected requests use up
-//! the origin's rate like accepted ones:
+//! are free to make up, so only the origin can pay for that work. Every
+//! request therefore takes a send from its origin before its body is read,
+//! and keeps it taken whatever happens next: a request with an invalid proof,
+//! or one whose sender sends too often, uses up the origin's rate like an
+//! accepted one.
 //!
-//! 1. [`SendRateLimit::admit`] rejects a request whose origin has no send
-//!    left, before its body is read.
-//! 2. [`AdmittedSend::charge_to`] takes the send from the sender and from the
-//!    origin, once the sender is known.
-//! 3. An [`AdmittedSend`] that is dropped without being charged to a sender
-//!    takes the send from the origin alone.
-//!
-//! Admitting takes nothing yet, so requests admitted at the same moment can
-//! outnumber the sends their origin has left. The ones beyond take nothing
-//! when they are dropped. Their number is bounded by the requests in
-//! progress, not by time, so a flood is still cut off at the origin's rate.
+//! 1. [`SendRateLimit::admit`] takes the send from the origin, and rejects a
+//!    request whose origin has none left.
+//! 2. [`SendRateLimit::take_from_sender`] takes the send from the sender,
+//!    once the proof says who that is.
 
 use std::time::{Duration, Instant};
 
@@ -47,26 +42,12 @@ pub(crate) struct SendRateLimit {
     per_origin_ip: PerIpRateLimiter,
 }
 
-/// A request to send that its origin IP had a send left for, and that hasn't
-/// paid for it yet.
+/// A request to send that took a send from its origin IP.
 ///
-/// Charge it to its sender with [`Self::charge_to`]. Dropping it uncharged
-/// takes the send from the origin alone, so a request that is rejected before
-/// its sender is known still counts.
+/// Only [`SendRateLimit::admit`] creates one, so a request that reaches the
+/// rest of a send has paid for the work it causes.
 pub(crate) struct AdmittedSend {
-    limit: SendRateLimit,
     origin: ClientIpHashes,
-    is_charged: bool,
-}
-
-/// Which send rate rejected a send. Only a rejection by the origin can be
-/// overcome by sending from another network.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum SendRateRejection {
-    #[error("the sender sends too often")]
-    Sender(RateLimited),
-    #[error("the sends from the sender's client IP are too frequent together")]
-    Origin(RateLimited),
 }
 
 impl SendRateLimit {
@@ -95,9 +76,8 @@ impl SendRateLimit {
         }
     }
 
-    /// Admits a request from `origin`, the client IP it comes from, if the
-    /// origin has a send left at `now`. Nothing is taken yet: the returned
-    /// [`AdmittedSend`] takes it.
+    /// Admits a request from `origin`, the client IP it comes from, by taking
+    /// a send from the origin at `now`.
     ///
     /// # Errors
     /// Reports when the origin's next send is allowed if it has none left.
@@ -106,57 +86,27 @@ impl SendRateLimit {
         origin: ClientIpHashes,
         now: Instant,
     ) -> Result<AdmittedSend, RateLimited> {
-        self.per_origin_ip.check(&origin, now)?;
-        Ok(AdmittedSend {
-            limit: self.clone(),
-            origin,
-            is_charged: false,
-        })
+        self.per_origin_ip.try_take(&origin, now)?;
+        Ok(AdmittedSend { origin })
+    }
+
+    /// Takes a send from `sender` at `now`.
+    ///
+    /// # Errors
+    /// Reports when the sender's next send is allowed if it has none left.
+    pub(crate) fn take_from_sender(
+        &self,
+        sender: &PublicKey,
+        now: Instant,
+    ) -> Result<(), RateLimited> {
+        self.per_sender.try_take(sender, now)
     }
 }
 
 impl AdmittedSend {
     /// The client IP the request comes from.
-    pub(crate) const fn origin(&self) -> &ClientIpHashes {
-        &self.origin
-    }
-
-    /// Takes the send from `sender` and from the origin at `now`.
-    ///
-    /// # Errors
-    /// Reports which of them has none left and when its next one is allowed.
-    /// A sender without one takes nothing from the origin.
-    pub(crate) fn charge_to(
-        mut self,
-        sender: &PublicKey,
-        now: Instant,
-    ) -> Result<(), SendRateRejection> {
-        // From here on, this function settles what the request owes.
-        self.is_charged = true;
-        // Take from the sender before the origin. A sender over its own limit
-        // then can't use up the origin's allowance, which other senders from
-        // the same address share.
-        self.limit
-            .per_sender
-            .try_take(sender, now)
-            .map_err(SendRateRejection::Sender)?;
-        self.limit
-            .per_origin_ip
-            .try_take(&self.origin, now)
-            .map_err(SendRateRejection::Origin)
-    }
-}
-
-impl Drop for AdmittedSend {
-    fn drop(&mut self) {
-        if !self.is_charged {
-            // An origin that has no send left by now has nothing to take, and
-            // the request was rejected either way.
-            let _ = self
-                .limit
-                .per_origin_ip
-                .try_take(&self.origin, Instant::now());
-        }
+    pub(crate) fn into_origin(self) -> ClientIpHashes {
+        self.origin
     }
 }
 
@@ -185,79 +135,27 @@ mod tests {
         pubky_common::crypto::Keypair::random().public_key()
     }
 
-    /// Admits a request from [`origin`] and charges it to `sender`.
-    fn send_as(
-        limit: &SendRateLimit,
-        sender: &PublicKey,
-        now: Instant,
-    ) -> Result<(), SendRateRejection> {
-        limit
-            .admit(origin(), now)
-            .expect("the origin has a send left")
-            .charge_to(sender, now)
-    }
-
-    #[tokio::test]
-    async fn a_sender_over_its_own_rate_is_rejected_and_takes_nothing_from_its_origin() {
-        let limit = send_rate_limit();
-        let busy_sender = sender();
-        let now = Instant::now();
-        for _ in 0..SEND_BURST_PER_SENDER {
-            send_as(&limit, &busy_sender, now).unwrap();
-        }
-
-        for _ in 0..5 {
-            let rejected = send_as(&limit, &busy_sender, now);
-            assert!(matches!(rejected, Err(SendRateRejection::Sender(_))));
-        }
-
-        // The rejected sends took nothing: the origin still has the rest of
-        // its burst for other senders.
-        for _ in SEND_BURST_PER_SENDER..ORIGIN_BURST {
-            send_as(&limit, &sender(), now).unwrap();
-        }
-        assert!(limit.admit(origin(), now).is_err());
-    }
-
     #[tokio::test]
     async fn an_origin_without_sends_left_admits_no_request() {
         let limit = send_rate_limit();
         let now = Instant::now();
         for _ in 0..ORIGIN_BURST {
-            send_as(&limit, &sender(), now).unwrap();
+            limit.admit(origin(), now).unwrap();
         }
 
         assert!(limit.admit(origin(), now).is_err());
     }
 
     #[tokio::test]
-    async fn senders_admitted_together_cannot_exceed_their_origins_rate() {
+    async fn a_sender_has_its_own_rate_whichever_origin_it_sends_from() {
         let limit = send_rate_limit();
+        let busy_sender = sender();
         let now = Instant::now();
-        // Admission takes nothing, so one more request than the origin has
-        // sends for gets in.
-        let admitted: Vec<AdmittedSend> = (0..=ORIGIN_BURST)
-            .map(|_| limit.admit(origin(), now).unwrap())
-            .collect();
-
-        let rejected_by_origin = admitted
-            .into_iter()
-            .map(|send| send.charge_to(&sender(), now))
-            .filter(|charged| matches!(charged, Err(SendRateRejection::Origin(_))))
-            .count();
-
-        assert_eq!(rejected_by_origin, 1);
-    }
-
-    #[tokio::test]
-    async fn a_request_dropped_before_its_sender_is_known_takes_a_send_from_its_origin() {
-        let limit = send_rate_limit();
-        for _ in 0..ORIGIN_BURST {
-            // Rejected before it was charged to a sender, for example for an
-            // invalid proof.
-            drop(limit.admit(origin(), Instant::now()).unwrap());
+        for _ in 0..SEND_BURST_PER_SENDER {
+            limit.take_from_sender(&busy_sender, now).unwrap();
         }
 
-        assert!(limit.admit(origin(), Instant::now()).is_err());
+        assert!(limit.take_from_sender(&busy_sender, now).is_err());
+        assert!(limit.take_from_sender(&sender(), now).is_ok());
     }
 }

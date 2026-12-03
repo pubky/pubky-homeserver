@@ -2,7 +2,7 @@
 
 use super::{
     capacity::CapacityExceeded, long_polls::TooManyLongPolls, ping_proof::PingProofError,
-    send_queue::NoSendTurn, send_rate::SendRateRejection, types::InvalidPingPayload,
+    rate_limit::RateLimited, send_queue::NoSendTurn, types::InvalidPingPayload,
 };
 
 /// Why a send wasn't stored.
@@ -14,9 +14,9 @@ pub(crate) enum SendError {
     /// The proof is valid, but the ping it signs isn't.
     #[error(transparent)]
     InvalidPing(#[from] InvalidPing),
-    /// The sender or its client IP sends too often.
-    #[error(transparent)]
-    RateLimited(#[from] SendRateRejection),
+    /// The sender sends too often.
+    #[error("the sender sends too often")]
+    SenderRateLimited(RateLimited),
     /// The sender's capabilities don't allow writing to the ping's path.
     #[error("the sender may not send pings to this path")]
     InboxNotPermitted,
