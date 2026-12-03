@@ -49,8 +49,12 @@ impl StreamGuard for NoGuard {
 pub(crate) enum StreamCursor {
     /// Only these users, each resuming from its own cursor.
     PerUser(HashMap<i32, Option<EventCursor>>),
-    /// Every user, from one cursor over the whole feed.
-    Global { last: Option<EventCursor> },
+    /// One cursor over the whole feed, optionally restricted to some users
+    /// (`None` = every user).
+    Global {
+        last: Option<EventCursor>,
+        user_ids: Option<Vec<i32>>,
+    },
 }
 
 impl StreamCursor {
@@ -69,7 +73,11 @@ impl StreamCursor {
                     .get_by_user_cursors(user_cursors, limit, reverse, paths)
                     .await
             }
-            Self::Global { last } => service.get_all_events(*last, limit, reverse, paths).await,
+            Self::Global { last, user_ids } => {
+                service
+                    .get_all_events(*last, limit, reverse, paths, user_ids.as_deref())
+                    .await
+            }
         }
     }
 
@@ -79,7 +87,7 @@ impl StreamCursor {
             Self::PerUser(cursors) => {
                 cursors.insert(event.user_id, Some(event.cursor()));
             }
-            Self::Global { last } => *last = Some(event.cursor()),
+            Self::Global { last, .. } => *last = Some(event.cursor()),
         }
     }
 
@@ -91,7 +99,15 @@ impl StreamCursor {
                 Some(last) => *last,
                 None => return false,
             },
-            Self::Global { last } => *last,
+            Self::Global { last, user_ids } => {
+                if user_ids
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&event.user_id))
+                {
+                    return false;
+                }
+                *last
+            }
         };
         if last.is_some_and(|last| event.cursor() <= last) {
             return false;
@@ -345,7 +361,10 @@ mod tests {
 
         let mut stream = Box::pin(service.stream(
             EventStreamFilter {
-                cursor: StreamCursor::Global { last: None },
+                cursor: StreamCursor::Global {
+                    last: None,
+                    user_ids: None,
+                },
                 paths: public(),
                 mode: Mode::Forward,
                 limit: None,
@@ -384,17 +403,21 @@ mod tests {
     }
 
     #[test]
-    fn global_accepts_any_user_after_last_cursor_under_paths() {
-        let resumed = StreamCursor::Global {
+    fn global_accepts_after_last_cursor_within_user_filter() {
+        let filtered = StreamCursor::Global {
             last: Some(EventCursor::new(5)),
+            user_ids: Some(vec![1]),
         };
-        assert!(!resumed.accepts_live(&event(1, 5, "/priv/a"), &[]));
-        assert!(resumed.accepts_live(&event(1, 6, "/priv/a"), &[]));
-        assert!(resumed.accepts_live(&event(2, 6, "/priv/a"), &[]));
+        assert!(!filtered.accepts_live(&event(1, 5, "/priv/a"), &[]));
+        assert!(filtered.accepts_live(&event(1, 6, "/priv/a"), &[]));
+        assert!(!filtered.accepts_live(&event(2, 6, "/priv/a"), &[]));
 
-        let from_start = StreamCursor::Global { last: None };
-        assert!(from_start.accepts_live(&event(2, 1, "/priv/a"), &[]));
-        assert!(!from_start.accepts_live(&event(2, 1, "/priv/a"), &public()));
+        let firehose = StreamCursor::Global {
+            last: None,
+            user_ids: None,
+        };
+        assert!(firehose.accepts_live(&event(2, 1, "/priv/a"), &[]));
+        assert!(!firehose.accepts_live(&event(2, 1, "/priv/a"), &public()));
     }
 
     #[test]
@@ -404,7 +427,10 @@ mod tests {
         assert!(!per_user.accepts_live(&event(1, 7, "/pub/a"), &public()));
         assert!(per_user.accepts_live(&event(1, 8, "/pub/a"), &public()));
 
-        let mut global = StreamCursor::Global { last: None };
+        let mut global = StreamCursor::Global {
+            last: None,
+            user_ids: None,
+        };
         global.advance(&event(1, 7, "/pub/a"));
         assert!(!global.accepts_live(&event(2, 7, "/pub/a"), &[]));
         assert!(global.accepts_live(&event(2, 8, "/pub/a"), &[]));

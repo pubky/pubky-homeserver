@@ -56,13 +56,17 @@ impl From<sqlx::Error> for EventStreamError {
     }
 }
 
-/// Where a stream resumes from. Which variant a request gets depends only on
-/// whether it names users, not on which cursor form it uses.
+/// Where a stream resumes from: one of the two forms a request may use.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Resume {
-    /// Every user, from one cursor over the combined feed (`None` = from the
-    /// beginning).
-    Global { cursor: Option<EventCursor> },
+    /// One cursor over the combined feed, optionally restricted to `users`
+    /// (empty = every user). `cursor` is `None` only when streaming every user
+    /// from the beginning; the parser gives named users with no cursor the
+    /// [`Self::PerUser`] form.
+    Global {
+        cursor: Option<EventCursor>,
+        users: Vec<PublicKey>,
+    },
     /// Only these users, each from its own cursor (`None` = from the beginning).
     PerUser(Vec<(PublicKey, Option<EventCursor>)>),
 }
@@ -71,7 +75,7 @@ impl Resume {
     /// Users to stream, in query order; empty means every user.
     pub(crate) fn users(&self) -> Vec<&PublicKey> {
         match self {
-            Self::Global { .. } => Vec::new(),
+            Self::Global { users, .. } => users.iter().collect(),
             Self::PerUser(user_cursors) => user_cursors.iter().map(|(pk, _)| pk).collect(),
         }
     }
@@ -83,7 +87,14 @@ impl Resume {
         user_service: &UserService,
     ) -> Result<StreamCursor, EventStreamError> {
         Ok(match self {
-            Self::Global { cursor } => StreamCursor::Global { last: cursor },
+            Self::Global { cursor, users } => StreamCursor::Global {
+                last: cursor,
+                user_ids: if users.is_empty() {
+                    None
+                } else {
+                    Some(user_service.get_ids(&users).await?)
+                },
+            },
             Self::PerUser(user_cursors) => {
                 let pubkeys: Vec<PublicKey> =
                     user_cursors.iter().map(|(pk, _)| pk.clone()).collect();
@@ -115,8 +126,7 @@ impl EventStreamQuery {
     ///
     /// A request resumes either from a global `cursor=` (optionally filtered
     /// by `user=`) or from per-user `user=<pk>:<cursor>` suffixes; giving both
-    /// is rejected. With `user=`, a global cursor is every named user's
-    /// starting point, so both forms give [`Resume::PerUser`]. Unknown parameters and empty `user=`, `cursor=`, `path=`
+    /// is rejected. Unknown parameters and empty `user=`, `cursor=`, `path=`
     /// and suffix values are ignored. A repeated user is one subscription that
     /// resumes from the last cursor given for it. A batch request over every
     /// user defaults `limit` to the legacy feed's page size.
@@ -153,23 +163,22 @@ impl EventStreamQuery {
         }
 
         let has_suffix = user_cursors.iter().any(|(_, suffix)| suffix.is_some());
-        if cursor.is_some() && has_suffix {
-            return Err(EventStreamError::MixedCursors);
-        }
-        let all_users = user_cursors.is_empty();
-        let resume = if all_users {
-            Resume::Global { cursor }
-        } else {
-            // The events are the same as one query filtered by user would
-            // give, but the per-user query reads each user's next page from an
-            // index, where `user IN (..) ORDER BY id LIMIT n` can walk the
-            // primary key past every other user's events.
-            let user_cursors = user_cursors
-                .into_iter()
-                .map(|(pubkey, suffix)| (pubkey, suffix.or(cursor)));
-            Resume::PerUser(user_cursors.collect())
+        let resume = match cursor {
+            Some(_) if has_suffix => return Err(EventStreamError::MixedCursors),
+            // Users with no cursor anywhere resume per user, each from the
+            // beginning. The events are the same as a global cursor of `None`
+            // would give, but the per-user query reads each user through
+            // `idx_events_user_path_id`, where the global query's
+            // `user IN (..) ORDER BY id LIMIT n` can walk the primary key past
+            // every other user's events.
+            None if !user_cursors.is_empty() => Resume::PerUser(user_cursors),
+            cursor => Resume::Global {
+                cursor,
+                users: user_cursors.into_iter().map(|(pk, _)| pk).collect(),
+            },
         };
 
+        let all_users = matches!(&resume, Resume::Global { users, .. } if users.is_empty());
         let limit = if all_users && !mode.live() {
             shared.limit.or(Some(DEFAULT_LIST_LIMIT))
         } else {
@@ -300,40 +309,45 @@ mod tests {
     }
 
     #[test]
-    fn global_cursor_resumes_every_user() {
+    fn global_cursor_with_optional_user_filter() {
+        let u = pk();
         assert_eq!(
             parse("cursor=9223372036854775807").resume,
             Resume::Global {
                 cursor: Some(EventCursor::new(i64::MAX as u64)),
+                users: vec![],
             }
         );
         assert_eq!(
             parse("cursor=42").resume,
             Resume::Global {
                 cursor: Some(EventCursor::new(42)),
+                users: vec![],
             }
         );
-        assert_eq!(parse("").resume, Resume::Global { cursor: None });
+        assert_eq!(
+            parse(&format!("user={}&cursor=42", u.z32())).resume,
+            Resume::Global {
+                cursor: Some(EventCursor::new(42)),
+                users: vec![u.clone()],
+            }
+        );
+        assert_eq!(
+            parse("").resume,
+            Resume::Global {
+                cursor: None,
+                users: vec![],
+            }
+        );
     }
 
     #[test]
-    fn named_users_resume_per_user_in_either_form() {
-        // See the comment in `parse` on the query each form runs.
+    fn users_without_any_cursor_resume_per_user() {
+        // Not the global form: see the comment in `parse` on the query each runs.
         let (a, b) = (pk(), pk());
-        let users = format!("user={}&user={}", a.z32(), b.z32());
         assert_eq!(
-            parse(&users).resume,
-            Resume::PerUser(vec![(a.clone(), None), (b.clone(), None)])
-        );
-        // A global cursor is every named user's starting point.
-        let cursor = Some(EventCursor::new(42));
-        assert_eq!(
-            parse(&format!("{users}&cursor=42")).resume,
-            Resume::PerUser(vec![(a.clone(), cursor), (b.clone(), cursor)])
-        );
-        assert_eq!(
-            parse(&format!("cursor=42&{users}")).resume,
-            Resume::PerUser(vec![(a, cursor), (b, cursor)])
+            parse(&format!("user={}&user={}", a.z32(), b.z32())).resume,
+            Resume::PerUser(vec![(a, None), (b, None)])
         );
     }
 
