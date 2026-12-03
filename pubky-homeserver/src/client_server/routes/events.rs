@@ -28,7 +28,7 @@ use crate::{
         query_params::ListQueryParams,
         AppState,
     },
-    constants::{PRIVATE_ROOT, PUBLIC_ROOT},
+    constants::{DEFAULT_LIST_LIMIT, PRIVATE_ROOT, PUBLIC_ROOT},
     persistence::sql::events::{EventEntity, PathFilter},
     services::events_service::{parse_cursor, EventStreamFilter, EventStreamQuery, Resume},
     shared::{webdav::StoragePath, HttpError, HttpResult},
@@ -192,6 +192,7 @@ pub async fn feed_stream(
         .authorize(session, &state.auth_state)
         .await?;
 
+    let limit = effective_limit(&query);
     let cursor = query.resume.resolve(&state.context.user_service).await?;
 
     let stream = state
@@ -202,7 +203,7 @@ pub async fn feed_stream(
                 cursor,
                 paths: allowed_paths,
                 mode: query.mode,
-                limit: query.limit,
+                limit,
             },
             stream_auth,
         )
@@ -210,6 +211,18 @@ pub async fn feed_stream(
         .map(|event| event.map(|event| event.to_sse_event()));
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// The request's `limit`, defaulting to one page for a batch request over every
+/// user, the page size of the legacy `GET /events/` feed. A live stream has no
+/// default and replays the whole history before tailing.
+fn effective_limit(query: &EventStreamQuery) -> Option<u16> {
+    let all_users = query.resume.users().is_empty();
+    if all_users && !query.mode.live() {
+        query.limit.or(Some(DEFAULT_LIST_LIMIT))
+    } else {
+        query.limit
+    }
 }
 
 fn has_bearer_auth(headers: &HeaderMap) -> bool {
@@ -375,16 +388,29 @@ mod tests {
     fn authorized_paths_rejects_private_path_without_users() {
         let owner = pk();
         let session = grant_session(owner, Capabilities::from(vec![Capability::root()]));
-        let status = reject_status(authorize(&[wd("/priv/app/")], &users(&[]), Some(&session)));
+        let all_users = Resume::Global { cursor: None };
+        let status = reject_status(authorize(&[wd("/priv/app/")], &all_users, Some(&session)));
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let status = reject_status(authorize(&[wd("/priv/app/")], &users(&[]), None));
+        let status = reject_status(authorize(&[wd("/priv/app/")], &all_users, None));
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn all_users_batch_requests_default_the_limit() {
+        let limit = |query: &str| effective_limit(&EventStreamQuery::parse(query).unwrap());
+        assert_eq!(limit(""), Some(DEFAULT_LIST_LIMIT));
+        assert_eq!(limit("cursor=42&reverse=true"), Some(DEFAULT_LIST_LIMIT));
+        assert_eq!(limit("limit=7"), Some(7));
+        // A live stream and a request that names users have no default.
+        assert_eq!(limit("live=true"), None);
+        assert_eq!(limit(&format!("user={}", pk().z32())), None);
+        assert_eq!(limit(&format!("user={}:1", pk().z32())), None);
     }
 
     #[test]
     fn authorized_paths_defaults_to_public_dir_filter_without_users() {
         assert_eq!(
-            authorize(&[], &users(&[]), None).unwrap(),
+            authorize(&[], &Resume::Global { cursor: None }, None).unwrap(),
             vec![pf("/pub/")]
         );
     }

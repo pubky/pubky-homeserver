@@ -172,8 +172,7 @@ paths:
 
         A request resumes in one of two forms. The global form takes an optional `cursor`
         over the combined feed and an optional repeatable `user` filter; omit `user` to
-        stream every user, in which case a batch request without `limit` closes after 100
-        events. The per-user form appends a cursor to each value as `<pubkey>:<cursor>`.
+        stream every user. The per-user form appends a cursor to each value as `<pubkey>:<cursor>`.
         Combining `cursor` with a per-user cursor returns `400`.
         Slow clients that fall behind in live mode will have their connection closed.
         If the homeserver fails to read the event history, it drops the connection instead of
@@ -226,8 +225,7 @@ paths:
       - name: limit
         in: query
         description: >-
-          Maximum total events to send. Defaults to 100 for a batch request with
-          no `user`; otherwise unlimited.
+          Maximum total events to send. Unlimited when omitted.
         schema:
           type: integer
           minimum: 1

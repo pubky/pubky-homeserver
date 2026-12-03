@@ -533,9 +533,15 @@ impl EventStreamBuilder {
                     .require_homeserver_of(user)
                     .await?
             }
-            // `for_user` always has a user, `for_homeserver` a homeserver, and
-            // the checks above reject `all_users` on a builder with users.
-            (None, None) => unreachable!("a builder always has a homeserver or a user"),
+            // Not reachable today: `for_user` always has a user,
+            // `for_homeserver` a homeserver, and the checks above reject the
+            // rest. An error, so a future builder method cannot turn this into
+            // a panic in the caller.
+            (None, None) => {
+                return Err(Error::from(RequestError::Validation {
+                    message: "No homeserver or user to resolve the stream from".into(),
+                }));
+            }
         };
 
         cross_log!(
