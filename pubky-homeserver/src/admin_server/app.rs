@@ -757,8 +757,6 @@ mod tests {
         }
     }
 
-    /// Batch mode returns every event — public and private — with `limit` enforced and the
-    /// SSE framing/no-store header the client expects. Empty DB yields an empty body.
     /// A history query that fails must not end the response as if the feed had
     /// run out. The connection is dropped instead, before or after the status
     /// line depending on how far the response had got, so the client's request
@@ -777,6 +775,8 @@ mod tests {
         assert!(body.is_err(), "the stream ended cleanly: {body:?}");
     }
 
+    /// Batch mode returns every event — public and private — with `limit` enforced and the
+    /// SSE framing/no-store header the client expects. Empty DB yields an empty body.
     #[tokio::test]
     #[pubky_test_utils::test]
     async fn test_admin_stream_returns_all_events() {

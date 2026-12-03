@@ -10,8 +10,8 @@ use url::form_urlencoded;
 
 use super::{Mode, StreamCursor, MAX_EVENT_STREAM_PATHS, MAX_EVENT_STREAM_USERS};
 use crate::{
-    constants::DEFAULT_LIST_LIMIT, persistence::sql::events::EventCursor,
-    services::user_service::UserService, shared::webdav::StoragePath,
+    persistence::sql::events::EventCursor, services::user_service::UserService,
+    shared::webdav::StoragePath,
 };
 
 /// Why an event stream request was rejected.
@@ -119,8 +119,7 @@ impl EventStreamQuery {
     /// starting point, so both forms give [`Resume::PerUser`]. Unknown
     /// parameters and empty `user=`, `cursor=`, `path=` and suffix values are
     /// ignored. A repeated user is one subscription that resumes from the last
-    /// cursor given for it. A batch request over every user defaults `limit`
-    /// to the legacy feed's page size.
+    /// cursor given for it.
     pub(crate) fn parse(query: &str) -> Result<Self, EventStreamError> {
         let mut user_cursors: Vec<(PublicKey, Option<EventCursor>)> = Vec::new();
         let mut cursor = None;
@@ -135,11 +134,20 @@ impl EventStreamQuery {
                     };
                     let pubkey = parse_public_key(pubkey)?;
                     let suffix = suffix.map(parse_cursor).transpose()?;
-                    match user_cursors.iter_mut().find(|(known, _)| *known == pubkey) {
+                    let known = user_cursors.iter().position(|(known, _)| *known == pubkey);
+                    match known {
                         // A bare repeat must not drop a suffix given earlier, or
                         // `user=<pk>:10&user=<pk>` would silently restart that user
                         // from the beginning.
-                        Some(known) => known.1 = suffix.or(known.1),
+                        Some(known) => {
+                            let known = &mut user_cursors[known].1;
+                            *known = suffix.or(*known);
+                        }
+                        // Checked here, like the path cap, so the search for
+                        // repeats never runs over more than the maximum.
+                        None if user_cursors.len() == MAX_EVENT_STREAM_USERS => {
+                            return Err(EventStreamError::TooManyUsers);
+                        }
                         None => user_cursors.push((pubkey, suffix)),
                     }
                 }
@@ -149,9 +157,6 @@ impl EventStreamQuery {
         }
 
         let mode = shared.mode()?;
-        if user_cursors.len() > MAX_EVENT_STREAM_USERS {
-            return Err(EventStreamError::TooManyUsers);
-        }
 
         let has_suffix = user_cursors.iter().any(|(_, suffix)| suffix.is_some());
         if cursor.is_some() && has_suffix {
@@ -172,15 +177,9 @@ impl EventStreamQuery {
             Resume::PerUser(user_cursors.collect())
         };
 
-        let limit = if all_users && !mode.live() {
-            shared.limit.or(Some(DEFAULT_LIST_LIMIT))
-        } else {
-            shared.limit
-        };
-
         Ok(Self {
             resume,
-            limit,
+            limit: shared.limit,
             mode,
             paths: shared.paths,
         })
@@ -402,20 +401,6 @@ mod tests {
             parse(&format!("user={}&user={}", a.z32(), a.z32())).resume,
             Resume::PerUser(vec![(a, None)])
         );
-    }
-
-    #[test]
-    fn all_users_batch_requests_default_the_limit() {
-        assert_eq!(parse("").limit, Some(DEFAULT_LIST_LIMIT));
-        assert_eq!(
-            parse("cursor=42&reverse=true").limit,
-            Some(DEFAULT_LIST_LIMIT)
-        );
-        assert_eq!(parse("limit=7").limit, Some(7));
-        // A live stream and a filtered request keep today's no-default behaviour.
-        assert_eq!(parse("live=true").limit, None);
-        assert_eq!(parse(&format!("user={}", pk().z32())).limit, None);
-        assert_eq!(parse(&format!("user={}:1", pk().z32())).limit, None);
     }
 
     #[test]
