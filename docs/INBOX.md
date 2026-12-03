@@ -271,6 +271,13 @@ pings unacknowledged for longer than you need to, including pings from senders
 you don't recognize. Close inboxes your app no longer reads: their pings count
 toward the account's total until they expire.
 
+Open only the inboxes you need. Every sender network gets a share of each
+inbox, so the more inboxes an account has, the fewer networks it takes to
+reach the account's total and keep new senders out of all its inboxes. With
+the default limits, that takes about 240 networks for an account with up to 5
+inboxes, about 20 for one with 10, and 7 for one with 20; see
+[Inbox spam and abuse resistance](inbox-spam-resistance.md#a-few-addresses-can-fill-the-total-of-a-recipient-with-many-inboxes).
+
 ### Limits on waiting fetches
 
 Each app, that is each grant, can have 16 waiting fetches at once. Another one

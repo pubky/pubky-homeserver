@@ -133,7 +133,8 @@ once they hold half, to 13. A new ping beyond the allowance gets `429 ip_limit`.
   50, filling an inbox of 1,000 would take 20 addresses. Because the allowance
   shrinks, it takes about 240.
 - **A new contact gets in while one slot is free.** An origin without pings in
-  the inbox can always add one until the inbox is full.
+  the inbox can always add one until the inbox is full, or until the
+  recipient's inboxes together reach their limit.
 - **An IPv6 `/48` gets the same allowance, not 16 times as much.** Otherwise a
   free `/48` could hold 800 of an inbox's 1,000 slots.
 - **It's exact.** Every send to a recipient holds the recipient's lock, which
@@ -210,6 +211,11 @@ most 5,000 (`inbox.max_pending_per_recipient`). These limits protect the
 homeserver, not the recipient: they stop one account from growing without end,
 however many inboxes its apps open. When either is reached, new pings get
 `429 inbox_full`.
+
+The total isn't shared out among origins. An origin's share is counted in each
+inbox on its own, so the same origins get a full share in every inbox of a
+recipient; see
+[A few addresses can fill the total of a recipient with many inboxes](#a-few-addresses-can-fill-the-total-of-a-recipient-with-many-inboxes).
 
 - **Replacing a pending ping never counts.** A known contact who already has a
   pending ping is never locked out.
@@ -350,8 +356,7 @@ operator's `drive.rate_limits` don't apply to the inbox routes.
 ### Many addresses can fill an offline recipient's inbox
 
 Filling an inbox of 1,000 takes about 240 addresses or `/48`s, far more than
-the threat model assumes. Reaching a recipient's total of 5,000 takes five full
-inboxes, and so about 1,200 addresses, and only if their apps opened that many. Real senders who have a pending ping in the inbox can
+the threat model assumes. Real senders who have a pending ping in the inbox can
 always replace it. Others get `429 inbox_full` until the recipient returns or
 the junk expires, so their wake-up is delayed, but nothing is lost: pings point
 to content on the sender's homeserver, and a returning client catches up from
@@ -366,6 +371,36 @@ inboxes isn't measured, and neither is one rejected while fetches and
 acknowledgments use all their database connections. Pings that piled up over
 days belong to a recipient who has been offline. If inboxes fill up within
 hours with many origins, attackers have more addresses than the limit stops.
+
+### A few addresses can fill the total of a recipient with many inboxes
+
+An origin's share is counted in each inbox on its own, and the recipient's
+total of 5,000 isn't shared out among origins. The same addresses can therefore
+hold a share in every inbox a recipient has opened.
+
+With more than five inboxes, the total is reached before the inboxes are full.
+The more inboxes there are, the fewer pings each one needs by then, and the
+fewer addresses that takes. With the default limits, keeping new senders out
+of all of a recipient's inboxes takes:
+
+| Inboxes the recipient opened | Addresses or `/48`s |
+| --- | --- |
+| 5 or fewer | About 240, which fill every inbox |
+| 10 | About 20 |
+| 20 | 7 |
+
+From about ten inboxes on, a handful of addresses is enough, so the goal of
+the threat model no longer holds for that recipient. New senders are then kept
+out of inboxes that aren't full, too.
+
+The effect is the same as for a full inbox. Senders with a pending ping can
+still replace it, others get `429 inbox_full`, and the recipient recovers by
+acknowledging pings or closing inboxes.
+
+The total stays a plain count because it protects the homeserver, not the
+recipient. How many inboxes a user has is up to their apps, so
+[docs/INBOX.md](INBOX.md#keep-your-inbox-from-filling-up) tells app developers
+to open only the inboxes they need.
 
 ### Many addresses can fill the homeserver-wide ping cap
 

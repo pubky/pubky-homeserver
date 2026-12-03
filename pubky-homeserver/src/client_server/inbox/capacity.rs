@@ -29,7 +29,10 @@ struct PendingPingLimits {
     per_sender: u32,
     per_origin_network: u32,
     per_origin_site: u32,
-    /// All of a recipient's inboxes together.
+    /// All of a recipient's inboxes together. A plain count that isn't shared
+    /// out among origins: `per_origin_in_inbox` applies to each inbox on its
+    /// own, so the same origins can add to this total in every inbox. That's
+    /// an accepted risk; see `docs/inbox-spam-resistance.md`.
     per_recipient: u32,
     per_inbox: u32,
     /// What one origin site can hold in an inbox that holds no other origin's
