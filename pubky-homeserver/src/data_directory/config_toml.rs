@@ -73,6 +73,8 @@ pub struct DriveToml {
     pub icann_client_identity: ClientIdentityToml,
     /// How the Pubky TLS listener determines the client address.
     pub pubky_client_identity: ClientIdentityToml,
+    /// Serve every user's public folder as a read-only WebDAV share under `/dav`.
+    pub webdav: bool,
     /// Per-path request-count rate limits, validated during deserialization.
     #[serde(deserialize_with = "deserialize_path_limits")]
     pub rate_limits: Vec<PathLimit>,
@@ -511,10 +513,13 @@ mod tests {
         assert_eq!(c.pkdns.dht_bootstrap_nodes, None);
         assert_eq!(c.pkdns.dht_request_timeout_ms, None);
         assert_eq!(c.pkdns.relay_request_timeout_ms, None);
-        assert_eq!(c.drive.rate_limits.len(), 2);
+        assert!(!c.drive.webdav);
+        assert_eq!(c.drive.rate_limits.len(), 3);
         assert_eq!(c.drive.rate_limits[0].path.0, "/signup_tokens/*");
         assert_eq!(c.drive.rate_limits[1].path.0, "/account");
         assert_eq!(c.drive.rate_limits[1].method.0, Method::GET);
+        assert_eq!(c.drive.rate_limits[2].path.0, "/pub/**");
+        assert_eq!(c.drive.rate_limits[2].method.0.as_str(), "PROPFIND");
         assert_eq!(c.default_quotas, DefaultQuotasToml::default());
         assert_eq!(c.storage.default_quota_mb, None);
         assert_eq!(c.storage.backend, StorageConfigToml::FileSystem);
@@ -660,7 +665,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
         let s = "[logging]\nlevel=\"trace\"\nmodule_levels = [ ]";
         let merged: ConfigToml = ConfigToml::from_str_with_defaults(s).unwrap();
         // Default rate limits should be preserved from defaults
-        assert_eq!(merged.drive.rate_limits.len(), 2);
+        assert_eq!(merged.drive.rate_limits.len(), 3);
         assert_eq!(merged.drive.rate_limits[0].path.0, "/signup_tokens/*");
         let expected_logging = Some(LoggingToml {
             level: LogLevel::from_str("trace").unwrap(),
