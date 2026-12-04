@@ -1,4 +1,4 @@
-use crate::js_error::JsResult;
+use crate::js_error::{JsResult, PubkyError};
 use futures_util::StreamExt;
 use js_sys::Uint8Array;
 #[cfg(target_arch = "wasm32")]
@@ -7,14 +7,14 @@ use wasm_bindgen::JsValue;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_futures::JsFuture;
 use wasm_streams::ReadableStream;
-use web_sys::{Headers, Response, ResponseInit};
 #[cfg(target_arch = "wasm32")]
-use web_sys::{Request, RequestCredentials, RequestInit};
+use web_sys::{AbortSignal, Request, RequestCredentials, RequestInit};
+use web_sys::{Headers, Response, ResponseInit};
 
 #[cfg(target_arch = "wasm32")]
-use crate::client::http::{js_fetch, map_fetch_error};
+use crate::client::http::{js_fetch_with_init, map_fetch_error};
 #[cfg(target_arch = "wasm32")]
-use crate::js_error::{PubkyError, PubkyErrorName};
+use crate::js_error::PubkyErrorName;
 
 pub(crate) async fn apply_list_options(
     mut builder: pubky::ListBuilder<'_>,
@@ -50,7 +50,8 @@ pub(crate) fn response_to_web_response(resp: reqwest::Response) -> JsResult<Resp
 
     let stream = resp.bytes_stream().map(|chunk| match chunk {
         Ok(bytes) => Ok(JsValue::from(Uint8Array::from(bytes.as_ref()))),
-        Err(err) => Err(JsValue::from_str(&err.to_string())),
+        // A `PubkyError`, so a body cut short by the request deadline keeps its reason.
+        Err(err) => Err(PubkyError::from(err).into()),
     });
 
     let readable_stream = ReadableStream::from_stream(stream);
@@ -96,8 +97,16 @@ pub(crate) async fn send_blob_put(
     init.set_credentials(RequestCredentials::Include);
     init.set_headers(&headers);
     init.set_body(body);
-    let request = Request::new_with_str_and_init(request.url().as_str(), &init)?;
-    JsFuture::from(js_fetch(&request))
+    let put_request = Request::new_with_str_and_init(request.url().as_str(), &init)?;
+    let fetch_init = RequestInit::new();
+    // The raw fetch bypasses reqwest, so carry over the client's request deadline.
+    if let Some(timeout) = request.timeout() {
+        // `build()` rejects timeouts above `PubkyHttpClientBuilder::MAX_REQUEST_TIMEOUT`
+        // (`i32::MAX` ms), so the fallback is never used.
+        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        fetch_init.set_signal(Some(&AbortSignal::timeout_with_u32(timeout_ms)));
+    }
+    JsFuture::from(js_fetch_with_init(&put_request, &fetch_init))
         .await
         .map_err(map_fetch_error)?
         .dyn_into::<Response>()
