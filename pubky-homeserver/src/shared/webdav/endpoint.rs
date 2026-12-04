@@ -9,6 +9,10 @@
 //! handler is built, which verbs a share answers, and how `OPTIONS` is told
 //! apart from a CORS preflight.
 //!
+//! dav-server was written for trusted callers, so the endpoint also guards it:
+//! [`DavEndpoint::handle`] screens each request before dav-server parses it,
+//! and [`router`] turns a panic into a `500`.
+//!
 //! A server assembles its endpoint from three pieces: [`router`] for the
 //! routes, its own middleware around them, and [`with_cors`] outermost.
 //!
@@ -37,7 +41,7 @@
 //! else. That wrapper is the escape hatch if more control is ever needed; a
 //! rewrite of the filesystem methods and a streaming `DavFile` is not warranted.
 use axum::{
-    body::Body,
+    body::{self, Body},
     extract::{Request, State},
     handler::Handler,
     http::{header, HeaderValue, Method, StatusCode},
@@ -49,6 +53,8 @@ use axum::{
 use dav_server::{fakels::FakeLs, DavHandler, DavMethodSet};
 use dav_server_opendalfs::OpendalFs;
 use opendal::Operator;
+use tower_http::catch_panic::CatchPanicLayer;
+use xml::reader::{EventReader, XmlEvent};
 
 /// URL prefix stripped before a path is resolved against storage.
 const DAV_PREFIX: &str = "/dav";
@@ -72,6 +78,20 @@ const READ_ONLY_DAV_CLASSES: &str = "1";
 /// What a folder on a read-only share answers to: it can be probed and
 /// listed, but there is no index page to `GET`.
 const READ_ONLY_COLLECTION_ALLOW: &str = "OPTIONS, PROPFIND";
+
+/// A header dav-server reads for its own test suite. With it present,
+/// `PROPFIND` honours `Depth: infinity` instead of refusing it, so it is
+/// removed from every request.
+const LITMUS_HEADER: &str = "x-litmus";
+
+/// The largest request body dav-server reads into memory to parse. It reads
+/// every body this way except a `PUT` or `PATCH` upload, and answers `413`
+/// past this size; the screening below has to buffer the same bytes.
+const MAX_PARSED_BODY_BYTES: usize = 64 * 1024;
+
+/// How deep the elements of a request body may nest. A `PROPFIND` or `LOCK`
+/// body nests three or four deep.
+const MAX_XML_DEPTH: usize = 16;
 
 /// How long a browser may cache a preflight result.
 const PREFLIGHT_MAX_AGE: &str = "600";
@@ -142,7 +162,8 @@ impl DavAccess {
     }
 }
 
-/// Mount `handler` at `/dav/` and everything beneath it.
+/// Mount `handler` at `/dav/` and everything beneath it. A panic in the
+/// handler is answered with `500`.
 pub(crate) fn router<H, T, S>(handler: H) -> Router<S>
 where
     H: Handler<T, S>,
@@ -152,6 +173,9 @@ where
     Router::new()
         .route(DAV_ROOT_ROUTE, any(handler.clone()))
         .route(DAV_ROUTE, any(handler))
+        // dav-server's header parsers can panic on malformed input. Answer
+        // `500` rather than drop the connection.
+        .layer(CatchPanicLayer::new())
 }
 
 /// Wrap a server's `/dav` routes in the endpoint's own CORS.
@@ -204,13 +228,19 @@ impl DavEndpoint {
         }
     }
 
-    /// Serve `req`, then correct two headers dav-server gets wrong.
+    /// Screen `req`, serve it, then correct two headers dav-server gets wrong.
+    ///
+    /// A request that fails [`screen`] never reaches dav-server.
     ///
     /// Its 405 carries no `Allow`, which RFC 7231 requires and a file manager
     /// reads to decide the share is read-only rather than broken. And its
     /// `DAV:` claims locking whether or not a lock system is attached.
     pub(crate) async fn handle(&self, req: Request<Body>) -> Response {
         let method = req.method().clone();
+        let req = match screen(req).await {
+            Ok(req) => req,
+            Err(status) => return status.into_response(),
+        };
         let mut response = self.handler.handle(req).await.into_response();
 
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
@@ -239,6 +269,60 @@ impl DavEndpoint {
         }
         response
     }
+}
+
+/// Make `req` safe to hand to dav-server, or say why it is refused.
+///
+/// dav-server parses a request body into an XML tree with no limit on nesting
+/// and with `DOCTYPE` entity definitions honoured. A small hostile body can
+/// overflow the stack, which aborts the whole process, or expand to hundreds
+/// of megabytes. Such a body is `400`. No WebDAV client sends either.
+async fn screen(mut req: Request<Body>) -> Result<Request<Body>, StatusCode> {
+    req.headers_mut().remove(LITMUS_HEADER);
+
+    // An upload is streamed to storage and never parsed.
+    if req.method() == Method::PUT || req.method() == Method::PATCH {
+        return Ok(req);
+    }
+
+    let (parts, body) = req.into_parts();
+    // dav-server would buffer the body and refuse it past the same size.
+    let body = body::to_bytes(body, MAX_PARSED_BODY_BYTES)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    if !is_safe_to_parse(&body) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Request::from_parts(parts, Body::from(body)))
+}
+
+/// Whether dav-server can build an XML tree from `body` without harm: no
+/// `DOCTYPE`, and no element nested deeper than [`MAX_XML_DEPTH`].
+///
+/// This reads the body with the parser dav-server uses, so the two cannot
+/// disagree about where an element starts. It reads events one at a time and
+/// keeps only a depth count, and it stops at a `DOCTYPE`, which comes before
+/// any content that could reference an entity.
+fn is_safe_to_parse(body: &[u8]) -> bool {
+    let mut depth = 0usize;
+    for event in EventReader::new(body) {
+        match event {
+            Ok(XmlEvent::Doctype { .. }) => return false,
+            Ok(XmlEvent::StartElement { .. }) => {
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return false;
+                }
+            }
+            Ok(XmlEvent::EndElement { .. }) => depth = depth.saturating_sub(1),
+            Ok(_) => {}
+            // Not XML, or malformed. dav-server's parser stops at the same
+            // place, so it goes no deeper than this did, and it answers with
+            // its own error.
+            Err(_) => break,
+        }
+    }
+    true
 }
 
 /// Cross-origin support for the `/dav` routes, hand-rolled because the two kinds
@@ -554,5 +638,126 @@ mod tests {
             .method(Method::from_bytes(b"FROBNICATE").unwrap(), "/dav/pub/a.txt")
             .await
             .assert_status(StatusCode::NOT_IMPLEMENTED);
+    }
+
+    // ── Guards around dav-server ────────────────────────────────────────
+
+    fn propfind() -> Method {
+        Method::from_bytes(b"PROPFIND").unwrap()
+    }
+
+    /// A `PROPFIND` of `pub/a.txt` carrying `body`.
+    async fn propfind_with_body(server: &TestServer, body: String) -> axum_test::TestResponse {
+        server
+            .method(propfind(), "/dav/pub/a.txt")
+            .add_header("depth", "0")
+            .bytes(body.into())
+            .await
+    }
+
+    /// The share still serves, so the request before it did no lasting harm.
+    async fn assert_still_serving(server: &TestServer) {
+        server.get("/dav/pub/a.txt").await.assert_text("hello");
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_propfind_body_is_served() {
+        // What a file manager sends: the guard must not get in its way.
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+        let body = r#"<?xml version="1.0" encoding="utf-8"?>
+            <D:propfind xmlns:D="DAV:">
+              <D:prop><D:getcontentlength/><D:getlastmodified/><D:resourcetype/></D:prop>
+            </D:propfind>"#;
+
+        let response = propfind_with_body(&server, body.to_string()).await;
+
+        response.assert_status(StatusCode::MULTI_STATUS);
+        assert!(response.text().contains("a.txt"), "{}", response.text());
+    }
+
+    #[tokio::test]
+    async fn a_deeply_nested_body_is_refused_before_dav_server_parses_it() {
+        // GHSA-jj29-x8v4-w733: dav-server 0.11 builds the tree recursively,
+        // and this body overflows the stack and aborts the process.
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+        let body = format!(r#"<?xml version="1.0"?>{}"#, "<a>".repeat(3000));
+
+        let response = propfind_with_body(&server, body).await;
+
+        response.assert_status(StatusCode::BAD_REQUEST);
+        assert_still_serving(&server).await;
+    }
+
+    #[test]
+    fn nesting_is_allowed_up_to_the_limit_and_no_further() {
+        let nested = |depth: usize| {
+            format!(
+                r#"<D:propfind xmlns:D="DAV:"><D:prop>{}{}</D:prop></D:propfind>"#,
+                "<x>".repeat(depth - 2),
+                "</x>".repeat(depth - 2),
+            )
+        };
+
+        assert!(is_safe_to_parse(nested(MAX_XML_DEPTH).as_bytes()));
+        assert!(!is_safe_to_parse(nested(MAX_XML_DEPTH + 1).as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn a_body_with_a_doctype_is_refused() {
+        // A DOCTYPE can define entities, and dav-server's parser expands them
+        // with no limit on the total. No WebDAV client sends one.
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+        let body = r#"<?xml version="1.0"?>
+            <!DOCTYPE propfind [<!ENTITY e "x">]>
+            <D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#;
+
+        let response = propfind_with_body(&server, body.to_string()).await;
+
+        response.assert_status(StatusCode::BAD_REQUEST);
+        assert_still_serving(&server).await;
+    }
+
+    #[tokio::test]
+    async fn a_body_dav_server_would_not_read_whole_is_too_large() {
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+        let body = " ".repeat(MAX_PARSED_BODY_BYTES + 1);
+
+        let response = propfind_with_body(&server, body).await;
+
+        response.assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+        assert_still_serving(&server).await;
+    }
+
+    #[tokio::test]
+    async fn the_litmus_header_does_not_unlock_an_infinite_depth_listing() {
+        // dav-server 0.11 refuses `Depth: infinity` only when `X-Litmus` is
+        // absent, so anyone could ask for a whole tree by sending it.
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+
+        let response = server
+            .method(propfind(), "/dav/pub/")
+            .add_header("depth", "infinity")
+            .add_header(LITMUS_HEADER, "props: 3")
+            .await;
+
+        response.assert_status(StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_the_handler_is_a_500_and_the_next_request_is_served() {
+        // Stands in for a panic inside dav-server, whose header parsers can
+        // be made to index out of bounds.
+        async fn panics_on_request(req: Request<Body>) -> Response {
+            assert!(!req.headers().contains_key("x-panic"), "asked to panic");
+            StatusCode::OK.into_response()
+        }
+        let server = TestServer::new(router(panics_on_request));
+
+        server
+            .get("/dav/pub/a.txt")
+            .add_header("x-panic", "1")
+            .await
+            .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        server.get("/dav/pub/a.txt").await.assert_status_ok();
     }
 }
