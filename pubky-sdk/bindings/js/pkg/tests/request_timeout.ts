@@ -1,6 +1,14 @@
 import test, { type Test } from "tape";
 import { AuthFlowKind, Client, Keypair, Pubky, PublicKey, type Address } from "../index.js";
-import { IS_BROWSER, assertPubkyError, createSignupToken, getStatusCode, serve, sleep } from "./utils.js";
+import {
+  IS_BROWSER,
+  assertPubkyError,
+  createSignupToken,
+  getStatusCode,
+  mockFetch,
+  serve,
+  sleep,
+} from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
 const TESTNET_HTTP_RELAY = "http://localhost:15412/inbox";
@@ -15,30 +23,6 @@ function clientWithRequestTimeout(requestTimeout = REQUEST_TIMEOUT_MS) {
 
 function sdkWithRequestTimeout(requestTimeout = REQUEST_TIMEOUT_MS) {
   return Pubky.withClient(clientWithRequestTimeout(requestTimeout));
-}
-
-/**
- * Answer requests with `handler` until the test ends, even when it ends by timing out.
- * Requests the handler returns `undefined` for go to the real `fetch`.
- *
- * Like Node's `fetch`, the handler only gets the signal the call holds strongly: the
- * init's own signal for `fetch(request, { signal })`, but the `Request`'s derived signal
- * for `fetch(request)`. Node holds that one weakly once the response arrives; this mock
- * holds it weakly throughout, so `putBlob` must not set its deadline on a `Request`.
- */
-function mockFetch(
-  t: Test,
-  handler: (request: Request, signal: AbortSignal) => Promise<Response> | Response | undefined,
-) {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = (input, init) => {
-    const request = input instanceof Request ? input : new Request(input, init);
-    const signal = init?.signal ?? request.signal;
-    return Promise.resolve(handler(request, signal)).then(
-      (response) => response ?? originalFetch(input, init),
-    );
-  };
-  t.teardown(() => { globalThis.fetch = originalFetch; });
 }
 
 /** Reject with the signal's reason once it aborts, or at once if it already has. */
@@ -65,6 +49,11 @@ async function sessionWithRequestTimeout(deadlineMs: number) {
   const session = await signer.signin("request-timeout.test");
   await session.storage.exists(PATH);
   return session;
+}
+
+async function readToEnd(stream: ReadableStream) {
+  const reader = stream.getReader();
+  while (!(await reader.read()).done);
 }
 
 async function assertTimeout(
@@ -122,7 +111,8 @@ test("requestTimeout rejects a stalled response body as a Timeout", async (t) =>
   const started = Date.now();
   const response = await publicStorage.get(address);
   t.equal(response.status, 200, "the response arrives before the deadline");
-  await assertTimeout(t, response.text(), REQUEST_TIMEOUT_MS, started);
+  // Read the stream itself: browsers reject `text()` with a generic `TypeError` instead.
+  await assertTimeout(t, readToEnd(response.body!), REQUEST_TIMEOUT_MS, started);
   t.end();
 });
 
@@ -200,23 +190,14 @@ test("requestTimeout ends a live event stream", async (t) => {
   t.timeoutAfter(REQUEST_TIMEOUT_MS * 20);
   const signer = Pubky.testnet().signer(Keypair.random());
   await signer.signup(HOMESERVER, await createSignupToken());
+  const started = Date.now();
   const stream = await sdkWithRequestTimeout()
     .eventStreamForUser(signer.publicKey, null)
     .live()
     .subscribe();
 
-  const started = Date.now();
-  const reader = stream.getReader();
-  let error: unknown;
-  try {
-    while (!(await reader.read()).done);
-  } catch (caught) {
-    error = caught;
-  }
   // Without a forced GC, Node keeps the deadline alive too (see the README caveat).
-  t.ok(Date.now() - started < REQUEST_TIMEOUT_MS * 10, "the deadline ends the stream");
-  assertPubkyError(t, error);
-  t.deepEqual(error.data, { reason: "Timeout" }, "the stream ends with a Timeout");
+  await assertTimeout(t, readToEnd(stream), REQUEST_TIMEOUT_MS, started);
   t.end();
 });
 

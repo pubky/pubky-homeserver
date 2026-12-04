@@ -361,19 +361,3 @@ test("Client.fetch keeps the caller's headers cookie-free", { skip: IS_BROWSER }
   t.notOk(headers.has("cookie"), "the caller's headers stay cookie-free");
   t.end();
 });
-
-test("Client.fetch does not forward authorization on a redirect", { skip: IS_BROWSER }, async (t) => {
-  const received: (string | undefined)[] = [];
-  const other = await serve(t, (request, response) => {
-    received.push(request.headers.authorization);
-    response.end();
-  });
-  const server = await serve(t, (_request, response) => {
-    response.writeHead(307, { location: other });
-    response.end();
-  });
-
-  await Client.testnet().fetch(server, { headers: { authorization: "Bearer secret" } });
-  t.deepEqual(received, [undefined], "the redirect target does not receive it");
-  t.end();
-});

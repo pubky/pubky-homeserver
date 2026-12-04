@@ -36,10 +36,8 @@ pub struct PubkyClientConfig {
     /// truncation marker. This does not cap final message size or total memory use.
     #[tsify(optional)]
     pub(crate) max_error_body_bytes: Option<usize>,
-    /// Client-side deadline for each HTTP request in milliseconds, from sending until
-    /// the response body finishes. Also ends event streams and auth relay long-polls.
-    /// In Node it is best effort once the response arrives, and lost on a redirect.
-    /// No deadline by default. Pkarr lookups use `pkarr.requestTimeout` instead.
+    /// Client-side deadline for each HTTP request in milliseconds. No deadline by
+    /// default. See the README for what it covers and its limits in Node.
     #[tsify(optional)]
     pub(crate) request_timeout: Option<u64>,
 }
@@ -64,12 +62,6 @@ impl Client {
     /// @param {PubkyClientConfig} [config]
     /// Optional request deadline, error-body limit and PKARR overrides:
     /// `{ requestTimeout?: number, maxErrorBodyBytes?: number, pkarr?: { relays?: string[], requestTimeout?: number } }`.
-    /// `requestTimeout` bounds each SDK HTTP request in milliseconds (no deadline by default),
-    /// including event streams and auth relay long-polls; a request with no response by then
-    /// rejects with `RequestError` reason `Timeout`. In Node it is best effort once the
-    /// response arrives (see the README).
-    /// `Client.fetch` does not apply it; pass a `signal` instead.
-    /// `pkarr.requestTimeout` only bounds pkarr relay lookups.
     ///
     /// @returns {Client}
     /// A configured low-level client. Prefer `new Pubky().client` unless you

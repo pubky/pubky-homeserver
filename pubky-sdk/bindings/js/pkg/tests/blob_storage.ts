@@ -7,6 +7,7 @@ import {
   assertPubkyError,
   createSignupToken,
   getStatusCode,
+  mockFetch,
   mockStreamingResponse,
   serve,
 } from "./utils.js";
@@ -331,9 +332,10 @@ for (const limit of [0, 16]) {
 }
 
 for (const requestTimeout of [undefined, 30_000]) {
-  test(`putBlob does not forward its bearer on a redirect: requestTimeout ${requestTimeout}`, { skip: IS_BROWSER }, async (t) => {
+  test(`a redirected putBlob does not leak its bearer (the upload is lost in Node): requestTimeout ${requestTimeout}`, { skip: IS_BROWSER }, async (t) => {
     // In Node, fetch-cookie follows the 307 as a GET without the body, so the upload is
-    // lost; that is tracked separately. This test only checks the bearer stays behind.
+    // lost yet `putBlob` resolves. That is a separate bug; this test only checks the bearer
+    // stays behind.
     const received: (string | undefined)[] = [];
     const other = await serve(t, (request, response) => {
       received.push(request.headers.authorization);
@@ -351,14 +353,12 @@ for (const requestTimeout of [undefined, 30_000]) {
     await signer.signup(HOMESERVER, await createSignupToken());
     const session = await signer.signin("blob-redirect.test");
 
-    // Send the upload to the redirecting server, in the same shape the SDK called fetch.
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (input, init) => {
-      if (!(input instanceof Request) || input.method !== "PUT") return originalFetch(input, init);
-      const body = await input.arrayBuffer();
-      return originalFetch(new Request(server, { method: "PUT", headers: input.headers, body }), init);
-    };
-    t.teardown(() => { globalThis.fetch = originalFetch; });
+    // Send the upload to the redirecting server, keeping its headers, body and deadline.
+    mockFetch(t, async (request, signal, realFetch) => {
+      if (request.method !== "PUT") return undefined;
+      const body = await request.arrayBuffer();
+      return realFetch(new Request(server, { method: "PUT", headers: request.headers, body }), { signal });
+    });
     await session.storage.putBlob(PATH, new Blob(["contents"]));
 
     t.ok(uploadAuthorization?.startsWith("Bearer "), "the upload carries the bearer");

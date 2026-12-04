@@ -95,6 +95,35 @@ export async function serve(t: Test, handler: RequestListener): Promise<string> 
   return `http://localhost:${(server.address() as AddressInfo).port}`;
 }
 
+/**
+ * Answer requests with `handler` until the test ends, even when it ends by timing out.
+ * Requests the handler returns `undefined` for go to the real `fetch`, which the handler
+ * also gets so it can send a request elsewhere.
+ *
+ * Like Node's `fetch`, the handler only gets the signal the call holds strongly: the
+ * init's own signal for `fetch(request, { signal })`, but the `Request`'s derived signal
+ * for `fetch(request)`. Node holds that one weakly once the response arrives; this mock
+ * holds it weakly throughout, so `putBlob` must not set its deadline on a `Request`.
+ */
+export function mockFetch(
+  t: Test,
+  handler: (
+    request: Request,
+    signal: AbortSignal,
+    realFetch: typeof fetch,
+  ) => Promise<Response | undefined> | Response | undefined,
+) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const signal = init?.signal ?? request.signal;
+    return Promise.resolve(handler(request, signal, originalFetch)).then(
+      (response) => response ?? originalFetch(input, init),
+    );
+  };
+  t.teardown(() => { globalThis.fetch = originalFetch; });
+}
+
 export function mockStreamingResponse(
   chunks: Uint8Array[],
   options: {
