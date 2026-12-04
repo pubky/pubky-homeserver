@@ -1,11 +1,13 @@
 import test, { type Test } from "tape";
 import { AuthFlowKind, Client, Keypair, Pubky, PublicKey, type Address } from "../index.js";
-import { IS_BROWSER, assertPubkyError, createSignupToken, serve, sleep } from "./utils.js";
+import { IS_BROWSER, assertPubkyError, createSignupToken, getStatusCode, serve, sleep } from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
 const TESTNET_HTTP_RELAY = "http://localhost:15412/inbox";
 const PATH = "/pub/request-timeout.test/value";
 const REQUEST_TIMEOUT_MS = 500;
+// Timers can fire a millisecond or two early as measured by `Date.now()`.
+const CLOCK_SLACK_MS = 5;
 
 function clientWithRequestTimeout(requestTimeout = REQUEST_TIMEOUT_MS) {
   return new Client({ requestTimeout, pkarr: { relays: ["http://localhost:15411/"] } });
@@ -78,7 +80,7 @@ async function assertTimeout(
     assertPubkyError(t, error);
     t.equal(error.name, "RequestError", "timeout is a RequestError");
     t.deepEqual(error.data, { reason: "Timeout" }, "reason is Timeout");
-    t.ok(Date.now() - started >= deadlineMs, "rejects once the deadline passes");
+    t.ok(Date.now() - started >= deadlineMs - CLOCK_SLACK_MS, "rejects once the deadline passes");
   }
 }
 
@@ -189,6 +191,7 @@ test("requestTimeout bounds the putBlob error-body read", async (t) => {
   } catch (error) {
     assertPubkyError(t, error);
     t.equal(error.name, "RequestError", "the PUT still reports its HTTP error");
+    t.equal(getStatusCode(error), 500, "with the status it received, not a Timeout");
   }
   t.end();
 });
@@ -204,12 +207,16 @@ test("requestTimeout ends a live event stream", async (t) => {
 
   const started = Date.now();
   const reader = stream.getReader();
+  let error: unknown;
   try {
     while (!(await reader.read()).done);
-  } catch {
-    // Ending with an error is fine too; the stream must not stay open.
+  } catch (caught) {
+    error = caught;
   }
+  // Without a forced GC, Node keeps the deadline alive too (see the README caveat).
   t.ok(Date.now() - started < REQUEST_TIMEOUT_MS * 10, "the deadline ends the stream");
+  assertPubkyError(t, error);
+  t.deepEqual(error.data, { reason: "Timeout" }, "the stream ends with a Timeout");
   t.end();
 });
 
@@ -227,19 +234,39 @@ test("Client.fetch does not apply requestTimeout", async (t) => {
   t.end();
 });
 
+test("Client.fetch reports a caller's AbortSignal.timeout as a Timeout", async (t) => {
+  t.timeoutAfter(REQUEST_TIMEOUT_MS * 20);
+  mockUnansweredFetch(t, (request) => new URL(request.url).pathname === "/unanswered");
+  await assertTimeout(
+    t,
+    new Client().fetch("http://localhost:6286/unanswered", {
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    }),
+    REQUEST_TIMEOUT_MS,
+  );
+  t.end();
+});
+
 test("auth flow completes when requestTimeout is shorter than the relay long-poll", async (t) => {
   const signer = Pubky.testnet().signer(Keypair.random());
   await signer.signup(HOMESERVER, await createSignupToken());
 
+  let polls = 0;
+  mockFetch(t, (request) => {
+    if (request.method === "GET" && request.url.startsWith(TESTNET_HTTP_RELAY)) polls += 1;
+    return undefined;
+  });
   const flow = sdkWithRequestTimeout().startCookieAuthFlow(
     "/pub/request-timeout.test/:rw",
     AuthFlowKind.signin(),
     TESTNET_HTTP_RELAY,
   );
   const approval = flow.awaitApproval();
-  // Outlast the three consecutive poll failures after which the flow gives up,
-  // so this fails if a poll timeout ever counts as a failure.
-  await sleep(REQUEST_TIMEOUT_MS * 5);
+  // A fourth poll means three polls timed out without the flow giving up, which it does
+  // after three consecutive failures, so this fails if a poll timeout counts as one.
+  const deadline = Date.now() + REQUEST_TIMEOUT_MS * 20;
+  while (polls < 4 && Date.now() < deadline) await sleep(50);
+  t.ok(polls >= 4, "the flow polls again after each poll timeout");
   await signer.approveAuthRequest(flow.authorizationUrl);
 
   const session = await approval;

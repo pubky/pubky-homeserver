@@ -332,6 +332,8 @@ for (const limit of [0, 16]) {
 
 for (const requestTimeout of [undefined, 30_000]) {
   test(`putBlob does not forward its bearer on a redirect: requestTimeout ${requestTimeout}`, { skip: IS_BROWSER }, async (t) => {
+    // In Node, fetch-cookie follows the 307 as a GET without the body, so the upload is
+    // lost; that is tracked separately. This test only checks the bearer stays behind.
     const received: (string | undefined)[] = [];
     const other = await serve(t, (request, response) => {
       received.push(request.headers.authorization);
@@ -351,13 +353,10 @@ for (const requestTimeout of [undefined, 30_000]) {
 
     // Send the upload to the redirecting server, in the same shape the SDK called fetch.
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (input, init) => {
-      const method = input instanceof Request ? input.method : init?.method;
-      if (method !== "PUT") return originalFetch(input, init);
-      return originalFetch(
-        input instanceof Request ? new Request(server, { method, headers: input.headers }) : server,
-        init,
-      );
+    globalThis.fetch = async (input, init) => {
+      if (!(input instanceof Request) || input.method !== "PUT") return originalFetch(input, init);
+      const body = await input.arrayBuffer();
+      return originalFetch(new Request(server, { method: "PUT", headers: input.headers, body }), init);
     };
     t.teardown(() => { globalThis.fetch = originalFetch; });
     await session.storage.putBlob(PATH, new Blob(["contents"]));
