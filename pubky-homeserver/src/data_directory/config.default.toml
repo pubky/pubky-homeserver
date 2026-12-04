@@ -23,6 +23,12 @@ method = "GET"
 quota = "60r/m"
 key = "ip"
 
+[[drive.rate_limits]]
+path = "/pub/**"
+method = "PROPFIND"
+quota = "30r/m"
+key = "ip"
+
 [default_quotas]
 
 [storage]

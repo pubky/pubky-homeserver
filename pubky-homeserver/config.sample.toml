@@ -92,8 +92,10 @@ pubky_client_identity = { mode = "direct" }
 # quota = "60r/m"
 # key = "ip"
 #
-# With `webdav = true`, limit folder listings. One PROPFIND lists a whole
-# folder, however large, and anyone can send it.
+# Default: Limit WebDAV folder listings to 30 requests per minute per IP. It
+# only matters with `webdav = true`: one PROPFIND lists a whole folder,
+# however large, and anyone can send it. Declaring any rate limit replaces
+# the defaults, so keep this rule if you turn the share on.
 # [[drive.rate_limits]]
 # path = "/pub/**"
 # method = "PROPFIND"
