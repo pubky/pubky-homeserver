@@ -42,6 +42,8 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
   `Allow: OPTIONS, PROPFIND`.
 - `PROPFIND` lists one level. A request without `Depth` is treated as
   `Depth: 1`, and `Depth: infinity` returns `501`.
+- A request body is limited to 64 KiB (`413` beyond that). A body that
+  contains a `DOCTYPE`, or nests elements more than 16 deep, returns `400`.
 - `DAV: 1` means the share takes no locks, which is how a file manager knows to
   mount it read-only.
 
