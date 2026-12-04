@@ -126,8 +126,6 @@ impl EventRepository {
             return Ok(Vec::new());
         }
 
-        // Build a UNION query for each user with their individual cursor
-        // This ensures we get events after each user's last seen position
         let order = if reverse {
             sea_query::Order::Desc
         } else {
@@ -157,8 +155,8 @@ impl EventRepository {
                 .to_owned();
 
             // Restrict results to events whose path matches at least one
-            // authorized path. The list is non-empty in practice (the route
-            // defaults to `/pub/`), an empty list applies no path restriction.
+            // authorized path. An empty list applies no path restriction; only
+            // the admin route sends one, the client route defaults to `/pub/`.
             // Paths are stored without the user pubkey prefix
             // (e.g. "/pub/files/doc.txt").
             if !allowed_paths.is_empty() {
@@ -184,7 +182,6 @@ impl EventRepository {
             union_queries.push(statement);
         }
 
-        // Combine all user queries with UNION ALL and wrap in subquery
         let mut combined_query = union_queries[0].clone();
         for query in union_queries.iter().skip(1) {
             combined_query = combined_query
@@ -192,8 +189,7 @@ impl EventRepository {
                 .to_owned();
         }
 
-        // Wrap the UNION in a subquery and apply ordering and limit
-        // This is necessary because we can't order UNION results directly
+        // The page is the first `limit` rows of the union, which needs a subquery to order.
         let subquery_alias = sea_query::Alias::new("union_result");
         combined_query = Query::select()
             .from_subquery(combined_query, subquery_alias.clone())
@@ -263,23 +259,17 @@ impl EventRepository {
         Ok(events)
     }
 
-    /// Get **all** events (public and private) by a single global cursor, with optional reverse,
-    /// path, and user-id filters. `path_filters` is a union — an event is returned if it matches
-    /// **any** of them (empty = no path restriction); each uses [`PathFilter`] file-vs-directory
-    /// matching. Backs the admin events stream.
+    /// Get **all** events (public and private) of every user by a single global cursor, with
+    /// optional reverse and path filters. `path_filters` is a union — an event is returned if it
+    /// matches **any** of them (empty = no path restriction); each uses [`PathFilter`]
+    /// file-vs-directory matching. Backs the event streams that name no user.
     pub async fn get_all_filtered_by_cursor<'a>(
         cursor: Option<EventCursor>,
         limit: Option<u16>,
         reverse: bool,
         path_filters: &[PathFilter],
-        user_ids: Option<&[i32]>,
         executor: &mut UnifiedExecutor<'a>,
     ) -> Result<Vec<EventEntity>, sqlx::Error> {
-        // An explicit empty user filter matches nothing; short-circuit before querying.
-        if matches!(user_ids, Some(ids) if ids.is_empty()) {
-            return Ok(Vec::new());
-        }
-
         let limit = effective_list_limit(limit);
         let order = if reverse { Order::Desc } else { Order::Asc };
 
@@ -320,12 +310,6 @@ impl EventRepository {
                 path_condition = path_condition.add(filter.to_condition());
             }
             statement = statement.cond_where(path_condition).to_owned();
-        }
-
-        if let Some(ids) = user_ids {
-            statement = statement
-                .and_where(Expr::col((EVENT_TABLE, EventIden::User)).is_in(ids.iter().copied()))
-                .to_owned();
         }
 
         let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
