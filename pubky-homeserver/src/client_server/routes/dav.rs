@@ -62,20 +62,20 @@ async fn dav_handler(
     // `OPTIONS` is a capability probe that touches nothing, so it is answered
     // anywhere a drive is named: a client may well send it above the folder it
     // is about to mount.
-    let is_public = target.path().as_str().starts_with(PUBLIC_ROOT);
-    if req.method() != Method::OPTIONS && !is_public {
-        // Not 403: a refusal would confirm there is something there to refuse.
-        return Err(HttpError::not_found());
-    }
+    if req.method() != Method::OPTIONS {
+        if !target.path().as_str().starts_with(PUBLIC_ROOT) {
+            // Not 403: a refusal would confirm there is something there to
+            // refuse.
+            return Err(HttpError::not_found());
+        }
 
-    // dav-server reads the blob store, which can hold what the database no
-    // longer records: a blob whose delete committed but whose removal failed.
-    // `/storage` serves only recorded entries, so a read here does the same.
-    if ACCESS.allows(req.method())
-        && req.method() != Method::OPTIONS
-        && !state.context.file_service.exists(&target).await?
-    {
-        return Err(HttpError::not_found());
+        // dav-server reads the blob store, which can hold what the database
+        // no longer records: a blob whose delete committed but whose removal
+        // failed. `/storage` serves only recorded entries, so a read here
+        // does the same.
+        if ACCESS.allows(req.method()) && !state.context.file_service.exists(&target).await? {
+            return Err(HttpError::not_found());
+        }
     }
 
     // Built per request rather than shared, because the confinement is the
@@ -502,10 +502,34 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
+    async fn listings_are_rate_limited_by_default() {
+        // One PROPFIND lists a whole folder, so the default configuration
+        // limits them per client. Send well past the limit: tokens refill
+        // while the loop runs, so the exact request that is refused varies.
+        let share = Share::new().await;
+        let path = share.dav("/pub/");
+
+        let mut statuses = Vec::new();
+        for _ in 0..45 {
+            statuses.push(propfind(&share.server, &path).await.status_code());
+        }
+
+        assert_eq!(statuses[0], StatusCode::NOT_FOUND);
+        assert!(
+            statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
+            "no listing was refused: {statuses:?}"
+        );
+        propfind_from(&share.server, &path, "203.0.113.10")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
     async fn an_operator_can_rate_limit_propfind_per_client() {
-        // No limit on `PROPFIND` ships; this is the one an operator would
-        // add, at one request so the test can reach it. The pattern is the
-        // storage path, as for REST: `/dav/{key}` is not part of it.
+        // A stricter limit than the default, at one request so the test can
+        // reach it exactly. The pattern is the storage path, as for REST:
+        // `/dav/{key}` is not part of it.
         let share = Share::with_config(|c| {
             let limit = toml::from_str(
                 r#"

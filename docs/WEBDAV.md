@@ -67,8 +67,8 @@ Path rate limits match the storage path a request reads, as they do for
 `/storage`. A rule for `/pub/**` covers the same files on both routes, and a
 `/dav/<user-key>/pub/a%20b` request matches `/pub/a b`.
 
-No limit on `PROPFIND` ships by default. One `PROPFIND` lists a whole folder,
-however large, so add a limit when you turn the share on:
+One `PROPFIND` lists a whole folder, however large, so the default
+configuration limits listings to 30 requests per minute per IP:
 
 ```toml
 [[drive.rate_limits]]
@@ -77,6 +77,9 @@ method = "PROPFIND"
 quota = "30r/m"
 key = "ip"
 ```
+
+Declaring any `[[drive.rate_limits]]` in your configuration replaces the
+defaults. If you declare your own, add this rule to them.
 
 The bandwidth limits in `[default_quotas]` also apply. A client's read
 allowance on `/dav` is counted separately from its allowance on `/storage`.
