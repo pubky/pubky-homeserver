@@ -2,6 +2,7 @@ use crate::PublicKey;
 use crate::actors::session::credential::SessionCredential;
 use reqwest::{Method, RequestBuilder, Response};
 use std::sync::Arc;
+use url::Url;
 
 use super::resource::{IntoPubkyResource, IntoResourcePath, PubkyResource};
 use crate::{PubkyHttpClient, PubkySession, Result, cross_log};
@@ -10,7 +11,7 @@ use crate::{PubkyHttpClient, PubkySession, Result, cross_log};
 ///
 /// Obtained via [`PubkySession::storage()`]. The user is implied by the session —
 /// you only supply **absolute paths** (e.g. `"/pub/my.app/file.txt"`).
-/// The SDK resolves the homeserver and attaches credentials automatically.
+/// Grant-backed requests always use the homeserver that issued the session bearer.
 ///
 /// # Request failures
 ///
@@ -100,13 +101,26 @@ impl SessionStorage {
         let resource = PubkyResource::new(self.user.clone(), path)?;
         let url = resource.to_transport_url()?;
         cross_log!(debug, "Session storage {} request {}", method, url);
-        self.client.cross_request(method, url).await
+        session_storage_request(&self.client, self.credential.as_ref(), method, url).await
     }
 
     /// Attach credentials and keep their coordination lock through the send.
     pub(crate) async fn send(&self, rb: RequestBuilder) -> Result<Response> {
         self.credential.send(rb, &self.client).await
     }
+}
+
+/// Keep the storage owner in the path while routing through the credential's issuer.
+pub(super) async fn session_storage_request(
+    client: &PubkyHttpClient,
+    credential: &dyn SessionCredential,
+    method: Method,
+    mut url: Url,
+) -> Result<RequestBuilder> {
+    if let Some(homeserver) = credential.bound_homeserver().await {
+        url.set_host(Some(&homeserver.z32()))?;
+    }
+    client.cross_request(method, url).await
 }
 
 /// Read **anyone's public data** without signing in (unauthenticated).

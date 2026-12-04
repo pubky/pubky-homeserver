@@ -3,7 +3,7 @@ use zeroize::Zeroizing;
 use pubky_common::{
     auth::{
         AuthToken,
-        grant::{GrantClaims, caps_within},
+        grant::{GrantClaims, caps_within, check_delegated_caps},
         jws::{ClientId, GRANT_JWS_TYP, GrantId},
     },
     crypto::{PublicKey, encrypt},
@@ -59,7 +59,8 @@ impl PubkySigner {
     /// Use [`Self::approve_auth_with_capabilities`] to approve fewer capabilities.
     ///
     /// Parent grant links receive a signed approval with the parent grant and
-    /// keys for the approved `e` scopes.
+    /// keys for the approved `e` scopes. Parent grants require at least one
+    /// capability and allow up to 4,096 bytes of comma-separated capabilities.
     ///
     /// Signed approval links use a domain-separated hash of `epk` as the relay
     /// channel ID and encrypt the approval directly with HPKE. Legacy links
@@ -91,10 +92,10 @@ impl PubkySigner {
 
     /// Approve an auth request with capabilities selected by the user.
     ///
-    /// Supports grant and legacy signin/signup links. Approved scopes and
-    /// actions must be covered by the request; scopes can be narrowed and
-    /// actions removed. An empty set approves no capabilities. Separate
-    /// requested capabilities can cover different actions of one approval.
+    /// Approved scopes and actions must be covered by the request. Scopes can
+    /// be narrowed and actions removed. Separate requested capabilities can
+    /// cover different actions of one approval. Direct grants and legacy
+    /// signin/signup requests allow an empty set.
     /// Signed V1 approvals include keys only for approved `e` scopes.
     /// The request URL and its client identity, relay, and format are preserved.
     /// Returns the [`AuthApproval`] with the selected capabilities after relay delivery.
@@ -334,6 +335,8 @@ impl PubkySigner {
         capabilities: &Capabilities,
         params: &ParentGrantParams,
     ) -> Result<(Vec<u8>, AuthApproval)> {
+        check_delegated_caps(capabilities.as_slice())
+            .map_err(|error| AuthError::Validation(error.to_string()))?;
         let claims = self.approved_claims(
             capabilities,
             params.client_id.clone(),

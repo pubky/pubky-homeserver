@@ -1,4 +1,5 @@
 import test from "tape";
+import { restoreLegacyCookie } from "./legacy-cookie.js";
 import { Client, Keypair, Pubky, PublicKey, type Path, type StorageLock } from "../index.js";
 import {
   type Assert,
@@ -17,10 +18,15 @@ for (const locked of [false, true]) {
     const sdk = Pubky.testnet();
     const signer = sdk.signer(Keypair.random());
     await signer.signup(HOMESERVER, await createSignupToken());
-    const session = await signer.signin("blob-recovery.test");
+    const session = await signer.signinBlocking("blob-recovery.test");
     const lock = locked ? await session.storage.lock(PATH, 30) : undefined;
     const exported = await session.exportLocalSecret();
     await sdk.restoreSession(exported);
+    // Both the rejected upload and its retry must still reach the bearer issuer.
+    const otherHost = Keypair.random().publicKey;
+    const otherHostId = otherHost.z32();
+    await signer.pkdns.publishHomeserverForce(otherHost);
+    t.equal((await sdk.getHomeserverOf(signer.publicKey))?.z32(), otherHostId);
     const originalFetch = globalThis.fetch;
     const statuses: number[] = [];
     const requests: Request[] = [];
@@ -152,7 +158,7 @@ for (const credential of ["cookie", "grant"]) {
     const sdk = Pubky.testnet();
     const signer = sdk.signer(Keypair.random());
     const token = await createSignupToken();
-    const cookie = credential === "cookie" ? await signer.signupCookie(HOMESERVER, token) : undefined;
+    const cookie = credential === "cookie" ? await restoreLegacyCookie(sdk, signer, HOMESERVER, token) : undefined;
     if (credential === "grant") await signer.signup(HOMESERVER, token);
     const originalFetch = globalThis.fetch;
     let uploads = 0;
@@ -229,7 +235,7 @@ for (const credential of ["cookie", "grant"]) {
     const sdk = Pubky.testnet();
     const signer = sdk.signer(Keypair.random());
     const token = await createSignupToken();
-    const cookie = credential === "cookie" ? await signer.signupCookie(HOMESERVER, token) : undefined;
+    const cookie = credential === "cookie" ? await restoreLegacyCookie(sdk, signer, HOMESERVER, token) : undefined;
     if (credential === "grant") await signer.signup(HOMESERVER, token);
     const session = cookie ?? await signer.signin("blob-upload.test");
     const storage = session.storage;

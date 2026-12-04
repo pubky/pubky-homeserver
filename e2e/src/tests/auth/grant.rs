@@ -658,6 +658,79 @@ async fn session_refresh_rotates_short_lived_bearer() {
 
 #[tokio::test]
 #[pubky_testnet::test]
+async fn restored_grant_uses_bound_homeserver_with_stale_user_record() {
+    let testnet = build_full_testnet().await;
+    let keypair = Keypair::random();
+    let user = keypair.public_key();
+    let previous_host = Keypair::random().public_key();
+
+    // This client retains the user's signed record from before signup.
+    let stale_sdk = testnet.sdk().unwrap();
+    stale_sdk
+        .signer(keypair.clone())
+        .pkdns()
+        .publish_homeserver_force(Some(&previous_host))
+        .await
+        .unwrap();
+
+    let sdk = testnet.sdk().unwrap();
+    let signer = sdk.signer(keypair);
+    signer
+        .signup(&testnet.homeserver_app().public_key(), None)
+        .await
+        .unwrap();
+    let session = signer
+        .signin_blocking(ClientId::new("stale-record.test").unwrap())
+        .await
+        .unwrap();
+    let grant = session.as_grant().unwrap();
+    let secret = grant.export_local_secret().await.unwrap();
+    let restored = stale_sdk.restore_session(&secret).await.unwrap();
+    assert_eq!(
+        stale_sdk.pkdns().get_homeserver_of(&user).await.unwrap(),
+        Some(previous_host)
+    );
+    let restored_grant = restored.as_grant().unwrap();
+    assert_eq!(restored_grant.account().await.unwrap().pubky, user);
+
+    // Rotating the bearer independently forces the restored PUT to retry on 401.
+    let initial_bearer = restored_grant.current_bearer().await;
+    grant.force_refresh().await.unwrap();
+    let storage = restored.storage();
+    storage.put("/priv/test/a", "first").await.unwrap();
+    assert!(restored_grant.current_bearer().await != initial_bearer);
+    storage.put("/priv/test/b", "second").await.unwrap();
+    let entries = storage
+        .list("/priv/test/")
+        .unwrap()
+        .limit(1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    let next = storage
+        .list("/priv/test/")
+        .unwrap()
+        .cursor(&entries[0].to_pubky_url())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_ne!(entries[0], next[0]);
+    let manager = GrantManager::new(&restored);
+    let grant_id = restored_grant.grant_id().await;
+    assert!(manager
+        .list()
+        .await
+        .unwrap()
+        .iter()
+        .any(|grant| grant.grant_id == grant_id));
+    manager.revoke(&grant_id).await.unwrap();
+    assert!(restored.revalidate().await.unwrap().is_none());
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
 async fn native_session_recovers_after_same_grant_is_restored_elsewhere() {
     let testnet = build_full_testnet().await;
     let pubky = testnet.sdk().unwrap();

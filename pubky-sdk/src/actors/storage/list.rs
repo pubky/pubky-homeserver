@@ -1,7 +1,7 @@
 use reqwest::Method;
 use url::Url;
 
-use super::core::{PublicStorage, SessionStorage};
+use super::core::{PublicStorage, SessionStorage, session_storage_request};
 use super::resource::{IntoPubkyResource, IntoResourcePath, PubkyResource};
 use crate::actors::session::credential::SessionCredential;
 use crate::errors::RequestError;
@@ -168,10 +168,19 @@ impl<'a> ListBuilder<'a> {
         }
 
         // 2) Send with the scope's credentials.
-        let request = self.client.cross_request(Method::GET, url).await?;
         let response = match self.credential {
-            Some(credential) => credential.send(request, self.client).await?,
-            None => request.send().await?,
+            Some(credential) => {
+                let request =
+                    session_storage_request(self.client, credential, Method::GET, url).await?;
+                credential.send(request, self.client).await?
+            }
+            None => {
+                self.client
+                    .cross_request(Method::GET, url)
+                    .await?
+                    .send()
+                    .await?
+            }
         };
 
         // 3) Parse the response.

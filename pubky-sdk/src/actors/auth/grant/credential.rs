@@ -877,8 +877,8 @@ impl SessionCredential for GrantCredential {
         Ok(true)
     }
 
-    async fn can_attach_to(&self, homeserver: &PublicKey) -> bool {
-        &self.state.lock().await.homeserver_pk == homeserver
+    async fn bound_homeserver(&self) -> Option<PublicKey> {
+        Some(self.state.lock().await.homeserver_pk.clone())
     }
 
     async fn revalidate(
