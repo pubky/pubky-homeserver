@@ -24,7 +24,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.19.0"
+version = "0.20.0"
 rust-version = "1.91"
 edition = "2021"
 authors = [
@@ -66,10 +66,10 @@ mainline = "8"
 pkarr = { version = "9", default-features = false }
 pkarr-relay = { version = "3", default-features = false }
 percent-encoding = "2"
-pubky = { path = "pubky-sdk", version = "0.19", default-features = false }
-pubky-common = { path = "pubky-common", version = "0.19" }
-pubky-homeserver = { path = "pubky-homeserver", version = "0.19", default-features = false }
-pubky-testnet = { path = "pubky-testnet", version = "0.19" }
+pubky = { path = "pubky-sdk", version = "0.20", default-features = false }
+pubky-common = { path = "pubky-common", version = "0.20" }
+pubky-homeserver = { path = "pubky-homeserver", version = "0.20", default-features = false }
+pubky-testnet = { path = "pubky-testnet", version = "0.20" }
 pubky_test_utils = { path = "test_utils/pubky_test", version = "0.1" }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false }
