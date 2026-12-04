@@ -86,9 +86,12 @@ cors_headers = true
 #
 # Built-in limits:
 #
-#   method  path              quota  key  purpose
-#   GET     /signup_tokens/*  10r/m  ip   slows brute-forcing of invite codes
-#   GET     /account          60r/m  ip   each read costs a database lookup
+#   method    path              quota  key  purpose
+#   GET       /signup_tokens/*  10r/m  ip   slows brute-forcing of invite codes
+#   GET       /account          60r/m  ip   each read costs a database lookup
+#   PROPFIND  /pub/**           30r/m  ip   one WebDAV listing reads a whole folder
+#
+# The PROPFIND limit only matters with `webdav = true`.
 #
 # Your entries are added to the built-in limits. An entry with the same
 # `method` and `path` as a built-in limit replaces it; write the whole rule,
@@ -101,19 +104,6 @@ cors_headers = true
 # path = "/account"
 # method = "GET"
 # quota = "120r/m"
-# key = "ip"
-#
-<<<<<<< HEAD
-# Add a limit: with `webdav_enabled`, limit folder listings. One PROPFIND
-# lists a whole folder, however large, and anyone can send it.
-=======
-# With `webdav = true`, limit folder listings. One PROPFIND lists a whole
-# folder, however large, and anyone can send it.
->>>>>>> 610f039f (refactor(homeserver): rename the WebDAV flag and trim duplicated tests)
-# [[drive.rate_limits]]
-# path = "/pub/**"
-# method = "PROPFIND"
-# quota = "30r/m"
 # key = "ip"
 #
 # Add a limit: 20 login attempts per minute per IP.
