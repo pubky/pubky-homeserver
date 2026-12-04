@@ -25,21 +25,14 @@
 //! The client endpoint is off unless `[drive] webdav` is set. The admin
 //! one has no switch of its own: it comes and goes with the whole admin server.
 //!
-//! # Why `dav-server` over the stock `OpendalFs`
+//! # Why `dav-server` with the stock `OpendalFs`
 //!
-//! The alternative was a custom `DavFileSystem` over `FileService`. Writes were
-//! exercised under `OpendalFs` first, and every problem found belonged in the
-//! OpenDAL layer stack rather than in the filesystem behind `dav-server`:
-//! `COPY`/`MOVE` bypassing the database is `WriteFinalizationLayer`'s to fix,
-//! and fixing it there covers the admin operator too; directory `DELETE`
-//! recurses file by file through the finalization deleter, so nothing is
-//! orphaned; and lock keep-alive through a long upload has no token to work
-//! with in either design. What `OpendalFs` genuinely cannot express is small —
-//! `get_quota` for free-space display, a quota refusal as `507` rather than
-//! `500`, an ETag when the backend reports none, a cap on directory listings —
-//! and all of it fits a thin `DavFileSystem` wrapper that delegates everything
-//! else. That wrapper is the escape hatch if more control is ever needed; a
-//! rewrite of the filesystem methods and a streaming `DavFile` is not warranted.
+//! Storage policy lives in the OpenDAL layer stack, so the stock adapter
+//! inherits it and the admin operator is covered by the same code. What
+//! `OpendalFs` cannot express (ETags when the backend reports none, a cap on
+//! directory listings, free-space display) fits a thin `DavFileSystem` wrapper
+//! around it. Whether writes stay on `dav-server` at all is open; see
+//! <https://github.com/pubky/pubky-homeserver/issues/656>.
 use axum::{
     body::{self, Body},
     extract::{Request, State},
@@ -445,6 +438,10 @@ mod tests {
         (TestServer::new(app), dir)
     }
 
+    fn propfind() -> Method {
+        Method::from_bytes(b"PROPFIND").unwrap()
+    }
+
     /// The verbs in an `Allow` header, however dav-server spells the list.
     fn allow_set(response: &axum_test::TestResponse) -> std::collections::BTreeSet<String> {
         verbs(&header_str(response, "allow").split(',').collect::<Vec<_>>())
@@ -598,7 +595,7 @@ mod tests {
 
         // Listing is PROPFIND's job, and the files themselves still serve.
         server
-            .method(Method::from_bytes(b"PROPFIND").unwrap(), "/dav/pub/")
+            .method(propfind(), "/dav/pub/")
             .add_header("depth", "1")
             .await
             .assert_status(StatusCode::MULTI_STATUS);
@@ -641,10 +638,6 @@ mod tests {
     }
 
     // ── Guards around dav-server ────────────────────────────────────────
-
-    fn propfind() -> Method {
-        Method::from_bytes(b"PROPFIND").unwrap()
-    }
 
     /// A `PROPFIND` of `pub/a.txt` carrying `body`.
     async fn propfind_with_body(server: &TestServer, body: String) -> axum_test::TestResponse {
@@ -726,6 +719,22 @@ mod tests {
 
         response.assert_status(StatusCode::PAYLOAD_TOO_LARGE);
         assert_still_serving(&server).await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_larger_than_a_parsed_body_is_not_screened() {
+        // The size limit is for bodies dav-server parses. A file is streamed
+        // to storage, however large.
+        let (server, _dir) = share(DavAccess::ReadWrite).await;
+        let file = vec![b'x'; MAX_PARSED_BODY_BYTES + 1];
+
+        server
+            .put("/dav/pub/big.bin")
+            .bytes(file.clone().into())
+            .await
+            .assert_status(StatusCode::CREATED);
+
+        assert_eq!(server.get("/dav/pub/big.bin").await.as_bytes(), &file[..]);
     }
 
     #[tokio::test]
