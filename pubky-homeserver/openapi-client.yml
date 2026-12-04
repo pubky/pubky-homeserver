@@ -117,7 +117,9 @@ info:
     `docs/WEBDAV.md`.
 
     `PROPFIND` lists a folder with `Depth: 0` or `Depth: 1`, and treats a
-    missing `Depth` as `1`. `Depth: infinity` returns `501`. Other WebDAV
+    missing `Depth` as `1`. `Depth: infinity` returns `501`. A request body
+    over 64 KiB returns `413`, and one that contains a `DOCTYPE` or nests
+    elements more than 16 deep returns `400`. Other WebDAV
     methods return `405` with `Allow`, and unknown methods `501`. Paths outside
     `/pub/` return `404`, and a path that names no user `400`.
   version: 0.9.0
