@@ -31,7 +31,7 @@ test("Signer approves legacy sign-in and sign-up links", async (t) => {
   const homeserver = legacy.PublicKey.from(HOMESERVER_PUBLICKEY.z32());
   const readOnlyFile = "/pub/other.app/read-only";
   const capabilities = `/pub/legacy.app/:rw,${readOnlyFile}:r`;
-  for (const kind of [legacy.AuthFlowKind.signup(homeserver), legacy.AuthFlowKind.signin()]) {
+  for (const kind of [legacy.AuthFlowKind.signup(homeserver, UNCHECKED_SIGNUP_TOKEN), legacy.AuthFlowKind.signin()]) {
     const intent = kind.intent;
     const flow = requester.startCookieAuthFlow(capabilities, kind, TESTNET_HTTP_RELAY);
     if (intent === "signup") await signer.signup(HOMESERVER_PUBLICKEY);
@@ -59,10 +59,9 @@ test("Auth: direct signup deeplink", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = UNCHECKED_SIGNUP_TOKEN;
   // A direct signup link carries only the homeserver (+ token).
   const deeplink = `pubkyauth://direct_signup?hs=${HOMESERVER_PUBLICKEY.z32()}&st=${encodeURIComponent(
-    signupToken,
+    UNCHECKED_SIGNUP_TOKEN,
   )}`;
 
   await signer.handleDeepLink(deeplink);
@@ -127,13 +126,12 @@ test("Grant auth: 3rd party signup", async (t) => {
 
   const signer = sdk.signer(Keypair.random());
   const pubky = signer.publicKey.z32();
-  const signupToken = UNCHECKED_SIGNUP_TOKEN;
 
   const capabilities = "/pub/pubky.app/:rw,/pub/foo.bar/file:r";
   const clientId = "grant-signup-js.test";
   const flow = await sdk.startGrantAuthFlow(
     capabilities,
-    AuthFlowKind.signup(HOMESERVER_PUBLICKEY, signupToken),
+    AuthFlowKind.signup(HOMESERVER_PUBLICKEY, UNCHECKED_SIGNUP_TOKEN),
     { clientId, relay: TESTNET_HTTP_RELAY },
   );
 
@@ -151,7 +149,7 @@ test("Grant auth: 3rd party signup", async (t) => {
     HOMESERVER_PUBLICKEY.z32(),
     "grant signup deep link includes homeserver",
   );
-  t.equal(deepLink.signupToken, signupToken, "grant signup deep link includes signup token");
+  t.equal(deepLink.signupToken, UNCHECKED_SIGNUP_TOKEN, "grant signup deep link includes signup token");
   t.ok(deepLink.clientPublicKey.z32(), "grant signup deep link includes client public key");
 
   await signer.signup(HOMESERVER_PUBLICKEY);

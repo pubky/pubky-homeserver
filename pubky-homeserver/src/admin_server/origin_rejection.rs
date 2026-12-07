@@ -1,11 +1,10 @@
 //! Keeps web pages from calling the admin server.
 //!
-//! A browser adds an `Origin` header to every request a page's script sends
-//! to another origin and can read the answer to, and to every request with a
-//! method other than `GET` or `HEAD`. A request that carries one was
-//! therefore sent by a page, and no page has a reason to call this server:
-//! its clients are command-line tools, native WebDAV clients and other
-//! servers, none of which send `Origin`.
+//! A browser adds an `Origin` header to cross-origin requests a script makes,
+//! and to every request whose method is not `GET` or `HEAD`. A request that
+//! carries one was therefore sent by a page, and no page has a reason to call
+//! this server: its clients are command-line tools, native WebDAV clients and
+//! other servers, none of which send `Origin`.
 //!
 //! Refusing these requests matters because `/dav` uses HTTP Basic
 //! authentication, which a browser caches and attaches by itself. Without
