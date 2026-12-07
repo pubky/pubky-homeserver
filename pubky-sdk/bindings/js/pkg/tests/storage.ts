@@ -13,7 +13,6 @@ import {
   Assert,
   IsExact,
   assertPubkyError,
-  createSignupToken,
   getStatusCode,
   sleep,
 } from "./utils.js";
@@ -73,8 +72,7 @@ test("session: putJson/getJson/delete, public: getJson", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const userPk = session.info.publicKey;
@@ -112,8 +110,7 @@ test("session: putText/getText/delete, public: getText", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const userPk = session.info.publicKey.z32();
@@ -151,8 +148,7 @@ test("session: putBytes/getBytes/delete, public: getBytes", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const userPk = session.info.publicKey.z32();
@@ -191,8 +187,7 @@ test("forbidden: writing outside /pub and /priv returns 403", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const forbiddenPath = "/foo/example.com/arbitrary";
@@ -218,8 +213,7 @@ test("session: putText/getText/delete round-trip under /priv", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   // signin grants a root-capability session, which covers /priv/ reads + writes.
   const session = await signer.signin("storage.test");
 
@@ -248,8 +242,7 @@ test("list (public dir listing with limit/cursor/reverse)", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const userPk = session.info.publicKey.z32();
@@ -366,8 +359,7 @@ test("list shallow under /pub/", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const pubky = session.info.publicKey.z32();
@@ -487,8 +479,7 @@ test("not found", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const userPk = session.info.publicKey.z32();
@@ -516,8 +507,7 @@ test("unauthorized (no cookie) PUT returns 401", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const userPk = session.info.publicKey.z32();
@@ -540,8 +530,7 @@ test("stats & exists: JSON (session + public)", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const userPk = session.info.publicKey.z32();
@@ -661,8 +650,7 @@ test("stats & exists: missing resource", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const userPk = session.info.publicKey.z32();
@@ -699,8 +687,7 @@ test("storage.get streams a Web Response for session/public storage", async (t) 
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const decoder = new TextDecoder();
@@ -777,8 +764,7 @@ test("session: lock/refreshLock/unlock and locked writes", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
 
   const storage = session.storage;
@@ -892,8 +878,7 @@ test("session: lock/refreshLock/unlock and locked writes", async (t) => {
 test("storage: names with spaces and % round-trip through public reads and listings", async (t) => {
   const sdk = Pubky.testnet();
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("storage.test");
   const userPk = session.info.publicKey.z32();
 

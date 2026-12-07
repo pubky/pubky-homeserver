@@ -1,12 +1,3 @@
-/**
- * Request a signup token from the homeserver admin endpoint.
- *
- * @param {string} [homeserverAddress="127.0.0.1:6288"]
- *   Host:port of the homeserver admin HTTP endpoint (testnet default).
- * @param {string} [adminPassword="admin"]
- *   Admin password sent as `X-Admin-Password`.
- * @returns {Promise<string>} The signup token.
- */
 import type { PubkyError } from "../index.js";
 import type { RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -20,28 +11,14 @@ export type IsExact<A, B> =
     ? true
     : false;
 
-export async function createSignupToken(
-  homeserverAddress = "127.0.0.1:6288",
-  adminPassword = "admin",
-): Promise<string> {
-  const url = `http://${homeserverAddress}/generate_signup_token`;
-
-  const res = await fetch(url, {
-    method: "GET",
-    headers: { "X-Admin-Password": adminPassword },
-  });
-
-  const body = await res.text().catch(() => "");
-  if (!res.ok) {
-    throw new Error(
-      `Failed to get signup token: ${res.status} ${res.statusText}${
-        body ? ` - ${body}` : ""
-      }`,
-    );
-  }
-
-  return body;
-}
+/**
+ * Stands in for a signup token where a test carries one in a link.
+ *
+ * The testnet's signups are open, so the homeserver never checks it. A real
+ * one comes from the homeserver's admin endpoint, which refuses requests from
+ * web pages, and these tests also run in a browser.
+ */
+export const UNCHECKED_SIGNUP_TOKEN = "AAAA-BBBB-CCCC";
 
 // Quick probe to avoid failing when offline in CI/dev
 export async function hasNetwork() {

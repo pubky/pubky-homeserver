@@ -4,7 +4,6 @@ import {
   Assert,
   IsExact,
   assertPubkyError,
-  createSignupToken,
 } from "./utils.js";
 
 const HOMESERVER_PUBLICKEY = PublicKey.from(
@@ -77,8 +76,7 @@ test("pkdns: getHomeserver success", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   const pubkey = signer.publicKey;
 
@@ -115,8 +113,7 @@ test("pkdns: ifStale is a no-op when fresh; force overrides", async (t) => {
 
   // 1) Signup a user so an initial _pubky record exists
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const userPk = signer.publicKey;
 
   const publisher = signer.pkdns;

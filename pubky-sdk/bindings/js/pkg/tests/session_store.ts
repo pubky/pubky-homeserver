@@ -19,7 +19,6 @@ import {
   Assert,
   IsExact,
   assertPubkyError,
-  createSignupToken,
 } from "./utils.js";
 
 const HOMESERVER_PUBLICKEY = PublicKey.from(
@@ -145,8 +144,7 @@ test("BrowserSessionStore: saves and restores a completed grant session", async 
 
   const signer = sdk.signer(Keypair.random());
   const user = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   const clientId = "session-store-save-restore.test";
   const session = await signer.signin(clientId);
@@ -210,8 +208,7 @@ test("BrowserSessionStore: facade local fallback is stored with local secret mat
 
   const signer = sdk.signer(Keypair.random());
   const user = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   setBrowserDelegationOverride(false);
   try {
@@ -569,8 +566,7 @@ test("BrowserSessionStore: clearAll removes sessions and all delegated keys", as
   const storedInfo = await store.save(stored.session);
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   const flow = await sdk.startGrantAuthFlow(
     "/pub/pending-clear-all/:rw",
@@ -614,8 +610,7 @@ test("BrowserSessionStore: delegated browser pending flow can be resumed", async
   const sdk = Pubky.testnet();
   const signer = sdk.signer(Keypair.random());
   const user = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   const capabilities = "/pub/pubky.app/:rwe";
   const flow = await sdk.startGrantAuthFlow(
@@ -721,8 +716,7 @@ async function grantSessionFor(
 ): Promise<{ publicKey: string; session: Session; signer: Signer }> {
   const signer = sdk.signer(Keypair.random());
   const publicKey = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   const flow = await sdk.startGrantAuthFlow(
     capabilities,

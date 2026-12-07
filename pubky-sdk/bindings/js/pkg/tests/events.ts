@@ -1,7 +1,7 @@
 import test from "tape";
 
 import { Keypair, Pubky, PublicKey, type Path } from "../index.js";
-import { assertPubkyError, createSignupToken, sleep } from "./utils.js";
+import { assertPubkyError, sleep } from "./utils.js";
 
 const HOMESERVER_PUBLICKEY = PublicKey.from(
   "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo",
@@ -15,8 +15,7 @@ test("eventStreamForUser: single-user convenience", async (t) => {
 
   // Setup: create a user with some events
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("events.test");
   const userPk = session.info.publicKey;
 
@@ -143,8 +142,7 @@ test("eventStreamFor: homeserver-direct subscription", async (t) => {
 
   // Setup: create a user
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("events.test");
   const userPk = session.info.publicKey;
 
@@ -221,14 +219,12 @@ test("addUsers: batch multi-user subscription", async (t) => {
 
   // Create two users
   const signer1 = sdk.signer(Keypair.random());
-  const token1 = await createSignupToken();
-  await signer1.signup(HOMESERVER_PUBLICKEY, token1);
+  await signer1.signup(HOMESERVER_PUBLICKEY);
   const session1 = await signer1.signin("events.test");
   const user1Pk = session1.info.publicKey;
 
   const signer2 = sdk.signer(Keypair.random());
-  const token2 = await createSignupToken();
-  await signer2.signup(HOMESERVER_PUBLICKEY, token2);
+  await signer2.signup(HOMESERVER_PUBLICKEY);
   const session2 = await signer2.signin("events.test");
   const user2Pk = session2.info.publicKey;
 
@@ -330,8 +326,7 @@ test("getHomeserverOf: resolve user homeserver", async (t) => {
 
   // Create a user on the known homeserver
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const userPk = signer.publicKey;
 
   // Resolve the homeserver

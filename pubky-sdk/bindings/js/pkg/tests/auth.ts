@@ -14,7 +14,7 @@ import {
   Assert,
   IsExact,
   assertPubkyError,
-  createSignupToken,
+  UNCHECKED_SIGNUP_TOKEN,
   getStatusCode,
 } from "./utils.js";
 
@@ -28,14 +28,13 @@ const TESTNET_HTTP_RELAY = "http://localhost:15412/inbox";
 test("Signer approves legacy sign-in and sign-up links", async (t) => {
   const requester = legacy.Pubky.testnet();
   const signer = Pubky.testnet().signer(Keypair.random());
-  const token = await createSignupToken();
   const homeserver = legacy.PublicKey.from(HOMESERVER_PUBLICKEY.z32());
   const readOnlyFile = "/pub/other.app/read-only";
   const capabilities = `/pub/legacy.app/:rw,${readOnlyFile}:r`;
-  for (const kind of [legacy.AuthFlowKind.signup(homeserver, token), legacy.AuthFlowKind.signin()]) {
+  for (const kind of [legacy.AuthFlowKind.signup(homeserver), legacy.AuthFlowKind.signin()]) {
     const intent = kind.intent;
     const flow = requester.startCookieAuthFlow(capabilities, kind, TESTNET_HTTP_RELAY);
-    if (intent === "signup") await signer.signup(HOMESERVER_PUBLICKEY, token);
+    if (intent === "signup") await signer.signup(HOMESERVER_PUBLICKEY);
     await signer.approveAuthRequest(flow.authorizationUrl);
     const session = await flow.awaitApproval();
     t.equal(session.info.publicKey.z32(), signer.publicKey.z32());
@@ -60,7 +59,7 @@ test("Auth: direct signup deeplink", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
+  const signupToken = UNCHECKED_SIGNUP_TOKEN;
   // A direct signup link carries only the homeserver (+ token).
   const deeplink = `pubkyauth://direct_signup?hs=${HOMESERVER_PUBLICKEY.z32()}&st=${encodeURIComponent(
     signupToken,
@@ -83,8 +82,7 @@ test("Grant auth: 3rd party signin", async (t) => {
 
   const signer = sdk.signer(Keypair.random());
   const pubky = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   const capabilities = "/pub/pubky.app/:rw,/pub/foo.bar/file:r";
   const clientId = "grant-js.test";
@@ -129,7 +127,7 @@ test("Grant auth: 3rd party signup", async (t) => {
 
   const signer = sdk.signer(Keypair.random());
   const pubky = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
+  const signupToken = UNCHECKED_SIGNUP_TOKEN;
 
   const capabilities = "/pub/pubky.app/:rw,/pub/foo.bar/file:r";
   const clientId = "grant-signup-js.test";
@@ -156,7 +154,7 @@ test("Grant auth: 3rd party signup", async (t) => {
   t.equal(deepLink.signupToken, signupToken, "grant signup deep link includes signup token");
   t.ok(deepLink.clientPublicKey.z32(), "grant signup deep link includes client public key");
 
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   await signer.approveAuthRequest(flow.authorizationUrl);
   const session = await flow.awaitApproval();
 
@@ -271,7 +269,7 @@ test("startGrantAuthFlow validates capabilities and options", async (t) => {
 test("Grant auth: selective approval narrows access and delivered keys", async (t) => {
   const sdk = Pubky.testnet();
   const signer = sdk.signer(Keypair.random());
-  await signer.signup(HOMESERVER_PUBLICKEY, await createSignupToken());
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   for (const approved of ["/pub/pubky.app/file:r", "/pub/pubky.app/selected/:re", ""]) {
     const flow = await sdk.startGrantAuthFlow(
@@ -307,8 +305,7 @@ test("Grant auth: resume signin flow from saved state", async (t) => {
 
   const signer = sdk.signer(Keypair.random());
   const pubky = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   const capabilities = "/pub/pubky.app/:rwe";
   const originalFlow = await sdk.startGrantAuthFlow(
