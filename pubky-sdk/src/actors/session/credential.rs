@@ -34,9 +34,6 @@ use reqwest::{RequestBuilder, Response, StatusCode};
 
 use crate::{PubkyHttpClient, errors::Result};
 
-#[cfg(target_arch = "wasm32")]
-use crate::actors::auth::grant::shared_session::GrantSessionLease;
-
 /// Shared `revalidate` helper: a `404` or `401` from the homeserver means
 /// the credential is gone (revoked / expired), not a transport failure.
 pub(crate) fn credential_session_missing(response: &Response) -> bool {
@@ -83,19 +80,10 @@ pub(crate) trait SessionCredential: Debug + Send + Sync {
     /// browser jar on WASM).
     async fn attach(&self, rb: RequestBuilder, client: &PubkyHttpClient) -> Result<RequestBuilder>;
 
-    /// Send with authentication, retaining any session lock until response headers arrive.
+    /// Send with authentication. Grant implementations replay a replayable
+    /// request once when the homeserver rejects its bearer.
     async fn send(&self, rb: RequestBuilder, client: &PubkyHttpClient) -> Result<Response> {
         Ok(self.attach(rb, client).await?.send().await?)
-    }
-
-    /// Prepare authentication for a transport that sends outside reqwest.
-    #[cfg(target_arch = "wasm32")]
-    async fn prepare_external(
-        &self,
-        rb: RequestBuilder,
-        client: &PubkyHttpClient,
-    ) -> Result<(RequestBuilder, Option<Box<dyn GrantSessionLease>>)> {
-        Ok((self.attach(rb, client).await?, None))
     }
 
     /// Recover a rejected grant bearer. Other credentials do not replay requests.

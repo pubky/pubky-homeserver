@@ -139,57 +139,52 @@ impl GrantCredential {
 
     pub(crate) async fn send_shared(
         &self,
-        mut request: RequestBuilder,
-        client: &PubkyHttpClient,
-        coordinator: &dyn GrantSessionCoordinator,
-    ) -> Result<Response> {
-        let mut retried = false;
-        loop {
-            let retry = request.try_clone();
-            let (prepared, lease, bearer) =
-                self.prepare_shared(request, client, coordinator).await?;
-            let response = prepared.send().await?;
-            drop(lease);
-            // A delayed exchange from a closed tab can still replace our bearer.
-            // Only retry a replayable request rejected before authentication.
-            if !retried
-                && response.status() == StatusCode::UNAUTHORIZED
-                && let Some(retry) = retry
-            {
-                self.refresh_shared(client, coordinator, Some(&bearer))
-                    .await?;
-                request = retry;
-                retried = true;
-                continue;
-            }
-            return Ok(response);
-        }
-    }
-
-    pub(crate) async fn prepare_shared(
-        &self,
         request: RequestBuilder,
         client: &PubkyHttpClient,
         coordinator: &dyn GrantSessionCoordinator,
-    ) -> Result<(RequestBuilder, Box<dyn GrantSessionLease>, String)> {
+    ) -> Result<Response> {
+        let retry = request.try_clone();
+        let bearer = self.shared_bearer_for_request(client, coordinator).await?;
+        let response = request.bearer_auth(&bearer).send().await?;
+        // No lease is held while the request is on its way, so another tab or
+        // a delayed exchange from a closed tab can replace the bearer first.
+        // The homeserver rejects such a request before any storage mutation.
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let Some(retry) = retry
+        {
+            self.refresh_shared(client, coordinator, Some(&bearer))
+                .await?;
+            let bearer = self.shared_bearer_for_request(client, coordinator).await?;
+            return Ok(retry.bearer_auth(&bearer).send().await?);
+        }
+        Ok(response)
+    }
+
+    /// The shared bearer to send with a request, refreshed first when it is due.
+    ///
+    /// The lease is released before this returns, so a request in flight never
+    /// delays refresh, sign-out, or other tabs. Another tab can therefore
+    /// replace the returned bearer before the request arrives. Recover from
+    /// that 401 with [`Self::refresh_shared`].
+    pub(crate) async fn shared_bearer_for_request(
+        &self,
+        client: &PubkyHttpClient,
+        coordinator: &dyn GrantSessionCoordinator,
+    ) -> Result<String> {
         loop {
-            let lease = coordinator.acquire(false).await?;
-            let shared = active_session(lease.as_ref()).await?;
-            let (bearer, refresh) = {
+            let (bearer, refresh_due) = {
+                let lease = coordinator.acquire(false).await?;
+                let shared = active_session(lease.as_ref()).await?;
                 let mut state = self.state.lock().await;
                 state.adopt(shared.response)?;
-                (
-                    state.bearer.clone(),
-                    shared.refresh_pending
-                        || state.needs_refresh(now_unix(), REFRESH_SLACK_SECS / 2),
-                )
+                let refresh_due = shared.refresh_pending
+                    || state.needs_refresh(now_unix(), REFRESH_SLACK_SECS / 2);
+                (state.bearer.clone(), refresh_due)
             };
-            if refresh {
-                drop(lease);
-                self.refresh_shared(client, coordinator, None).await?;
-                continue;
+            if !refresh_due {
+                return Ok(bearer);
             }
-            return Ok((request.bearer_auth(&bearer), lease, bearer));
+            self.refresh_shared(client, coordinator, None).await?;
         }
     }
 }
