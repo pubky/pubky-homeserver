@@ -11,7 +11,9 @@
 //!
 //! dav-server was written for trusted callers, so the endpoint also guards it:
 //! [`DavEndpoint::handle`] screens each request before dav-server parses it,
-//! and [`router`] turns a panic into a `500`.
+//! and [`router`] turns a panic into a `500`. The screen is an allowance, not
+//! a list of known attacks: a request body must fit a [`BodyBudget`], and a
+//! read-only share drops the headers a read has no use for.
 //!
 //! A server assembles its endpoint from three pieces: [`router`] for the
 //! routes, its own middleware around them, and [`with_cors`] outermost.
@@ -37,7 +39,7 @@ use axum::{
     body::{self, Body},
     extract::{Request, State},
     handler::Handler,
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, uri::InvalidUri, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     middleware::{self as axum_middleware, Next},
     response::{IntoResponse, Response},
     routing::any,
@@ -46,8 +48,9 @@ use axum::{
 use dav_server::{fakels::FakeLs, DavHandler, DavMethodSet};
 use dav_server_opendalfs::OpendalFs;
 use opendal::Operator;
+use pubky_common::url_encode_path;
 use tower_http::catch_panic::CatchPanicLayer;
-use xml::reader::{EventReader, XmlEvent};
+use xml::reader::{EventReader, ParserConfig, XmlEvent};
 
 /// URL prefix stripped before a path is resolved against storage.
 const DAV_PREFIX: &str = "/dav";
@@ -77,14 +80,49 @@ const READ_ONLY_COLLECTION_ALLOW: &str = "OPTIONS, PROPFIND";
 /// removed from every request.
 const LITMUS_HEADER: &str = "x-litmus";
 
-/// The largest request body dav-server reads into memory to parse. It reads
-/// every body this way except a `PUT` or `PATCH` upload, and answers `413`
-/// past this size; the screening below has to buffer the same bytes.
-const MAX_PARSED_BODY_BYTES: usize = 64 * 1024;
+/// The WebDAV `If` header: lock tokens and ETags a write is conditional on.
+/// dav-server stats storage once per ETag it names, with no limit on their
+/// number, so a read-only share, which has no use for it, removes it.
+const IF_HEADER: &str = "if";
 
-/// How deep the elements of a request body may nest. A `PROPFIND` or `LOCK`
-/// body nests three or four deep.
-const MAX_XML_DEPTH: usize = 16;
+/// What a request body may contain for dav-server to be allowed to parse it.
+///
+/// dav-server builds an XML tree from every body except a `PUT` or `PATCH`
+/// upload. The tree is built recursively, and each element keeps a copy of
+/// every namespace in scope, so the work grows with depth and with elements
+/// times namespaces. Capping each of those bounds what any body can cost: at
+/// worst, about `elements` copies of the body.
+#[derive(Clone, Copy, Debug)]
+struct BodyBudget {
+    /// The body's size. Past it the answer is `413`.
+    bytes: usize,
+    /// How deep elements may nest.
+    depth: usize,
+    /// How many elements the body may hold.
+    elements: usize,
+    /// How many namespace mappings may be in scope on one element, counting
+    /// the three XML always defines.
+    namespaces: usize,
+}
+
+/// A `PROPFIND` body, the only one a read-only share parses: a list of
+/// property names, three deep. File managers and sync clients send well under
+/// 2 KiB, around twenty elements and four namespaces.
+const READ_ONLY_BODY_BUDGET: BodyBudget = BodyBudget {
+    bytes: 8 * 1024,
+    depth: 8,
+    elements: 128,
+    namespaces: 16,
+};
+
+/// A read-write share also takes `PROPPATCH` and `LOCK`, whose bodies carry
+/// values a client chose. The size is dav-server's own limit.
+const READ_WRITE_BODY_BUDGET: BodyBudget = BodyBudget {
+    bytes: 64 * 1024,
+    depth: 16,
+    elements: 512,
+    namespaces: 32,
+};
 
 /// How long a browser may cache a preflight result.
 const PREFLIGHT_MAX_AGE: &str = "600";
@@ -153,6 +191,13 @@ impl DavAccess {
         HeaderValue::from_str(&self.methods().join(", "))
             .expect("verb names are valid header characters")
     }
+
+    fn body_budget(self) -> BodyBudget {
+        match self {
+            Self::ReadOnly => READ_ONLY_BODY_BUDGET,
+            Self::ReadWrite => READ_WRITE_BODY_BUDGET,
+        }
+    }
 }
 
 /// Mount `handler` at `/dav/` and everything beneath it. A panic in the
@@ -169,6 +214,17 @@ where
         // dav-server's header parsers can panic on malformed input. Answer
         // `500` rather than drop the connection.
         .layer(CatchPanicLayer::new())
+}
+
+/// The URL at which a [`DavEndpoint`] serves the object `key`, with or
+/// without a leading slash.
+///
+/// dav-server resolves a request's URL itself. A caller that has checked a
+/// path sets the request's URL to this before handing it over, so the path
+/// served is the one it checked and not a second reading of what was sent.
+pub(crate) fn uri_of(key: &str) -> Result<Uri, InvalidUri> {
+    let key = url_encode_path(key.trim_start_matches('/'));
+    format!("{DAV_PREFIX}/{key}").parse()
 }
 
 /// Wrap a server's `/dav` routes in the endpoint's own CORS.
@@ -230,7 +286,7 @@ impl DavEndpoint {
     /// `DAV:` claims locking whether or not a lock system is attached.
     pub(crate) async fn handle(&self, req: Request<Body>) -> Response {
         let method = req.method().clone();
-        let req = match screen(req).await {
+        let req = match screen(req, self.access).await {
             Ok(req) => req,
             Err(status) => return status.into_response(),
         };
@@ -267,50 +323,78 @@ impl DavEndpoint {
 /// Make `req` safe to hand to dav-server, or say why it is refused.
 ///
 /// dav-server parses a request body into an XML tree with no limit on nesting
-/// and with `DOCTYPE` entity definitions honoured. A small hostile body can
-/// overflow the stack, which aborts the whole process, or expand to hundreds
-/// of megabytes. Such a body is `400`. No WebDAV client sends either.
-async fn screen(mut req: Request<Body>) -> Result<Request<Body>, StatusCode> {
-    req.headers_mut().remove(LITMUS_HEADER);
+/// or on namespaces, and with `DOCTYPE` entity definitions honoured. A small
+/// hostile body can overflow the stack, which aborts the whole process, or
+/// take gigabytes of memory. A body outside the share's [`BodyBudget`] is
+/// `400`, or `413` when it is too large. No WebDAV client sends one.
+async fn screen(mut req: Request<Body>, access: DavAccess) -> Result<Request<Body>, StatusCode> {
+    let headers = req.headers_mut();
+    headers.remove(LITMUS_HEADER);
+    if access == DavAccess::ReadOnly {
+        headers.remove(IF_HEADER);
+        // dav-server streams the file once per range, with no limit on their
+        // number. Without the header the answer is the whole file, once. A
+        // single range, which resumes a download, is left alone.
+        if names_several_ranges(headers) {
+            headers.remove(header::RANGE);
+        }
+    }
 
-    // An upload is streamed to storage and never parsed.
-    if req.method() == Method::PUT || req.method() == Method::PATCH {
+    // dav-server refuses a verb the share does not take before it reads a
+    // body, and its `405` is what tells a file manager the share is
+    // read-only. An upload is streamed to storage and never parsed.
+    let is_upload = req.method() == Method::PUT || req.method() == Method::PATCH;
+    if !access.allows(req.method()) || is_upload {
         return Ok(req);
     }
 
+    let budget = access.body_budget();
     let (parts, body) = req.into_parts();
-    // dav-server would buffer the body and refuse it past the same size.
-    let body = body::to_bytes(body, MAX_PARSED_BODY_BYTES)
+    let body = body::to_bytes(body, budget.bytes)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    if !is_safe_to_parse(&body) {
+    if !is_within_budget(&body, budget) {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(Request::from_parts(parts, Body::from(body)))
 }
 
-/// Whether dav-server can build an XML tree from `body` without harm: no
-/// `DOCTYPE`, and no element nested deeper than [`MAX_XML_DEPTH`].
+/// Whether `Range` asks for more than one byte range.
+fn names_several_ranges(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::RANGE).iter();
+    let first = values.next();
+    values.next().is_some() || first.is_some_and(|range| range.as_bytes().contains(&b','))
+}
+
+/// Whether dav-server can build an XML tree from `body` within `budget`, and
+/// without a `DOCTYPE`.
 ///
-/// This reads the body with the parser dav-server uses, so the two cannot
-/// disagree about where an element starts. It reads events one at a time and
-/// keeps only a depth count, and it stops at a `DOCTYPE`, which comes before
+/// This reads the body with the parser dav-server uses, configured as
+/// `xmltree` configures it, so the two cannot disagree about where an element
+/// starts. It reads events one at a time and keeps only counts, and it stops
+/// at the first element over budget and at a `DOCTYPE`, which comes before
 /// any content that could reference an entity.
-fn is_safe_to_parse(body: &[u8]) -> bool {
+fn is_within_budget(body: &[u8], budget: BodyBudget) -> bool {
+    let config = ParserConfig::new().ignore_comments(false);
     let mut depth = 0usize;
-    for event in EventReader::new(body) {
+    let mut elements = 0usize;
+    for event in EventReader::new_with_config(body, config) {
         match event {
             Ok(XmlEvent::Doctype { .. }) => return false,
-            Ok(XmlEvent::StartElement { .. }) => {
+            Ok(XmlEvent::StartElement { namespace, .. }) => {
                 depth += 1;
-                if depth > MAX_XML_DEPTH {
+                elements += 1;
+                if depth > budget.depth
+                    || elements > budget.elements
+                    || namespace.0.len() > budget.namespaces
+                {
                     return false;
                 }
             }
             Ok(XmlEvent::EndElement { .. }) => depth = depth.saturating_sub(1),
             Ok(_) => {}
             // Not XML, or malformed. dav-server's parser stops at the same
-            // place, so it goes no deeper than this did, and it answers with
+            // place, so it goes no further than this did, and it answers with
             // its own error.
             Err(_) => break,
         }
@@ -460,6 +544,18 @@ mod tests {
             .to_string()
     }
 
+    #[test]
+    fn a_key_has_one_url_whatever_it_holds() {
+        for (key, expected) in [
+            ("pub/a.txt", "/dav/pub/a.txt"),
+            ("/pub/", "/dav/pub/"),
+            ("pub/a b?#%.txt", "/dav/pub/a%20b%3F%23%25.txt"),
+            ("", "/dav/"),
+        ] {
+            assert_eq!(uri_of(key).unwrap().path(), expected, "{key}");
+        }
+    }
+
     #[tokio::test]
     async fn a_bare_options_on_a_read_only_share_reports_class_one_and_read_verbs() {
         let (server, _dir) = share(DavAccess::ReadOnly).await;
@@ -583,6 +679,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_verb_the_share_refuses_is_refused_whatever_its_body() {
+        // The body is never parsed, so it is not screened: the answer is the
+        // `405` a file manager reads, not a complaint about the body.
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+        let too_large = " ".repeat(READ_ONLY_BODY_BUDGET.bytes + 1);
+        let too_deep = "<a>".repeat(READ_ONLY_BODY_BUDGET.depth + 1);
+
+        for body in [too_large, too_deep] {
+            let response = server
+                .method(Method::from_bytes(b"LOCK").unwrap(), "/dav/pub/a.txt")
+                .bytes(body.into())
+                .await;
+            response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
+            response.assert_header("allow", "OPTIONS, GET, HEAD, PROPFIND");
+        }
+        server.get("/dav/pub/a.txt").await.assert_text("hello");
+    }
+
+    #[tokio::test]
     async fn a_folder_on_a_read_only_share_has_no_index_page() {
         let (server, _dir) = share(DavAccess::ReadOnly).await;
 
@@ -671,8 +786,9 @@ mod tests {
     #[tokio::test]
     async fn a_deeply_nested_body_is_refused_before_dav_server_parses_it() {
         // GHSA-jj29-x8v4-w733: dav-server 0.11 builds the tree recursively,
-        // and this body overflows the stack and aborts the process.
-        let (server, _dir) = share(DavAccess::ReadOnly).await;
+        // and this body overflows the stack and aborts the process. On the
+        // read-write share, whose budget is the looser one.
+        let (server, _dir) = share(DavAccess::ReadWrite).await;
         let body = format!(r#"<?xml version="1.0"?>{}"#, "<a>".repeat(3000));
 
         let response = propfind_with_body(&server, body).await;
@@ -691,8 +807,97 @@ mod tests {
             )
         };
 
-        assert!(is_safe_to_parse(nested(MAX_XML_DEPTH).as_bytes()));
-        assert!(!is_safe_to_parse(nested(MAX_XML_DEPTH + 1).as_bytes()));
+        for budget in [READ_ONLY_BODY_BUDGET, READ_WRITE_BODY_BUDGET] {
+            assert!(is_within_budget(nested(budget.depth).as_bytes(), budget));
+            assert!(!is_within_budget(
+                nested(budget.depth + 1).as_bytes(),
+                budget
+            ));
+        }
+    }
+
+    #[test]
+    fn elements_are_allowed_up_to_the_limit_and_no_further() {
+        // `count` elements in all: the root, `prop`, and the names in it.
+        let listing = |count: usize| {
+            format!(
+                r#"<D:propfind xmlns:D="DAV:"><D:prop>{}</D:prop></D:propfind>"#,
+                "<D:x/>".repeat(count - 2),
+            )
+        };
+
+        for budget in [READ_ONLY_BODY_BUDGET, READ_WRITE_BODY_BUDGET] {
+            assert!(is_within_budget(
+                listing(budget.elements).as_bytes(),
+                budget
+            ));
+            assert!(!is_within_budget(
+                listing(budget.elements + 1).as_bytes(),
+                budget
+            ));
+        }
+    }
+
+    /// A `PROPFIND` for one property, declaring `count` namespaces it does
+    /// not use on its root. dav-server answers it `207`.
+    fn body_declaring_namespaces(count: usize) -> String {
+        let declarations: String = (0..count).map(|i| format!(r#" xmlns:n{i}="u""#)).collect();
+        format!(
+            r#"<D:propfind xmlns:D="DAV:"{declarations}><D:prop><D:getcontentlength/></D:prop></D:propfind>"#
+        )
+    }
+
+    #[test]
+    fn namespaces_are_allowed_up_to_the_limit_and_no_further() {
+        // XML defines three mappings itself and the body declares `DAV:`.
+        const ALWAYS_IN_SCOPE: usize = 4;
+
+        for budget in [READ_ONLY_BODY_BUDGET, READ_WRITE_BODY_BUDGET] {
+            let spare = budget.namespaces - ALWAYS_IN_SCOPE;
+            assert!(is_within_budget(
+                body_declaring_namespaces(spare).as_bytes(),
+                budget
+            ));
+            assert!(!is_within_budget(
+                body_declaring_namespaces(spare + 1).as_bytes(),
+                budget
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_declaring_many_namespaces_is_refused() {
+        // dav-server copies every namespace in scope onto every element, so
+        // a body of many declarations and many elements, under 64 KiB and
+        // three deep, builds a tree of over a gigabyte. The declarations
+        // alone are refused: dav-server would serve this request.
+        let (server, _dir) = share(DavAccess::ReadWrite).await;
+
+        propfind_with_body(&server, body_declaring_namespaces(1))
+            .await
+            .assert_status(StatusCode::MULTI_STATUS);
+        propfind_with_body(&server, body_declaring_namespaces(1000))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_read_only_share_takes_a_smaller_body_than_a_read_write_one() {
+        // An ordinary request, padded past the read-only limit.
+        let body = format!(
+            r#"<D:propfind xmlns:D="DAV:">{}<D:allprop/></D:propfind>"#,
+            " ".repeat(READ_ONLY_BODY_BUDGET.bytes)
+        );
+
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+        propfind_with_body(&server, body.clone())
+            .await
+            .assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+
+        let (server, _dir) = share(DavAccess::ReadWrite).await;
+        propfind_with_body(&server, body)
+            .await
+            .assert_status(StatusCode::MULTI_STATUS);
     }
 
     #[tokio::test]
@@ -712,8 +917,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_dav_server_would_not_read_whole_is_too_large() {
-        let (server, _dir) = share(DavAccess::ReadOnly).await;
-        let body = " ".repeat(MAX_PARSED_BODY_BYTES + 1);
+        let (server, _dir) = share(DavAccess::ReadWrite).await;
+        let body = " ".repeat(READ_WRITE_BODY_BUDGET.bytes + 1);
 
         let response = propfind_with_body(&server, body).await;
 
@@ -726,7 +931,7 @@ mod tests {
         // The size limit is for bodies dav-server parses. A file is streamed
         // to storage, however large.
         let (server, _dir) = share(DavAccess::ReadWrite).await;
-        let file = vec![b'x'; MAX_PARSED_BODY_BYTES + 1];
+        let file = vec![b'x'; READ_WRITE_BODY_BUDGET.bytes + 1];
 
         server
             .put("/dav/pub/big.bin")
@@ -750,6 +955,46 @@ mod tests {
             .await;
 
         response.assert_status(StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn a_read_only_share_ignores_the_if_header() {
+        // Each ETag in `If` costs a stat of storage. A read has no use for
+        // the header, and this value would make dav-server's parser panic.
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+
+        server
+            .get("/dav/pub/a.txt")
+            .add_header(IF_HEADER, "<")
+            .await
+            .assert_text("hello");
+    }
+
+    #[tokio::test]
+    async fn a_read_only_share_serves_several_ranges_as_the_whole_file_once() {
+        // dav-server would send the file once per range named.
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+
+        let one_header = server
+            .get("/dav/pub/a.txt")
+            .add_header(header::RANGE, "bytes=0-,0-,0-");
+        let two_headers = server
+            .get("/dav/pub/a.txt")
+            .add_header(header::RANGE, "bytes=0-1")
+            .add_header(header::RANGE, "bytes=2-3");
+        for request in [one_header, two_headers] {
+            let response = request.await;
+            response.assert_status_ok();
+            response.assert_text("hello");
+        }
+
+        // One range still resumes a download.
+        let response = server
+            .get("/dav/pub/a.txt")
+            .add_header(header::RANGE, "bytes=1-3")
+            .await;
+        response.assert_status(StatusCode::PARTIAL_CONTENT);
+        response.assert_text("ell");
     }
 
     #[tokio::test]

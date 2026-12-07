@@ -33,7 +33,7 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
 | Method | Result |
 | --- | --- |
 | `OPTIONS` | `DAV: 1` and the methods the path takes in `Allow`. Answered for any path under a valid user. |
-| `GET`, `HEAD` | A file. Range and conditional requests are supported. |
+| `GET`, `HEAD` | A file. A single byte range and conditional requests are supported. |
 | `PROPFIND` | A file's properties, or a folder listing. |
 | Other WebDAV methods | `405` with `Allow: OPTIONS, GET, HEAD, PROPFIND`. |
 | Unknown methods | `501`. |
@@ -42,8 +42,14 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
   `Allow: OPTIONS, PROPFIND`.
 - `PROPFIND` lists one level. A request without `Depth` is treated as
   `Depth: 1`, and `Depth: infinity` returns `501`.
-- A request body is limited to 64 KiB (`413` beyond that). A body that
-  contains a `DOCTYPE`, or nests elements more than 16 deep, returns `400`.
+- A request body is limited to 8 KiB (`413` beyond that). A body returns `400`
+  if it contains a `DOCTYPE`, nests elements more than 8 deep, holds more than
+  128 elements, or has more than 16 namespaces in scope on one element. File
+  managers and sync clients send far less.
+- A `Range` header that names more than one range is ignored, and the whole
+  file is returned with `200`.
+- The WebDAV `If` header is ignored. `If-None-Match` and `If-Modified-Since`
+  are not affected.
 - `DAV: 1` means the share takes no locks, which is how a file manager knows to
   mount it read-only.
 
@@ -52,7 +58,7 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
 - The content type is guessed from the file name's extension, not the one
   stored at upload. A file without an extension is served as
   `application/octet-stream`.
-- Range requests work on `/dav`.
+- Range requests work on `/dav`, one range at a time.
 - `/dav` never lists a folder in response to `GET`.
 
 ## Browsers
@@ -79,10 +85,13 @@ key = "ip"
 ```
 
 Declaring any `[[drive.rate_limits]]` in your configuration replaces the
-defaults. If you declare your own, add this rule to them.
+defaults. If you declare your own, add this rule to them. The homeserver logs
+a warning at startup when WebDAV is enabled and no rule limits `PROPFIND`.
 
 The bandwidth limits in `[default_quotas]` also apply. A client's read
 allowance on `/dav` is counted separately from its allowance on `/storage`.
+No bandwidth limit is set by default. To bound what an anonymous client can
+download, set `unauthenticated_ip_rate_read` in `[default_quotas]`.
 
 ## Limitations
 
