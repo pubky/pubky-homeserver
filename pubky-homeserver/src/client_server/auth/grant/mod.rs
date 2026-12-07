@@ -30,9 +30,8 @@
 //! session bearer carries no claims — it is 256 bits of CSPRNG output presented
 //! verbatim by the client and hashed on the homeserver side for lookup.
 //!
-//! Each Grant carries a self-declared `client_id` (domain string, like OAuth public
-//! clients) for session separation — the security boundary is capability scoping,
-//! not `client_id`.
+//! Each grant carries a self-declared `client_id` for session separation.
+//! Capabilities determine which storage operations the session can perform.
 //!
 //! # Flow
 //!
@@ -69,7 +68,7 @@
 //! ## 5. Parent and child grants
 //!
 //! A child grant adds the parent JWS to the session exchange. Each user, parent and
-//! app callback has at most one active child, enforced by a partial unique index.
+//! app ID has at most one active child, enforced by a partial unique index.
 //! Exchange, replacement, revocation and reconnect all lock the parent row first, so
 //! lifecycle changes under one parent apply one at a time. See
 //! `docs/delegated-grants.md` for the rules.

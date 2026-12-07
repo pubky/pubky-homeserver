@@ -2,7 +2,7 @@
   "name": "@synonymdev/pubky",
   "type": "module",
   "description": "Decentralized identity, auth flows, and user-owned storage",
-  "version": "0.18.0",
+  "version": "0.20.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -42,9 +42,10 @@
     "@types/tape": "^5.6.4",
     "browser-resolve": "^2.0.0",
     "browserify": "^17.0.1",
-    "electron": "45.3.3",
+    "electron": "45.4.1",
     "esmify": "^2.1.1",
     "playwright-core": "1.65.1",
+    "pubky-legacy": "npm:@synonymdev/pubky@0.18.0",
     "tape": "^5.8.1",
     "tape-run": "^11.0.0",
     "typedoc": "^0.28.20",
@@ -54,7 +55,7 @@
     "fetch-cookie": "^3.0.1"
   },
   "overrides": {
-    "electron": "45.3.3",
+    "electron": "45.4.1",
     "minimist": "^1.2.8"
   }
 }

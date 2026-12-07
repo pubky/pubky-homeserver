@@ -18,8 +18,8 @@ const HOMESERVER_PUBLICKEY = PublicKey.from(
   "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo",
 );
 const TESTNET_HTTP_RELAY = "http://localhost:15412/inbox";
-const ACCOUNTS = "https://accounts.example/auth/callback";
-const AUTHORIZE = "https://accounts.example/authorize";
+const PARENT_ID = "suite";
+const AUTHORIZE = "https://parent.example/authorize";
 const CHAT = "https://chat.example/auth/callback";
 const CHAT_CAPS = "/pub/chat/:rw,/priv/chat/:rwe" as Capabilities;
 const PARENTS = "parentGrants";
@@ -42,7 +42,8 @@ type _RestoreParent = Assert<
 function childRequestUrl(overrides: Record<string, string> = {}) {
   const url = new URL(AUTHORIZE);
   const params = {
-    cid: CHAT,
+    cid: "chat",
+    redirect_uri: CHAT,
     caps: CHAT_CAPS,
     cpk: Keypair.random().publicKey.z32(),
     epk: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
@@ -77,7 +78,7 @@ async function userWithParent(capabilities?: string) {
   const flow = await sdk.startGrantAuthFlow(
     "/pub/:rwe,/priv/:rwe" as Capabilities,
     AuthFlowKind.signin(),
-    { clientId: ACCOUNTS, relay: TESTNET_HTTP_RELAY, parentGrant: true },
+    { clientId: PARENT_ID, relay: TESTNET_HTTP_RELAY, parentGrant: true },
   );
   const link = ParentGrantDeepLink.parse(flow.authorizationUrl);
   const approved = flow.awaitParentGrant();
@@ -91,7 +92,7 @@ async function userWithParent(capabilities?: string) {
 
 /** Issue a child for a fresh request and return the delivered callback URL. */
 async function issue(parent: ParentGrant, caps: Capabilities = CHAT_CAPS) {
-  return new URL(await parent.issueChild(ChildGrantRequest.parse(childRequestUrl({ caps }))));
+  return new URL(await parent.issueChild(ChildGrantRequest.parse(childRequestUrl({ caps }), "chat", CHAT)));
 }
 
 /** Inspect or edit the actual IndexedDB records, waiting for the transaction to commit. */
@@ -120,8 +121,9 @@ function readStored(name: string, id: string) {
 }
 
 test("ChildGrantRequest: reads a request and rejects inexact callbacks", (t) => {
-  const request = ChildGrantRequest.parse(childRequestUrl());
-  t.equal(request.clientId, CHAT);
+  const request = ChildGrantRequest.parse(childRequestUrl(), "chat", CHAT);
+  t.equal(request.clientId, "chat");
+  t.equal(request.callbackUrl, CHAT);
   t.deepEqual(request.capabilities, CHAT_CAPS.split(","));
 
   const declined = new URL(request.declinedUrl("insufficient_permissions"));
@@ -129,10 +131,12 @@ test("ChildGrantRequest: reads a request and rejects inexact callbacks", (t) => 
   t.ok(declined.hash.includes("error=insufficient_permissions"));
   t.ok(declined.hash.includes("state=state-1"));
 
-  for (const cid of ["chat.example", "http://chat.example/cb", "https://CHAT.example/cb"]) {
-    t.throws(() => ChildGrantRequest.parse(childRequestUrl({ cid })), `rejects ${cid}`);
+  for (const callback of ["chat.example", "http://chat.example/cb", "https://CHAT.example/cb"]) {
+    t.throws(() => ChildGrantRequest.parse(childRequestUrl({ redirect_uri: callback }), "chat", callback));
   }
-  t.throws(() => ChildGrantRequest.parse(childRequestUrl({ state: "" })), "rejects empty state");
+  t.throws(() => ChildGrantRequest.parse(childRequestUrl(), "shop", CHAT), "rejects another app ID");
+  t.throws(() => ChildGrantRequest.parse(childRequestUrl(), "chat", CHAT + "/"), "rejects another callback");
+  t.throws(() => ChildGrantRequest.parse(childRequestUrl({ state: "" }), "chat", CHAT), "rejects empty state");
   t.throws(() => request.declinedUrl("nonsense"), "rejects unknown reasons");
   t.end();
 });
@@ -141,11 +145,12 @@ test("ParentGrantDeepLink: rejects requests a parent can never hold", (t) => {
   const link = (caps: string, cid: string) =>
     `pubkyauth://parent_grant?caps=${caps}&relay=${TESTNET_HTTP_RELAY}&cid=${cid}` +
     `&cpk=${Keypair.random().publicKey.z32()}&epk=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc`;
-  const parsed = ParentGrantDeepLink.parse(link("/pub/:rwe,/priv/:rwe", ACCOUNTS));
-  t.equal(parsed.clientId, ACCOUNTS);
+  const parsed = ParentGrantDeepLink.parse(link("/pub/:rwe,/priv/:rwe", PARENT_ID));
+  t.equal(parsed.clientId, PARENT_ID);
   t.equal(parsed.ephemeralPublicKey.length, 32);
-  t.throws(() => ParentGrantDeepLink.parse(link("/:rw", ACCOUNTS)), "rejects /:rw");
-  t.throws(() => ParentGrantDeepLink.parse(link("/pub/:rw", "accounts.example")), "rejects inexact client");
+  t.throws(() => ParentGrantDeepLink.parse(link("/:rw", PARENT_ID)), "rejects /:rw");
+  t.equal(ParentGrantDeepLink.parse(link("/pub/:rw", "suite")).clientId, "suite");
+  t.throws(() => ParentGrantDeepLink.parse(link("/pub/:rw", "")), "rejects an empty client ID");
   t.end();
 });
 
@@ -157,7 +162,7 @@ test("parent grant: needs a browser-held key, with no local fallback", async (t)
   }
   const error = await expectRejection(
     Pubky.testnet().startGrantAuthFlow("/pub/:rwe" as Capabilities, AuthFlowKind.signin(), {
-      clientId: ACCOUNTS,
+      clientId: PARENT_ID,
       relay: TESTNET_HTTP_RELAY,
       parentGrant: true,
     }),
@@ -170,7 +175,7 @@ test("parent grant: the standalone local flow refuses to hold one", (t) => {
   const error = (() => {
     try {
       GrantAuthFlow.start("/pub/:rwe" as Capabilities, AuthFlowKind.signin(), {
-        clientId: ACCOUNTS,
+        clientId: PARENT_ID,
         relay: TESTNET_HTTP_RELAY,
         parentGrant: true,
       });
@@ -215,7 +220,7 @@ test("parent grant: issues children within its limits only", async (t) => {
   const storageOnly = await sdk.parentGrantStore.restore(id);
   t.deepEqual(storageOnly.encryptionKeys.scopes, [], "the user declined keys");
   const declined = await expectRejection(
-    storageOnly.issueChild(ChildGrantRequest.parse(childRequestUrl())),
+    storageOnly.issueChild(ChildGrantRequest.parse(childRequestUrl(), "chat", CHAT)),
   );
   assertRejects(t, declined, "AuthenticationError", /insufficient_permissions/);
   t.deepEqual(
@@ -287,7 +292,7 @@ test("ParentGrantStore: clearing browser sessions keeps saved parents usable", a
 
   const restored = await sdk.parentGrantStore.restore(id);
   await issue(restored);
-  await sdk.parentGrantStore.reconnectApp(id, CHAT);
+  await sdk.parentGrantStore.reconnectApp(id, "chat");
   assertRejects(
     t,
     await expectRejection(sdk.parentGrantStore.reconnectApp(id, "")),

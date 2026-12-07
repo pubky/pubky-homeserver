@@ -20,7 +20,7 @@ impl ParentGrantDeepLink {
     /// Parse a parent-grant deeplink URL.
     ///
     /// @throws {PubkyError} `InvalidInput` when the URL is malformed, exceeds
-    /// `/pub/:rwe` and `/priv/:rwe`, or has no exact HTTPS callback.
+    /// `/pub/:rwe` and `/priv/:rwe`, or carries an invalid client ID.
     #[wasm_bindgen(js_name = "parse")]
     pub fn try_from(url: &str) -> JsResult<Self> {
         Ok(Self(
@@ -45,7 +45,7 @@ impl ParentGrantDeepLink {
         self.0.params().relay.to_string()
     }
 
-    /// The holder's exact callback URL.
+    /// The holder's client ID.
     #[wasm_bindgen(js_name = "clientId", getter)]
     pub fn client_id(&self) -> String {
         self.0.params().client_id.to_string()

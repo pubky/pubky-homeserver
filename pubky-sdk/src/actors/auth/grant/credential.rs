@@ -43,7 +43,7 @@ use crate::actors::session::core::PubkySession;
 use crate::actors::session::credential::{SessionCredential, credential_session_missing};
 use crate::util::read_json_body;
 use crate::{
-    PubkyHttpClient,
+    FeatureSupport, PubkyHttpClient,
     actors::session::SessionInfo,
     cross_log,
     errors::{AuthError, CredentialRefreshError, Error, RequestError, Result},
@@ -775,17 +775,17 @@ impl SessionCredential for GrantCredential {
         }
         let request = self.grant_session_request(client, Method::DELETE).await?;
         let homeserver = self.state.lock().await.homeserver_pk.clone();
-        let supports_proof_logout = client
+        let proof_logout = client
             .features
-            .supports(
+            .support(
                 client,
                 &homeserver,
                 pubky_common::constants::features::GRANT_PROOF_LOGOUT,
             )
             .await;
-        let proof = {
-            let state = self.state.lock().await;
-            if supports_proof_logout {
+        let request = match proof_logout {
+            FeatureSupport::Supported => {
+                let state = self.state.lock().await;
                 let pop = sign_pop_for_grant(
                     &state.client_signer,
                     &state.homeserver_pk,
@@ -793,19 +793,21 @@ impl SessionCredential for GrantCredential {
                 )
                 .await?;
                 // A child's proof names its parent, which revokes only the child.
-                Some(grant_proof_body(
+                request.json(&grant_proof_body(
                     &state.grant_jws,
                     self.chain.parent_jws(),
                     &pop,
                 ))
-            } else {
-                None
             }
-        };
-        // Older servers only understand bearer-authenticated logout.
-        let request = match proof {
-            Some(proof) => request.json(&proof),
-            None => request.bearer_auth(self.current_bearer().await),
+            _ if self.chain.parent_jws().is_some() => {
+                return Err(AuthError::Validation(
+                    "The homeserver hasn't confirmed support for proof-based sign-out. Retry child sign-out."
+                        .into(),
+                )
+                .into());
+            }
+            // Older servers sign out direct grants with their bearer.
+            _ => request.bearer_auth(self.current_bearer().await),
         };
         let response = request.send().await?;
         client.check_http_status(response).await?;
@@ -875,8 +877,8 @@ impl SessionCredential for GrantCredential {
         Ok(true)
     }
 
-    async fn can_attach_to(&self, homeserver: &PublicKey) -> bool {
-        &self.state.lock().await.homeserver_pk == homeserver
+    async fn bound_homeserver(&self) -> Option<PublicKey> {
+        Some(self.state.lock().await.homeserver_pk.clone())
     }
 
     async fn revalidate(
@@ -2365,13 +2367,13 @@ mod tests {
         };
 
         let user = Keypair::random();
-        let accounts = Keypair::random();
+        let parent_key = Keypair::random();
         let app = Keypair::random();
         let parent = GrantClaims {
             iss: user.public_key(),
-            client_id: ClientId::new("https://accounts.example/auth/callback").unwrap(),
+            client_id: ClientId::new("https://parent.example/auth/callback").unwrap(),
             caps: vec!["/pub/:rwe".parse().unwrap(), "/priv/:rwe".parse().unwrap()],
-            cnf: accounts.public_key(),
+            cnf: parent_key.public_key(),
             jti: GrantId::generate(),
             iat: exp.saturating_sub(7200),
             exp,
@@ -2392,7 +2394,7 @@ mod tests {
             parent_jti: parent.jti.clone(),
         };
         let parent_jws = sign_jws(&user, PARENT_GRANT_JWS_TYP, &parent);
-        let child_jws = sign_jws(&accounts, CHILD_GRANT_JWS_TYP, &child);
+        let child_jws = sign_jws(&parent_key, CHILD_GRANT_JWS_TYP, &child);
         let envelope = ChildApprovalEnvelope {
             parent: parent_jws.clone(),
             child: child_jws.clone(),
@@ -2403,7 +2405,7 @@ mod tests {
                 key_scopes(&child.grant.caps),
             ),
         };
-        let approval = Zeroizing::new(sign_jws(&accounts, CHILD_APPROVAL_JWS_TYP, &envelope));
+        let approval = Zeroizing::new(sign_jws(&parent_key, CHILD_APPROVAL_JWS_TYP, &envelope));
         ChildMaterial {
             user,
             app,

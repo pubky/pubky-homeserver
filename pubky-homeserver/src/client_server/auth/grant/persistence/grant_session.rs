@@ -6,9 +6,11 @@ use sea_query_sqlx::SqlxBinder;
 use sqlx::{postgres::PgRow, FromRow, Postgres, Row, Transaction};
 
 use crate::client_server::auth::grant::crypto::session_token::SessionTokenHash;
+#[cfg(test)]
+use crate::persistence::sql::SqlDb;
 use crate::persistence::sql::{
     migrations::m20260325_create_grant_sessions::{GrantSessionIden, GRANT_SESSIONS_TABLE},
-    SqlDb, UnifiedExecutor,
+    UnifiedExecutor,
 };
 
 /// Repository for grant-based session CRUD operations.
@@ -16,6 +18,7 @@ pub struct GrantSessionRepository;
 
 impl GrantSessionRepository {
     /// Serialize replacement with other exchanges and grant revocation.
+    #[cfg(test)]
     pub async fn replace_for_grant(
         session: &NewGrantSession,
         db: &SqlDb,
@@ -26,17 +29,24 @@ impl GrantSessionRepository {
         Ok(())
     }
 
-    /// [`Self::replace_for_grant`] as part of the caller's transaction.
+    /// Replace the bearer in the caller's transaction while holding the grant lock.
     pub async fn replace_in_tx(
         session: &NewGrantSession,
         tx: &mut Transaction<'static, Postgres>,
     ) -> Result<(), SessionIssueError> {
         let grant_id = session.grant_id.to_string();
-        let grant =
-            sqlx::query("SELECT revoked_at, expires_at FROM grants WHERE id = $1 FOR UPDATE")
-                .bind(&grant_id)
-                .fetch_one(&mut **tx)
-                .await?;
+        // Also refuse a grant whose ID the user revoked before its first use.
+        let grant = sqlx::query(
+            r#"SELECT COALESCE(g.revoked_at, r.revoked_at, c.revoked_at) AS revoked_at, g.expires_at
+               FROM grants g
+               LEFT JOIN grant_revocations r ON r."user" = g."user" AND r.grant_id = g.id
+               LEFT JOIN child_grant_revocations c
+                 ON c."user" = g."user" AND c.parent_id = g.parent_id AND c.grant_id = g.id
+               WHERE g.id = $1 FOR UPDATE OF g"#,
+        )
+        .bind(&grant_id)
+        .fetch_one(&mut **tx)
+        .await?;
         if grant.try_get::<Option<i64>, _>("revoked_at")?.is_some() {
             return Err(SessionIssueError::Revoked);
         }

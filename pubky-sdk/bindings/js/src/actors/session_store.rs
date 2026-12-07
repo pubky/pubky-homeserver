@@ -127,9 +127,14 @@ impl BrowserSessionStore {
     pub async fn restore(&self, id: String) -> JsResult<Session> {
         let record = load_record(&id).await?;
         if record.is_child() && record.logout_pending {
-            finish_child_signout(self.0.client(), &id).await?;
-            super::redirect_auth_flow::finish_signout(self.0.client(), &record.metadata.client_id)
-                .await?;
+            let (_, parent) = decode_delegated_child_state(&record.credential)?;
+            super::redirect_auth_flow::finish_signout(
+                self.0.client(),
+                &record.metadata.client_id,
+                &parent,
+                Some(&id),
+            )
+            .await?;
             return Err(signed_out());
         }
         let coordinator = Arc::new(BrowserSessionCoordinator::new(

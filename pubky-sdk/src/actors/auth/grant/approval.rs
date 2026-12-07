@@ -3,7 +3,7 @@ use pubky_common::{
     auth::{
         grant::{
             ChildGrantClaims, GrantClaims, MAX_PARENT_GRANT_LIFETIME_SECS, caps_within,
-            is_exact_callback, parent_grant_ceiling,
+            parent_grant_ceiling,
         },
         jws::{CHILD_GRANT_JWS_TYP, GRANT_JWS_TYP, PARENT_GRANT_JWS_TYP},
     },
@@ -128,7 +128,6 @@ fn verify_child_chain(parent: &GrantClaims, child: &ChildGrantClaims) -> Result<
     if grant.iss != parent.iss
         || child.parent_jti != parent.jti
         || !within_parent
-        || !is_exact_callback(&grant.client_id)
         || !caps_within(&parent.caps.clone().into(), &grant.caps)
     {
         return Err(invalid_approval("invalid child grant"));
@@ -165,7 +164,6 @@ fn verify_parent_grant(compact: &str) -> Result<GrantClaims> {
     verify_jws(compact, &claims.iss, PARENT_GRANT_JWS_TYP)?;
     if claims.iat >= claims.exp
         || claims.exp - claims.iat > MAX_PARENT_GRANT_LIFETIME_SECS
-        || !is_exact_callback(&claims.client_id)
         || !caps_within(&parent_grant_ceiling(), &claims.caps)
     {
         return Err(invalid_approval("invalid parent grant"));
@@ -692,19 +690,19 @@ mod delegation_tests {
 
     struct Chain {
         user: Keypair,
-        accounts: Keypair,
+        parent_key: Keypair,
         parent: GrantClaims,
         child: ChildGrantClaims,
     }
 
     fn chain() -> Chain {
         let user = Keypair::random();
-        let accounts = Keypair::random();
+        let parent_key = Keypair::random();
         let parent = GrantClaims {
             iss: user.public_key(),
-            client_id: ClientId::new("https://accounts.example/auth/callback").unwrap(),
+            client_id: ClientId::new("Pubky Suite").unwrap(),
             caps: vec!["/pub/:rwe".parse().unwrap(), "/priv/:rwe".parse().unwrap()],
-            cnf: accounts.public_key(),
+            cnf: parent_key.public_key(),
             jti: GrantId::generate(),
             iat: 100,
             exp: 200,
@@ -712,7 +710,7 @@ mod delegation_tests {
         let child = ChildGrantClaims {
             grant: GrantClaims {
                 iss: user.public_key(),
-                client_id: ClientId::new("https://chat.example/auth/callback").unwrap(),
+                client_id: ClientId::new("chat").unwrap(),
                 caps: vec![
                     "/pub/chat/:rw".parse().unwrap(),
                     "/priv/chat/:rwe".parse().unwrap(),
@@ -726,7 +724,7 @@ mod delegation_tests {
         };
         Chain {
             user,
-            accounts,
+            parent_key,
             parent,
             child,
         }
@@ -752,7 +750,7 @@ mod delegation_tests {
         fn child_envelope(&self, scopes: &[StoragePath]) -> ChildApprovalEnvelope {
             ChildApprovalEnvelope {
                 parent: self.parent_jws(),
-                child: sign_jws(&self.accounts, CHILD_GRANT_JWS_TYP, &self.child),
+                child: sign_jws(&self.parent_key, CHILD_GRANT_JWS_TYP, &self.child),
                 recipient: "recipient".into(),
                 state: "state".into(),
                 encryption_keys: self.keys(scopes),
@@ -762,7 +760,7 @@ mod delegation_tests {
         fn child_approval(&self) -> String {
             let scopes: Vec<_> = key_scopes(&self.child.grant.caps).cloned().collect();
             sign_jws(
-                &self.accounts,
+                &self.parent_key,
                 CHILD_APPROVAL_JWS_TYP,
                 &self.child_envelope(&scopes),
             )
@@ -815,9 +813,8 @@ mod delegation_tests {
 
     #[test]
     fn parent_approval_rejects_grants_a_parent_can_never_hold() {
-        let mutations: [fn(&mut GrantClaims); 4] = [
+        let mutations: [fn(&mut GrantClaims); 3] = [
             |parent| parent.caps = vec![Capability::root()],
-            |parent| parent.client_id = ClientId::new("accounts.example").unwrap(),
             |parent| parent.exp = parent.iat,
             |parent| parent.exp = parent.iat + MAX_PARENT_GRANT_LIFETIME_SECS + 1,
         ];
@@ -870,7 +867,7 @@ mod delegation_tests {
 
     #[test]
     fn child_approval_rejects_chains_the_homeserver_would_reject() {
-        let mutations: [fn(&mut Chain); 8] = [
+        let mutations: [fn(&mut Chain); 7] = [
             |chain| chain.child.grant.iss = Keypair::random().public_key(),
             |chain| chain.child.parent_jti = GrantId::generate(),
             |chain| chain.child.grant.iat = chain.parent.iat - 1,
@@ -878,9 +875,6 @@ mod delegation_tests {
             |chain| chain.child.grant.exp = chain.child.grant.iat,
             |chain| chain.child.grant.caps = vec![Capability::root()],
             |chain| chain.child.grant.caps = vec!["/pub/:rwe".parse().unwrap()],
-            |chain| {
-                chain.child.grant.client_id = ClientId::new("chat.example").unwrap();
-            },
         ];
         for (index, mutate) in mutations.into_iter().enumerate() {
             let mut chain = chain();
@@ -903,9 +897,10 @@ mod delegation_tests {
         let mut wrong_child_signer = chain.child_envelope(&scopes);
         wrong_child_signer.child = sign_jws(&chain.user, CHILD_GRANT_JWS_TYP, &chain.child);
         let mut wrong_child_type = chain.child_envelope(&scopes);
-        wrong_child_type.child = sign_jws(&chain.accounts, GRANT_JWS_TYP, &chain.child);
+        wrong_child_type.child = sign_jws(&chain.parent_key, GRANT_JWS_TYP, &chain.child);
         let mut wrong_parent_signer = chain.child_envelope(&scopes);
-        wrong_parent_signer.parent = sign_jws(&chain.accounts, PARENT_GRANT_JWS_TYP, &chain.parent);
+        wrong_parent_signer.parent =
+            sign_jws(&chain.parent_key, PARENT_GRANT_JWS_TYP, &chain.parent);
         let mut direct_parent = chain.child_envelope(&scopes);
         direct_parent.parent = sign_jws(&chain.user, GRANT_JWS_TYP, &chain.parent);
         let wider = [
@@ -922,36 +917,40 @@ mod delegation_tests {
                 &chain.child_envelope(&scopes),
             ),
             sign_jws(
-                &chain.accounts,
+                &chain.parent_key,
                 PARENT_APPROVAL_JWS_TYP,
                 &chain.child_envelope(&scopes),
             ),
             sign_jws(
-                &chain.accounts,
+                &chain.parent_key,
                 APPROVAL_JWS_TYP,
                 &chain.child_envelope(&scopes),
             ),
-            sign_jws(&chain.accounts, CHILD_APPROVAL_JWS_TYP, &wrong_child_signer),
-            sign_jws(&chain.accounts, CHILD_APPROVAL_JWS_TYP, &wrong_child_type),
             sign_jws(
-                &chain.accounts,
+                &chain.parent_key,
+                CHILD_APPROVAL_JWS_TYP,
+                &wrong_child_signer,
+            ),
+            sign_jws(&chain.parent_key, CHILD_APPROVAL_JWS_TYP, &wrong_child_type),
+            sign_jws(
+                &chain.parent_key,
                 CHILD_APPROVAL_JWS_TYP,
                 &wrong_parent_signer,
             ),
-            sign_jws(&chain.accounts, CHILD_APPROVAL_JWS_TYP, &direct_parent),
+            sign_jws(&chain.parent_key, CHILD_APPROVAL_JWS_TYP, &direct_parent),
             // Missing, extra and ancestor keys.
             sign_jws(
-                &chain.accounts,
+                &chain.parent_key,
                 CHILD_APPROVAL_JWS_TYP,
                 &chain.child_envelope(&[]),
             ),
             sign_jws(
-                &chain.accounts,
+                &chain.parent_key,
                 CHILD_APPROVAL_JWS_TYP,
                 &chain.child_envelope(&wider),
             ),
             sign_jws(
-                &chain.accounts,
+                &chain.parent_key,
                 CHILD_APPROVAL_JWS_TYP,
                 &chain.child_envelope(&ancestor),
             ),
@@ -981,7 +980,7 @@ mod delegation_tests {
         let scopes: Vec<_> = key_scopes(&chain.child.grant.caps).cloned().collect();
         let mut payload = serde_json::to_value(chain.child_envelope(&scopes)).unwrap();
         payload["encryption_keys"]["keys"][0]["secret"] = serde_json::json!("sensitive-value");
-        let approval = sign_jws(&chain.accounts, CHILD_APPROVAL_JWS_TYP, &payload);
+        let approval = sign_jws(&chain.parent_key, CHILD_APPROVAL_JWS_TYP, &payload);
         let error = ChildApproval::decode(&approval).unwrap_err().to_string();
         assert!(!error.contains("sensitive-value"), "{error}");
     }
@@ -991,7 +990,7 @@ mod delegation_tests {
         let chain = chain();
         require_direct_grant(&sign_jws(&chain.user, GRANT_JWS_TYP, &chain.child.grant)).unwrap();
         for grant in [
-            sign_jws(&chain.accounts, CHILD_GRANT_JWS_TYP, &chain.child),
+            sign_jws(&chain.parent_key, CHILD_GRANT_JWS_TYP, &chain.child),
             chain.parent_jws(),
             "not-a-jws".into(),
         ] {

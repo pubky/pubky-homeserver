@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pubky_common::{
-    auth::{grant::is_exact_callback, jws::ClientId},
+    auth::{grant::parse_exact_callback, jws::ClientId},
     capabilities::Capabilities,
     crypto::PublicKey,
 };
@@ -19,28 +19,33 @@ const MAX_STATE_LENGTH: usize = 128;
 
 /// An app's redirect request for a child grant, as received by the parent holder.
 ///
-/// The holder should check [`Self::callback`] and [`Self::capabilities`] against
-/// its own app catalog before issuing a child grant. Every field comes from the
-/// request URL and is untrusted until then.
+/// Use [`Self::parse`] with the ID and callback from the holder's app
+/// catalog, then check [`Self::capabilities`] before issuing a child grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildGrantRequest {
     capabilities: Capabilities,
-    callback: ClientId,
+    client_id: ClientId,
+    callback: Url,
     client_pk: PublicKey,
     ephemeral_public_key: [u8; 32],
     state: String,
 }
 
 impl ChildGrantRequest {
+    pub(crate) const QUERY_PARAMETERS: [&str; 6] =
+        ["cid", "redirect_uri", "caps", "cpk", "epk", "state"];
+
     pub(crate) const fn new(
         capabilities: Capabilities,
-        callback: ClientId,
+        client_id: ClientId,
+        callback: Url,
         client_pk: PublicKey,
         ephemeral_public_key: [u8; 32],
         state: String,
     ) -> Self {
         Self {
             capabilities,
+            client_id,
             callback,
             client_pk,
             ephemeral_public_key,
@@ -48,20 +53,38 @@ impl ChildGrantRequest {
         }
     }
 
-    /// Parse the request from the URL the app redirected to.
+    /// Parse a request for a catalog entry selected by its `cid`.
     ///
     /// # Errors
-    /// Rejects missing, malformed or repeated parameters and callbacks that
-    /// aren't exact HTTPS URLs.
-    pub fn parse(url: &Url) -> Result<Self, DeepLinkParseError> {
-        reject_repeated_query(url, &["cid", "caps", "cpk", "epk", "state"])?;
-        let callback = parse_client_id(url)?;
-        if !is_exact_callback(&callback) {
+    /// Rejects malformed requests and any ID or callback that differs from the
+    /// registered values. On error, show an error on the holder's own page.
+    pub fn parse(url: &Url, client_id: &str, callback: &str) -> Result<Self, DeepLinkParseError> {
+        let request = Self::from_url(url)?;
+        if request.client_id.as_str() != client_id {
             return Err(invalid_query_input(
                 "cid",
-                "child grants require an exact HTTPS callback URL",
+                "client ID does not match the registered app",
             ));
         }
+        if request.callback.as_str() != callback {
+            return Err(invalid_query_input(
+                "redirect_uri",
+                "callback does not match the registered app",
+            ));
+        }
+        Ok(request)
+    }
+
+    pub(crate) fn from_url(url: &Url) -> Result<Self, DeepLinkParseError> {
+        reject_repeated_query(url, &Self::QUERY_PARAMETERS)?;
+        let client_id = parse_client_id(url)?;
+        let callback =
+            parse_exact_callback(&required_query(url, "redirect_uri")?).ok_or_else(|| {
+                invalid_query_input(
+                    "redirect_uri",
+                    "child grants require an exact HTTPS callback URL",
+                )
+            })?;
         let state = required_query(url, "state")?;
         if state.is_empty() || state.len() > MAX_STATE_LENGTH {
             return Err(invalid_query_input(
@@ -71,6 +94,7 @@ impl ChildGrantRequest {
         }
         Ok(Self::new(
             parse_capabilities(url)?,
+            client_id,
             callback,
             parse_client_pk(url)?,
             parse_optional_channel_key(url, "epk")?
@@ -79,14 +103,32 @@ impl ChildGrantRequest {
         ))
     }
 
+    pub(crate) fn authorization_url(&self, parent_app_url: &Url) -> Url {
+        let mut url = parent_app_url.clone();
+        url.query_pairs_mut()
+            .append_pair("cid", self.client_id().as_str())
+            .append_pair("redirect_uri", self.callback().as_str())
+            .append_pair("caps", &self.capabilities().to_string())
+            .append_pair("cpk", &self.client_pk().z32())
+            .append_pair("epk", &URL_SAFE_NO_PAD.encode(self.ephemeral_public_key()))
+            .append_pair("state", self.state());
+        url
+    }
+
     /// Capabilities requested by the app.
     pub const fn capabilities(&self) -> &Capabilities {
         &self.capabilities
     }
 
-    /// The app's exact callback URL, which becomes the child's `client_id`.
+    /// The app identifier that the parent signs into the child grant.
     #[must_use]
-    pub const fn callback(&self) -> &ClientId {
+    pub const fn client_id(&self) -> &ClientId {
+        &self.client_id
+    }
+
+    /// The app's exact HTTPS return URL.
+    #[must_use]
+    pub const fn callback(&self) -> &Url {
         &self.callback
     }
 
@@ -117,17 +159,15 @@ impl ChildGrantRequest {
 
     /// Build the callback URL that tells the app no child grant was issued.
     ///
-    /// The URL points at the callback the request named. Redirect to it only
-    /// after you've found [`Self::callback`] in your app catalog, or the holder
-    /// becomes an open redirect. For an unknown callback, show an error instead.
+    /// Use [`Self::parse`] to verify the destination against the catalog
+    /// before sending a denial or cancellation.
     #[must_use]
     pub fn declined_url(&self, reason: RedirectDenial) -> Url {
         self.callback_url("error", reason.as_str())
     }
 
     fn callback_url(&self, key: &str, value: &str) -> Url {
-        let mut url =
-            Url::parse(self.callback.as_str()).expect("invariant: the callback was validated");
+        let mut url = self.callback.clone();
         let fragment = form_urlencoded::Serializer::new(String::new())
             .append_pair(key, value)
             .append_pair("state", &self.state)
@@ -148,7 +188,8 @@ mod tests {
     fn request() -> ChildGrantRequest {
         ChildGrantRequest::new(
             "/pub/chat/:rwe".parse().unwrap(),
-            ClientId::new(CALLBACK).unwrap(),
+            ClientId::new("chat").unwrap(),
+            Url::parse(CALLBACK).unwrap(),
             Keypair::random().public_key(),
             [7; 32],
             "state-1".into(),
@@ -156,45 +197,37 @@ mod tests {
     }
 
     fn request_url(request: &ChildGrantRequest) -> Url {
-        let mut url = Url::parse("https://accounts.example/authorize?tenant=a").unwrap();
-        url.query_pairs_mut()
-            .append_pair("cid", request.callback().as_str())
-            .append_pair("caps", &request.capabilities().to_string())
-            .append_pair("cpk", &request.client_pk().z32())
-            .append_pair(
-                "epk",
-                &URL_SAFE_NO_PAD.encode(request.ephemeral_public_key()),
-            )
-            .append_pair("state", request.state());
-        url
+        request.authorization_url(&Url::parse("https://parent.example/authorize").unwrap())
     }
 
     #[test]
-    fn reads_every_field_from_the_url() {
+    fn accepts_only_the_registered_app_and_callback() {
         let request = request();
+        let url = request_url(&request);
         assert_eq!(
-            ChildGrantRequest::parse(&request_url(&request)).unwrap(),
+            ChildGrantRequest::parse(&url, "chat", CALLBACK).unwrap(),
             request
         );
+        ChildGrantRequest::parse(&url, "shop", CALLBACK).unwrap_err();
+        ChildGrantRequest::parse(&url, "chat", "https://chat.example/other").unwrap_err();
     }
 
     #[test]
-    fn rejects_inexact_callbacks_and_invalid_state() {
-        let replace = |from: &str, to: &str| {
-            let url = request_url(&request());
-            Url::parse(&url.as_str().replace(from, to)).unwrap()
-        };
-        for url in [
-            replace("https%3A%2F%2Fchat", "http%3A%2F%2Fchat"),
-            replace("https%3A%2F%2Fchat", "https%3A%2F%2FCHAT"),
-            replace("state=state-1", "state="),
-            replace("state=state-1", &format!("state={}", "s".repeat(129))),
-            replace(
-                "state=state-1",
-                "state=state-1&cid=https%3A%2F%2Fevil.example%2Fcb",
-            ),
+    fn rejects_malformed_or_ambiguous_requests() {
+        let url = request_url(&request());
+        for (from, to) in [
+            ("https%3A", "http%3A"),
+            ("chat.example", "CHAT.example"),
+            ("chat.example", "user%40chat.example"),
+            ("callback&", "callback%23section&"),
+            ("redirect_uri=", "missing="),
+            ("redirect_uri=", "redirect_uri=extra&redirect_uri="),
+            ("cid=chat", "cid=chat&cid=shop"),
+            ("state=state-1", "state="),
+            ("state=state-1", &format!("state={}", "s".repeat(129))),
         ] {
-            assert!(ChildGrantRequest::parse(&url).is_err(), "{url}");
+            let invalid = Url::parse(&url.as_str().replace(from, to)).unwrap();
+            ChildGrantRequest::from_url(&invalid).unwrap_err();
         }
     }
 

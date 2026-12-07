@@ -59,7 +59,7 @@ request's client identity, relay channel, and approval format stay the same.
 ## Receive keys through a parent grant
 
 First-party apps can get keys without a separate Ring approval. The user approves
-`e` once for a parent grant holder such as Pubky Accounts. The holder then gives
+`e` once for a parent app such as Pubky Suite. The parent app then gives
 each app keys for exactly the app's `e` scopes, along with its child grant.
 
 These keys are the same ones the signer would derive for those scopes. An app

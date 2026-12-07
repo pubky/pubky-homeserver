@@ -54,7 +54,14 @@ pub(crate) async fn read_json_body<T: serde::de::DeserializeOwned>(
     label: &str,
 ) -> Result<T> {
     let body = read_response_body(response, max_bytes, label).await?;
-    serde_json::from_slice(&body).map_err(|e| {
+    decode_json_body(&body, label)
+}
+
+pub(crate) fn decode_json_body<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    label: &str,
+) -> Result<T> {
+    serde_json::from_slice(body).map_err(|e| {
         RequestError::DecodeJson {
             message: format!("decoding {label}: {e}"),
         }
