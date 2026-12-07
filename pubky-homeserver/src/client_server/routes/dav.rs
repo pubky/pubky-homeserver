@@ -23,6 +23,8 @@
 //!
 //! Reads are gated on the database as `/storage` reads are: a path with no
 //! entry recorded at or beneath it is `404`, whatever the blob store holds.
+//! The one exception is a user's `/pub/` itself, which always exists so that
+//! a user with no public files yet can mount it, as an empty folder.
 //!
 //! dav-server is then asked for the path that was checked, not for the URL as
 //! it was sent, so it never reads the request's path a second way.
@@ -81,7 +83,9 @@ async fn dav_handler(
     // dav-server reads the blob store, which can hold what the database no
     // longer records: a blob whose delete committed but whose removal failed.
     // `/storage` serves only recorded entries, so a read here does the same.
-    let is_recorded = in_public_folder && state.context.file_service.exists(&target).await?;
+    let is_recorded = in_public_folder
+        && (state.context.file_service.exists(&target).await?
+            || is_public_folder_of_a_user(&state, &target).await?);
     if is_recorded {
         serve(&state, &target, req).await
     } else if is_probe {
@@ -92,6 +96,20 @@ async fn dav_handler(
         serve(&state, &drive_root, req).await
     } else {
         Err(HttpError::not_found())
+    }
+}
+
+/// Whether `target` is the public folder itself, on the drive of a user this
+/// homeserver has. That folder always exists, so a user with no public files
+/// yet can still mount it; the operator serves it as an empty folder.
+async fn is_public_folder_of_a_user(state: &AppState, target: &EntryPath) -> HttpResult<bool> {
+    if target.path().as_str() != PUBLIC_ROOT {
+        return Ok(false);
+    }
+    match state.context.user_service.get(target.pubkey()).await {
+        Ok(_) => Ok(true),
+        Err(sqlx::Error::RowNotFound) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -208,6 +226,73 @@ mod tests {
             .get(&share.storage("/pub/gone/file.txt"))
             .await
             .assert_status(StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_user_with_no_public_files_can_mount_an_empty_folder() {
+        // Storage has no `pub/` until the first file is written. The share
+        // answers for it anyway, which also shows the handler serves from
+        // the confined operator: no other operator has this folder.
+        let share = Share::new().await;
+
+        for path in ["/pub/", "/pub"] {
+            let response = propfind(&share.server, &share.dav(path)).await;
+            response.assert_status(StatusCode::MULTI_STATUS);
+            let listing = response.text();
+            assert_eq!(listing.matches("<D:response>").count(), 1, "{listing}");
+            assert!(listing.contains("<D:collection"), "{listing}");
+        }
+        // Only the folder itself: nothing beneath it is made up.
+        propfind(&share.server, &share.dav("/pub/docs/"))
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+
+        // A key this homeserver has no user for has no folder to mount, and
+        // a probe of it is answered as for any path that holds nothing.
+        let stranger = Keypair::random().public_key().z32();
+        let strangers_folder = format!("/dav/{stranger}/pub/");
+        propfind(&share.server, &strangers_folder)
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        let probe = |path: String| share.server.method(Method::OPTIONS, &path);
+        assert_eq!(
+            probe(strangers_folder).await.header("allow"),
+            probe(share.dav("/pub/nothing-here")).await.header("allow"),
+        );
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_read_is_answered_the_same_whatever_credentials_it_carries() {
+        // The share runs behind the REST routes' authentication layer, and
+        // has no use for what it finds: a session neither helps nor hinders.
+        let share = Share::new().await;
+        share.put("dav.txt", b"hello").await;
+        let path = share.dav("/pub/dav.txt");
+
+        for (name, value) in [
+            (header::COOKIE, share.cookie.clone()),
+            (
+                header::COOKIE,
+                format!("{}=not-a-session", share.public_key),
+            ),
+            (header::AUTHORIZATION, "Bearer not-a-token".to_string()),
+            (header::AUTHORIZATION, "Basic YWRtaW46YWRtaW4=".to_string()),
+        ] {
+            let response = share
+                .server
+                .get(&path)
+                .add_header(name.clone(), value)
+                .await;
+            response.assert_status_ok();
+            response.assert_text("hello");
+            response.assert_header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+            assert!(
+                response.maybe_header(header::SET_COOKIE).is_none(),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -412,16 +497,18 @@ mod tests {
         // `CorsLayer` answers every OPTIONS request itself, so a `/dav` route
         // sitting under it returns a bare 200. Clients read the `DAV:` header
         // off this response to decide whether the share is mountable at all —
-        // without it, nothing mounts. Nothing exists at this path yet, and
-        // dav-server's answer for an unmapped path would offer MKCOL, PUT and
-        // LOCK unless told the share is read-only.
+        // without it, nothing mounts. dav-server's own answer would offer
+        // MKCOL, PUT and LOCK unless told the share is read-only.
         let response = share
             .server
             .method(Method::OPTIONS, &share.dav("/pub/"))
             .await;
         response.assert_status_ok();
         response.assert_header("dav", "1");
-        response.assert_header("allow", "OPTIONS");
+        let allow = response.header("allow");
+        let mut allow: Vec<&str> = allow.to_str().unwrap().split(',').map(str::trim).collect();
+        allow.sort_unstable();
+        assert_eq!(allow, ["OPTIONS", "PROPFIND"]);
 
         // The REST routes still need their CORS preflight answered.
         share
@@ -548,14 +635,14 @@ mod tests {
             statuses.push(propfind(&share.server, &path).await.status_code());
         }
 
-        assert_eq!(statuses[0], StatusCode::NOT_FOUND);
+        assert_eq!(statuses[0], StatusCode::MULTI_STATUS);
         assert!(
             statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
             "no listing was refused: {statuses:?}"
         );
         propfind_from(&share.server, &path, "203.0.113.10")
             .await
-            .assert_status(StatusCode::NOT_FOUND);
+            .assert_status(StatusCode::MULTI_STATUS);
     }
 
     #[tokio::test]
@@ -579,12 +666,11 @@ mod tests {
         .await;
         let path = share.dav("/pub/");
 
-        // Nothing exists at the path, so a served request is a 404. What
-        // matters is that the second one from the same client is refused,
-        // and one from a different client is not.
+        // The second request from the same client is refused, and one from
+        // a different client is not.
         propfind(&share.server, &path)
             .await
-            .assert_status(StatusCode::NOT_FOUND);
+            .assert_status(StatusCode::MULTI_STATUS);
         // The folder named without its slash is the same folder, not a way
         // around the limit.
         for path in [path.as_str(), path.trim_end_matches('/')] {
@@ -594,7 +680,7 @@ mod tests {
         }
         propfind_from(&share.server, &path, "203.0.113.10")
             .await
-            .assert_status(StatusCode::NOT_FOUND);
+            .assert_status(StatusCode::MULTI_STATUS);
     }
 
     #[tokio::test]

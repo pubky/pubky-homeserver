@@ -30,10 +30,8 @@
 //! # Why `dav-server` with the stock `OpendalFs`
 //!
 //! Storage policy lives in the OpenDAL layer stack, so the stock adapter
-//! inherits it and the admin operator is covered by the same code. What
-//! `OpendalFs` cannot express (ETags when the backend reports none, a cap on
-//! directory listings, free-space display) fits a thin `DavFileSystem` wrapper
-//! around it. Whether writes stay on `dav-server` at all is open; see
+//! inherits it and the admin operator is covered by the same code. Whether
+//! writes stay on `dav-server` at all is open; see
 //! <https://github.com/pubky/pubky-homeserver/issues/656>.
 use axum::{
     body::{self, Body},
