@@ -243,6 +243,20 @@ mod tests {
             assert_eq!(listing.matches("<D:response>").count(), 1, "{listing}");
             assert!(listing.contains("<D:collection"), "{listing}");
         }
+        // A file manager names the properties it wants. The folder has no
+        // modification time to report, and is listed all the same.
+        let body = r#"<?xml version="1.0" encoding="utf-8"?>
+            <D:propfind xmlns:D="DAV:">
+              <D:prop><D:resourcetype/><D:getlastmodified/><D:getcontentlength/></D:prop>
+            </D:propfind>"#;
+        let response = propfind(&share.server, &share.dav("/pub/"))
+            .bytes(body.into())
+            .await;
+        response.assert_status(StatusCode::MULTI_STATUS);
+        let listing = response.text();
+        assert_eq!(listing.matches("<D:response>").count(), 1, "{listing}");
+        assert!(listing.contains("<D:collection"), "{listing}");
+
         // Only the folder itself: nothing beneath it is made up.
         propfind(&share.server, &share.dav("/pub/docs/"))
             .await
