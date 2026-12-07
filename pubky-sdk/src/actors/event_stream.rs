@@ -1031,7 +1031,7 @@ mod tests {
 
         // for_homeserver initializes with homeserver and no users
         let builder = EventStreamBuilder::for_homeserver(client.clone(), &keys[0]);
-        assert!(builder.users.is_empty());
+        assert_eq!(builder.users, []);
         assert_eq!(builder.homeserver.as_ref(), Some(&keys[0]));
 
         // add_users adds multiple users with cursors
@@ -1092,7 +1092,7 @@ mod tests {
 
         // No path by default.
         let builder = EventStreamBuilder::for_user(client.clone(), &keys[0], None);
-        assert!(builder.paths.is_empty());
+        assert_eq!(builder.paths, Vec::<String>::new());
 
         // Each `.path()` call appends, preserving order (union of scopes).
         let builder = builder.path("/pub/").path("/priv/app/").path("/priv/file");
@@ -1352,7 +1352,7 @@ mod tests {
             .add_users(empty)
             .unwrap();
 
-        assert!(builder.users.is_empty());
+        assert_eq!(builder.users, []);
         assert_eq!(builder.homeserver.as_ref(), Some(homeserver));
 
         // But subscribe should fail

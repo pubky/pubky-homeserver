@@ -778,21 +778,21 @@ mod test {
             builder.add_root_certificates_pem(b"no certificates"),
             Err(BuildError::EmptyRootCertificates)
         ));
-        assert!(builder.native_http.extra_trust_anchors.is_empty());
+        assert_eq!(builder.native_http.extra_trust_anchors, []);
         assert!(matches!(
             builder.add_root_certificates_pem(
                 b"-----BEGIN CERTIFICATE-----\ninvalid!\n-----END CERTIFICATE-----\n"
             ),
             Err(BuildError::RootCertificatePem(_))
         ));
-        assert!(builder.native_http.extra_trust_anchors.is_empty());
+        assert_eq!(builder.native_http.extra_trust_anchors, []);
         assert!(matches!(
             builder.add_root_certificates_pem(
                 b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"
             ),
             Err(BuildError::RootCertificate(_))
         ));
-        assert!(builder.native_http.extra_trust_anchors.is_empty());
+        assert_eq!(builder.native_http.extra_trust_anchors, []);
         builder.add_root_certificates_pem(TEST_CA).unwrap();
         assert_eq!(builder.native_http.extra_trust_anchors.len(), 1);
     }

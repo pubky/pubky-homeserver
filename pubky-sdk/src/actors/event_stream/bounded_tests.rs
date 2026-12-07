@@ -203,12 +203,7 @@ async fn transport_error_terminates_and_eof_discards_partial_event() {
             b"data: x\r\n",
             b"data: \xe2",
         ] {
-            assert!(
-                collect(vec![body.to_vec()], limit)
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
+            assert_eq!(collect(vec![body.to_vec()], limit).await.unwrap(), []);
         }
     }
 }

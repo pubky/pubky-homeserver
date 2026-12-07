@@ -176,7 +176,7 @@ mod tests {
                 assert_eq!(verified.grant_claims().cnf, key.public_key());
             }
         }
-        assert!(credential.current_bearer().await.is_empty());
+        assert_eq!(credential.current_bearer().await, "");
     }
 
     #[tokio::test]
