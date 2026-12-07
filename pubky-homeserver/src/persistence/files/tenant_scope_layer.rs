@@ -1,9 +1,9 @@
 //! Confines an operator to a single user's public folder.
 //!
-//! The WebDAV endpoint points a `DavHandler` at the whole storage root and
-//! relies on an HTTP-level check to keep a request inside `/pub/`. That check
-//! is tested and holds, but it is one function: a future change to path
-//! normalisation would turn a bug there into a private-data leak.
+//! The public WebDAV share checks in its handler that a request stays inside
+//! `/pub/`. That check is tested and holds, but it is one function: a future
+//! change to path normalisation would turn a bug there into a private-data
+//! leak.
 //!
 //! This layer is the second line. Applied per request with the drive's key, it
 //! refuses any object key outside `{user_z32}/pub/` at the storage boundary, so
@@ -15,10 +15,14 @@
 //! [`WritePathLayer`](super::write_path_layer::WritePathLayer), which guards
 //! mutations only. Reads outside the public folder are exactly what this exists
 //! to stop.
+//!
+//! The public folder itself always exists through this layer, as an empty
+//! folder when storage holds nothing in it yet: a backend has no folder until
+//! the first file is written, and a client must still be able to mount it.
 use std::sync::Arc;
 
 use opendal::raw::*;
-use opendal::{Capability, OperationContext, Result};
+use opendal::{Capability, ErrorKind, MetadataBuilder, OperationContext, Result};
 use pubky_common::crypto::PublicKey;
 
 use crate::constants::PUBLIC_ROOT;
@@ -71,6 +75,14 @@ fn is_in_scope(prefix: &str, path: &str) -> bool {
     !has_dot_segment && (path.starts_with(prefix) || path == prefix.trim_end_matches('/'))
 }
 
+impl TenantScopeService {
+    /// Whether `path` names the scoped folder, with or without its slash.
+    fn is_folder_itself(&self, path: &str) -> bool {
+        let folder = self.prefix.trim_end_matches('/');
+        path.trim_matches('/') == folder
+    }
+}
+
 fn check(prefix: &str, path: &str) -> Result<()> {
     if is_in_scope(prefix, path) {
         return Ok(());
@@ -109,7 +121,12 @@ impl Service for TenantScopeService {
 
     async fn stat(&self, ctx: &OperationContext, path: &str, args: OpStat) -> Result<RpStat> {
         check(&self.prefix, path)?;
-        self.inner.stat(ctx, path, args).await
+        match self.inner.stat(ctx, path, args).await {
+            Err(error) if error.kind() == ErrorKind::NotFound && self.is_folder_itself(path) => {
+                Ok(RpStat::new(MetadataBuilder::dir().build()))
+            }
+            result => result,
+        }
     }
 
     fn read(&self, ctx: &OperationContext, path: &str, args: OpRead) -> Result<Self::Reader> {
@@ -193,7 +210,7 @@ impl<D: oio::Delete> oio::Delete for TenantScopeDeleter<D> {
 mod tests {
     use super::*;
     use crate::persistence::files::test_support::get_fs_operator;
-    use opendal::{ErrorKind, Operator};
+    use opendal::Operator;
     use pubky_common::crypto::Keypair;
 
     fn prefix_for(owner: &str) -> String {
@@ -346,6 +363,28 @@ mod tests {
             .map(|entry| entry.name().to_string())
             .collect();
         assert!(listed.contains(&"a.txt".to_string()), "{listed:?}");
+    }
+
+    #[tokio::test]
+    async fn the_public_folder_exists_before_anything_is_written_to_it() {
+        // A new user's folder is nowhere in storage, and it must still mount
+        // as an empty folder. Nothing beneath it is made up.
+        let (unscoped, _dir) = get_fs_operator();
+        let owner_key = Keypair::random().public_key();
+        let owner = owner_key.z32();
+        let scoped = unscoped.clone().layer(TenantScopeLayer::public(&owner_key));
+
+        for folder in [format!("{owner}/pub/"), format!("{owner}/pub")] {
+            assert!(scoped.stat(&folder).await.unwrap().is_dir(), "{folder}");
+        }
+        assert!(scoped
+            .list(&format!("{owner}/pub/"))
+            .await
+            .unwrap()
+            .is_empty());
+        let missing = scoped.stat(&format!("{owner}/pub/docs/")).await;
+        assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(unscoped.stat(&format!("{owner}/pub/")).await.is_err());
     }
 
     #[tokio::test]

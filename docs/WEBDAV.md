@@ -25,6 +25,8 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
   returns `400`.
 - Only what `/storage` serves. A file or folder the homeserver has no record
   of returns `404`, even if a leftover copy remains in the storage backend.
+- A user's `/pub/` always exists. With no public files yet, it mounts as an
+  empty folder. For a key the homeserver has no user for, it returns `404`.
 - The share ignores sessions. A signed-in owner sees the same files as everyone
   else.
 
@@ -58,6 +60,9 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
 - The content type is guessed from the file name's extension, not the one
   stored at upload. A file without an extension is served as
   `application/octet-stream`.
+- `ETag` and `Last-Modified` come from the storage backend, not from the
+  homeserver's record of the file. Don't reuse a validator from one route in a
+  conditional request on the other.
 - Range requests work on `/dav`, one range at a time.
 - `/dav` never lists a folder in response to `GET`.
 
