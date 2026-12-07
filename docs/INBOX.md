@@ -11,7 +11,8 @@ This guide is for application developers who send and receive pings. For exact
 request and response formats, see the `Inbox` routes in
 [`openapi-client.yml`](../pubky-homeserver/openapi-client.yml). For how the
 limits protect recipients and the homeserver, see
-[inbox-spam-resistance.md](inbox-spam-resistance.md).
+[inbox-spam-resistance.md](inbox-spam-resistance.md). For a runnable example
+web app, see [pubky-inbox-demo](https://github.com/pubky/pubky-inbox-demo).
 
 A homeserver advertises the inbox as `inbox` in `GET /info`. Operators can
 turn it off with `[inbox] enabled = false`. A homeserver without the inbox has
