@@ -253,9 +253,8 @@ impl SessionStorage {
         }
         let mut retried = false;
         loop {
-            let (request, limit, lease) = self.0.prepare_blob_put(path).await?;
+            let (request, limit) = self.0.prepare_blob_put(path).await?;
             let response = super::utils::send_blob_put(&request, body, if_header).await?;
-            drop(lease);
             if !retried && response.status() == 401 && self.0.retry_blob_put(&request).await? {
                 retried = true;
                 continue;
