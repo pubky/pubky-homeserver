@@ -152,6 +152,7 @@ impl GrantCredential {
         if response.status() == StatusCode::UNAUTHORIZED
             && let Some(retry) = retry
         {
+            drop(response.bytes_stream());
             self.refresh_shared(client, coordinator, Some(&bearer))
                 .await?;
             let bearer = self.shared_bearer_for_request(client, coordinator).await?;

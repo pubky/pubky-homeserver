@@ -1784,7 +1784,10 @@ mod tests {
         stream.write_all(rejection).await.unwrap();
         stream.shutdown().await.unwrap();
 
-        let (mut stream, _) = listener.accept().await.unwrap();
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("expected a replayed request without an exchange")
+            .unwrap();
         let head = read_request_head(&mut stream).await.unwrap();
         assert!(head.contains("authorization: bearer other-tab-bearer\r\n"));
         let accepted = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
