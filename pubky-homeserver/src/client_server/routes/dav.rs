@@ -24,6 +24,9 @@
 //! Reads are gated on the database as `/storage` reads are: a path with no
 //! entry recorded at or beneath it is `404`, whatever the blob store holds.
 //!
+//! dav-server is then asked for the path that was checked, not for the URL as
+//! it was sent, so it never reads the request's path a second way.
+//!
 //! The confinement to `/pub/` is enforced twice: the handler refuses any
 //! resolved path outside the public folder, and the operator the endpoint is
 //! built on is scoped to that folder at the storage boundary, so a mistake in
@@ -41,7 +44,7 @@ use crate::constants::PUBLIC_ROOT;
 use crate::shared::{
     webdav::{
         endpoint::{self as dav_endpoint, DavAccess, DavEndpoint},
-        EntryPath,
+        EntryPath, StoragePath,
     },
     HttpError, HttpResult,
 };
@@ -59,24 +62,44 @@ async fn dav_handler(
     target: EntryPath,
     req: Request<Body>,
 ) -> HttpResult<Response> {
-    // `OPTIONS` is a capability probe that touches nothing, so it is answered
-    // anywhere a drive is named: a client may well send it above the folder it
-    // is about to mount.
-    if req.method() != Method::OPTIONS {
-        if !target.path().as_str().starts_with(PUBLIC_ROOT) {
-            // Not 403: a refusal would confirm there is something there to
-            // refuse.
-            return Err(HttpError::not_found());
-        }
-
-        // dav-server reads the blob store, which can hold what the database
-        // no longer records: a blob whose delete committed but whose removal
-        // failed. `/storage` serves only recorded entries, so a read here
-        // does the same.
-        if ACCESS.allows(req.method()) && !state.context.file_service.exists(&target).await? {
-            return Err(HttpError::not_found());
-        }
+    // `OPTIONS` is a capability probe, so it is answered anywhere a drive is
+    // named: a client may well send it above the folder it is about to mount.
+    let is_probe = req.method() == Method::OPTIONS;
+    let in_public_folder = target.path().as_str().starts_with(PUBLIC_ROOT);
+    if !in_public_folder && !is_probe {
+        // Not 403: a refusal would confirm there is something there to
+        // refuse.
+        return Err(HttpError::not_found());
     }
+
+    // A verb the share refuses reads nothing. dav-server answers it `405`,
+    // which is what tells a file manager the share is read-only.
+    if !ACCESS.allows(req.method()) {
+        return serve(&state, &target, req).await;
+    }
+
+    // dav-server reads the blob store, which can hold what the database no
+    // longer records: a blob whose delete committed but whose removal failed.
+    // `/storage` serves only recorded entries, so a read here does the same.
+    let is_recorded = in_public_folder && state.context.file_service.exists(&target).await?;
+    if is_recorded {
+        serve(&state, &target, req).await
+    } else if is_probe {
+        // A probe of a path with nothing recorded is asked of the drive root
+        // instead. The operator refuses that, so every such probe gets the
+        // one answer, whatever the blob store holds at the path.
+        let drive_root = EntryPath::new(target.pubkey().clone(), StoragePath::root());
+        serve(&state, &drive_root, req).await
+    } else {
+        Err(HttpError::not_found())
+    }
+}
+
+/// Hand `req` to dav-server as a request for `path`, whatever URL it came
+/// with, over an operator confined to the public folder of `path`'s drive.
+async fn serve(state: &AppState, path: &EntryPath, mut req: Request<Body>) -> HttpResult<Response> {
+    *req.uri_mut() = dav_endpoint::uri_of(path.as_str())
+        .map_err(|_| HttpError::bad_request("Invalid storage path"))?;
 
     // Built per request rather than shared, because the confinement is the
     // point: the operator is scoped to this drive's public folder.
@@ -84,7 +107,7 @@ async fn dav_handler(
         .context
         .file_service
         .opendal
-        .public_folder_operator(target.pubkey());
+        .public_folder_operator(path.pubkey());
     Ok(DavEndpoint::new(operator, ACCESS).handle(req).await)
 }
 
@@ -159,6 +182,10 @@ mod tests {
             .await
             .expect("the blob is still in storage");
 
+        let nothing_here = share
+            .server
+            .method(Method::OPTIONS, &share.dav("/pub/nothing-here"))
+            .await;
         for path in ["/pub/gone/file.txt", "/pub/gone/", "/pub/gone"] {
             share
                 .server
@@ -168,6 +195,13 @@ mod tests {
             propfind(&share.server, &share.dav(path))
                 .await
                 .assert_status(StatusCode::NOT_FOUND);
+            // A probe does not confirm the blob either.
+            let probe = share.server.method(Method::OPTIONS, &share.dav(path)).await;
+            assert_eq!(
+                probe.header("allow"),
+                nothing_here.header("allow"),
+                "{path}"
+            );
         }
         share
             .server
