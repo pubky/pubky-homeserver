@@ -35,7 +35,7 @@ use self::{
     extract::{client_ip_of, ApiJson, ApiQuery},
 };
 use super::{
-    limits::{ACK_BODY_MAX_BYTES, FETCH_LIMIT_MAX, SEND_BODY_MAX_BYTES},
+    limits::{ACK_BATCH_MAX_ENTRIES, ACK_BODY_MAX_BYTES, FETCH_LIMIT_MAX, SEND_BODY_MAX_BYTES},
     send_rate::AdmittedSend,
     types::{
         parse_public_key, parse_revision, Acknowledgment, FetchQuery, InboxPath, PendingPing,
@@ -241,7 +241,7 @@ fn pending_ping_response(ping: PendingPing) -> wire::PendingPing {
         received_at: format_timestamp(ping.received_at),
         expires_at: format_timestamp(ping.expires_at),
         payload: ping.payload,
-        cursor: PingCursor::of(ping.received_at).to_string(),
+        cursor: PingCursor::of(ping.received_at, ping.row_id).to_string(),
     }
 }
 
@@ -258,7 +258,7 @@ async fn fetch_pings(
 ) -> Result<Json<wire::PendingPings>, ApiError> {
     let (query, wait) = parameters.into_query_and_wait()?;
 
-    let pending = routes
+    let fetched = routes
         .inbox
         .fetch_pings(
             &session.user_key,
@@ -270,20 +270,26 @@ async fn fetch_pings(
         )
         .await?;
 
-    // The session can be signed out or its grant revoked while the fetch
-    // waits. Such a session gets no pings.
-    routes
-        .auth
-        .grant_auth_service
-        .validate_active_grant_session(&session)
-        .await
-        .map_err(|error| match error {
-            AuthServiceError::Internal(error) => ApiError::from(error),
-            _ => ApiError::unauthenticated(),
-        })?;
+    if fetched.waited {
+        // The session can be signed out or its grant revoked while the fetch
+        // waits. Such a session gets no pings.
+        routes
+            .auth
+            .grant_auth_service
+            .validate_active_grant_session(&session)
+            .await
+            .map_err(|error| match error {
+                AuthServiceError::Internal(error) => ApiError::from(error),
+                _ => ApiError::unauthenticated(),
+            })?;
+    }
 
     Ok(Json(wire::PendingPings {
-        pings: pending.into_iter().map(pending_ping_response).collect(),
+        pings: fetched
+            .pings
+            .into_iter()
+            .map(pending_ping_response)
+            .collect(),
     }))
 }
 
@@ -298,6 +304,9 @@ async fn acknowledge_pings(
     RecipientSession(session): RecipientSession,
     ApiJson(request): ApiJson<wire::AcknowledgeRequest<Value>>,
 ) -> Result<StatusCode, ApiError> {
+    if !(1..=ACK_BATCH_MAX_ENTRIES).contains(&request.pings.len()) {
+        return Err(ApiError::invalid_request());
+    }
     let acknowledgments = request
         .pings
         .iter()

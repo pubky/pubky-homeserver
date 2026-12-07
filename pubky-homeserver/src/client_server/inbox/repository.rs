@@ -255,20 +255,21 @@ pub(crate) async fn fetch_pending_pings(
     query: &FetchQuery,
 ) -> Result<Vec<PendingPing>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT sender_pubky, path, revision, received_at, expires_at, payload
+        "SELECT row_id, sender_pubky, path, revision, received_at, expires_at, payload
          FROM inbox_pings
          WHERE recipient_pubky = $1 AND expires_at > now()
            AND (path LIKE ANY($2) OR path = ANY($3))
            AND ($4::text IS NULL OR path = $4)
-           AND ($5::timestamptz IS NULL OR received_at > $5)
+           AND ($5::timestamptz IS NULL OR (received_at, row_id) > ($5, $6))
          ORDER BY received_at, row_id
-         LIMIT $6",
+         LIMIT $7",
     )
     .bind(recipient.z32())
     .bind(&scope.directory_patterns)
     .bind(&scope.files)
     .bind(query.inbox.as_ref().map(InboxPath::as_str))
     .bind(query.after.map(PingCursor::received_at))
+    .bind(query.after.map(PingCursor::row_id))
     .bind(i64::from(query.limit))
     .fetch_all(db)
     .await
@@ -576,7 +577,7 @@ mod tests {
         began_first.commit().await.unwrap();
 
         let after_seen = FetchQuery {
-            after: Some(PingCursor::of(seen[0].received_at)),
+            after: Some(PingCursor::of(seen[0].received_at, seen[0].row_id)),
             ..EVERY_PING
         };
         let newer = fetch_pending_pings(&db, &recipient, &everything, &after_seen)
@@ -584,6 +585,48 @@ mod tests {
             .unwrap();
         let payloads: Vec<_> = newer.iter().map(|ping| ping.payload.as_deref()).collect();
         assert_eq!(payloads, [Some("committed second")]);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_cursor_does_not_skip_a_ping_with_the_same_receive_time() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let recipient = random_identity();
+        store_ping_from(&db, &recipient, "203.0.113.7").await;
+        store_ping_from(&db, &recipient, "203.0.113.8").await;
+        sqlx::query("UPDATE inbox_pings SET received_at = '2026-12-02T10:30:00.123456Z'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let everything = PathScope::of(&Capabilities::from(vec![Capability::root()]), Action::Read);
+
+        let first = fetch_pending_pings(
+            &db,
+            &recipient,
+            &everything,
+            &FetchQuery {
+                limit: 1,
+                ..EVERY_PING
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 1);
+
+        let second = fetch_pending_pings(
+            &db,
+            &recipient,
+            &everything,
+            &FetchQuery {
+                after: Some(PingCursor::of(first[0].received_at, first[0].row_id)),
+                limit: 1,
+                ..EVERY_PING
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_ne!(second[0].row_id, first[0].row_id);
     }
 
     #[tokio::test]

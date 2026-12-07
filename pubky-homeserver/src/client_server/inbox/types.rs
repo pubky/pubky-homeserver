@@ -75,49 +75,73 @@ pub(crate) fn parse_revision(value: &str) -> Option<Uuid> {
     (revision.to_string() == value).then_some(revision)
 }
 
-/// A position in a recipient's receive order: the time a ping was received.
-/// A fetch can ask for the pings after one.
+/// A position in a recipient's receive order: the time a ping was received
+/// and its row id. A fetch can ask for the pings after one.
 ///
 /// On the wire it's an opaque string, so clients only pass it back. It's the
 /// receive time in microseconds since the Unix epoch, the precision
-/// PostgreSQL stores, so it round-trips exactly.
+/// PostgreSQL stores, followed by `:row_id`, so it round-trips exactly and
+/// stays lossless even if two pings ever share the same microsecond.
 ///
-/// The receive time alone identifies the position, because a recipient's
-/// pings get strictly increasing receive times as long as the database clock
-/// doesn't step backwards; see
+/// A recipient's pings get increasing receive times as long as the database
+/// clock doesn't step backwards; see
 /// [`create_or_replace_ping`](super::repository::create_or_replace_ping). A
 /// ping that such a step puts behind a cursor is still pending, and a fetch
 /// without a cursor returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PingCursor(OffsetDateTime);
+pub(crate) struct PingCursor {
+    received_at: OffsetDateTime,
+    row_id: i64,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid ping cursor")]
 pub(crate) struct InvalidPingCursor;
 
 impl PingCursor {
-    /// The position of a ping received at `received_at`.
-    pub(crate) const fn of(received_at: OffsetDateTime) -> Self {
-        Self(received_at)
+    /// The position of a ping received at `received_at` with `row_id`.
+    pub(crate) const fn of(received_at: OffsetDateTime, row_id: i64) -> Self {
+        Self {
+            received_at,
+            row_id,
+        }
     }
 
     pub(crate) fn parse(value: &str) -> Result<Self, InvalidPingCursor> {
+        let (microseconds, row_id) = value.split_once(':').ok_or(InvalidPingCursor)?;
         // No ping was received before 1970, and PostgreSQL can't compare with
         // every earlier time this type can hold.
-        let microseconds: u64 = value.parse().map_err(|_| InvalidPingCursor)?;
-        OffsetDateTime::from_unix_timestamp_nanos(i128::from(microseconds) * 1_000)
-            .map(Self)
-            .map_err(|_| InvalidPingCursor)
+        let microseconds: u64 = microseconds.parse().map_err(|_| InvalidPingCursor)?;
+        let row_id: i64 = row_id.parse().map_err(|_| InvalidPingCursor)?;
+        if row_id < 1 {
+            return Err(InvalidPingCursor);
+        }
+        let received_at =
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(microseconds) * 1_000)
+                .map_err(|_| InvalidPingCursor)?;
+        Ok(Self {
+            received_at,
+            row_id,
+        })
     }
 
     pub(crate) const fn received_at(self) -> OffsetDateTime {
-        self.0
+        self.received_at
+    }
+
+    pub(crate) const fn row_id(self) -> i64 {
+        self.row_id
     }
 }
 
 impl std::fmt::Display for PingCursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0.unix_timestamp_nanos() / 1_000)
+        write!(
+            f,
+            "{}:{}",
+            self.received_at.unix_timestamp_nanos() / 1_000,
+            self.row_id
+        )
     }
 }
 
@@ -232,6 +256,7 @@ pub(crate) struct AcceptedPing {
 /// A pending ping as delivered to its recipient.
 #[derive(sqlx::FromRow)]
 pub(crate) struct PendingPing {
+    pub row_id: i64,
     #[sqlx(rename = "sender_pubky")]
     pub sender: String,
     /// The path of the inbox's `.inbox` file.
@@ -323,16 +348,15 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_round_trips_a_receive_time_to_the_microsecond() {
+    fn a_cursor_round_trips_a_receive_time_and_row_id_to_the_microsecond() {
         let received_at = time::macros::datetime!(2026-12-02 10:30:00.123_456 UTC);
 
-        let cursor = PingCursor::of(received_at).to_string();
+        let cursor = PingCursor::of(received_at, 42).to_string();
 
-        assert_eq!(cursor, "1796207400123456");
-        assert_eq!(
-            PingCursor::parse(&cursor).unwrap().received_at(),
-            received_at
-        );
+        assert_eq!(cursor, "1796207400123456:42");
+        let parsed = PingCursor::parse(&cursor).unwrap();
+        assert_eq!(parsed.received_at(), received_at);
+        assert_eq!(parsed.row_id(), 42);
     }
 
     #[test]
@@ -340,12 +364,16 @@ mod tests {
         for cursor in [
             "",
             "abc",
-            "1.5",
+            "1796207400123456",
+            "1796207400123456:0",
+            "1796207400123456:-1",
+            "1796207400123456:1:2",
+            "1.5:1",
             "2026-12-02T10:30:00Z",
-            "9223372036854775807",
+            "9223372036854775807:1",
             // Before 1970: PostgreSQL can't compare with the earliest of them.
-            "-1",
-            "-210900000000000000",
+            "-1:1",
+            "-210900000000000000:1",
         ] {
             assert!(PingCursor::parse(cursor).is_err(), "{cursor:?}");
         }

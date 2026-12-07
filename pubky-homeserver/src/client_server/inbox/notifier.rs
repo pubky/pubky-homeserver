@@ -134,8 +134,10 @@ impl PingNotifier {
                 Err(error) => {
                     tracing::warn!(%error, "ping listener failed to reconnect");
                     metrics.record_ping_listener_error(ListenerError::ReconnectFailed);
-                    self.wake_all();
-                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    tokio::select! {
+                        () = shutdown.cancelled() => return,
+                        () = tokio::time::sleep(RECONNECT_DELAY) => {}
+                    }
                 }
             }
         }

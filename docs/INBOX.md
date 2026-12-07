@@ -154,7 +154,7 @@ A received ping looks like this:
   inbox: "/pub/example.com/chat/",
   payload: "<the sender's payload>", // null if the ping has none
   revision: "1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b",
-  cursor: "1796207400123456",
+  cursor: "1796207400123456:42",
   receivedAt: "2026-12-02T10:30:00Z",
   expiresAt: "2026-12-09T10:30:00Z",
 }

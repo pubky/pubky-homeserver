@@ -365,9 +365,12 @@ async fn invalid_acknowledgments_are_rejected() {
         changed[field] = value;
         changed
     };
+    let mut oversized_with_bad_path = vec![entry.clone(); 100];
+    oversized_with_bad_path.push(with("path", json!("/pub/test.app/s1/file")));
     let cases = [
         (json!([]), "invalid_request"),
         (json!(vec![entry.clone(); 101]), "invalid_request"),
+        (json!(oversized_with_bad_path), "invalid_request"),
         (json!([with("sender", json!("alice"))]), "invalid_request"),
         (
             json!([with("sender", json!(format!("pk:{}", sender.identity())))]),

@@ -31,6 +31,15 @@ use super::{
     Inbox,
 };
 
+/// Result of [`Inbox::fetch_pings`]: the pending pings and whether the fetch
+/// waited for one.
+pub(super) struct FetchedPings {
+    pub pings: Vec<PendingPing>,
+    /// True if the fetch waited for pings; callers must recheck the recipient's
+    /// session before returning pings from a wait.
+    pub waited: bool,
+}
+
 impl Inbox {
     /// Admits a request to send from `client_ip` by taking a send from that
     /// IP's send rate. Call it before reading the request's body, and pass
@@ -204,7 +213,7 @@ impl Inbox {
         query: &FetchQuery,
         wait: Duration,
         shutdown: &CancellationToken,
-    ) -> Result<Vec<PendingPing>, FetchError> {
+    ) -> Result<FetchedPings, FetchError> {
         let limit_is_valid = (1..=FETCH_LIMIT_MAX).contains(&query.limit);
         if !limit_is_valid || wait > Duration::from_secs(MAX_WAIT_SECONDS.into()) {
             return Err(FetchError::InvalidQuery);
@@ -217,9 +226,9 @@ impl Inbox {
         let scope = PathScope::of(capabilities, Action::Read);
 
         let deadline = Instant::now() + wait;
-        // Subscribe before the first fetch, so a ping committed between the
-        // fetch and the wait still wakes this request.
-        let subscription = self.notifier.subscribe(recipient);
+        // Subscribe before the first fetch when waiting is allowed, so a ping
+        // committed between the fetch and the wait still wakes this request.
+        let subscription = (!wait.is_zero()).then(|| self.notifier.subscribe(recipient));
         // Registered only once the fetch actually waits, so fetches that
         // return at once never end another poll.
         let mut long_poll: Option<LongPoll> = None;
@@ -233,7 +242,10 @@ impl Inbox {
                 || shutdown.is_cancelled()
                 || long_poll.as_ref().is_some_and(LongPoll::is_ended);
             if !pending.is_empty() || wait_is_over {
-                return Ok(pending);
+                return Ok(FetchedPings {
+                    pings: pending,
+                    waited: long_poll.is_some(),
+                });
             }
 
             if long_poll.is_none() {
@@ -244,6 +256,9 @@ impl Inbox {
                 long_poll = Some(started);
             }
             let long_poll = long_poll.as_ref().expect("the poll was registered above");
+            let subscription = subscription
+                .as_ref()
+                .expect("a waiting fetch always subscribed before the first check");
             let next_recheck = deadline.min(Instant::now() + RECHECK_INTERVAL);
             tokio::select! {
                 () = subscription.notified() => {}
@@ -280,7 +295,9 @@ impl Inbox {
             .iter()
             .filter(|ack| capabilities.permits(ack.inbox.as_storage_path(), Action::Write))
             .collect();
-        let removed = {
+        let removed = if permitted.is_empty() {
+            0
+        } else {
             let _query_slot = self.query_slots.acquire().await?;
             repository::delete_acknowledged_pings(&self.db, recipient, &permitted).await?
         };
