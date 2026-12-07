@@ -23,7 +23,7 @@ therefore ties its limits to something the attacker has to pay for: the client
 IP address.
 
 Recipients are different: they must be users of the homeserver, so the
-homeserver's signup policy bounds how many inboxes exist.
+homeserver's signup policy bounds how many recipients exist.
 
 ## Goals
 
@@ -66,7 +66,7 @@ through.
 | --- | --- | --- |
 | 1. Limits per IP | How many of the pings one IP sends can wait at once, in total and in one inbox, and how fast it can send | `send_rate.rs`, `capacity.rs`, `rate_limit.rs` |
 | 2. Limits per identity | What one sender or recipient can hold and do: pending pings, waiting long polls, and sends per minute | `limits.rs`, `capacity.rs`, `long_polls.rs`, `send_rate.rs` |
-| 3. Limits per recipient | How many pings can wait in one inbox | `capacity.rs` |
+| 3. Limits per recipient | How many pings can wait in one inbox, and in all of a recipient's inboxes together | `capacity.rs` |
 | 4. Homeserver-wide backstops | Total storage and memory, when everything else fails | `pending_ping_total.rs`, `rate_limit.rs` |
 | 5. Request size and cost | The work one request can cause, and the connections requests can hold | `limits.rs`, `ping_proof.rs`, `http/extract.rs`, `send_queue.rs`, `query_slots.rs`, the reverse proxy |
 
@@ -181,7 +181,8 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
   limit, such as browser tabs, would end each other in a busy loop.
 - At most 64 waiting long polls per recipient across all their apps and
   devices. Beyond that, a new poll is rejected; it never ends another app's
-  poll.
+  poll. Each waiting poll checks the database every 5 seconds, and again when
+  a ping to the recipient is created or replaced.
 
 ### Inboxes keep apps apart
 
@@ -324,8 +325,9 @@ Otherwise the inbox goes unmeasured. Sends need no account, so if they waited
 in line there, a flood of them could keep recipients from fetching and
 acknowledging.
 
-With the default pool of 10 connections, sends use up to 5 and these queries
-up to 2. The other 3 stay free for file storage and sign-in, however slow the
+The pool has 10 connections. Two listeners outside the inbox each hold one of
+them, for storage events and for grant revocations. Sends use up to 5 and these
+queries up to 2. That leaves 1 for file storage and sign-in, however slow the
 pings table is.
 
 #### The proxy limits requests per network
