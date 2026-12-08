@@ -2,7 +2,7 @@ use super::AppState;
 
 use crate::{
     app_context::{AppContext, AppContextBuildError},
-    shared::reject_allow,
+    shared::{drain_listener, reject_allow},
     ClientIdentityToml,
 };
 use anyhow::Result;
@@ -26,6 +26,7 @@ use pubky_common::auth::grant_session_responses::{
     GRANT_LIST_CURSOR_HEADER, GRANT_LIST_LIMIT_HEADER,
 };
 use std::{net::SocketAddr, sync::Arc};
+use tokio::task::JoinHandle;
 use tower::ServiceBuilder;
 use tower_cookies::CookieManagerLayer;
 use tower_http::cors::CorsLayer;
@@ -85,9 +86,11 @@ pub struct ClientServer {
 
     pub(crate) icann_http_handle: Handle<SocketAddr>,
     pub(crate) icann_http_socket: SocketAddr,
+    icann_http_task: JoinHandle<()>,
 
     pub(crate) pubky_tls_handle: Handle<SocketAddr>,
     pub(crate) pubky_tls_socket: SocketAddr,
+    pubky_tls_task: JoinHandle<()>,
 }
 
 impl ClientServer {
@@ -111,11 +114,11 @@ impl ClientServer {
         let (pubky_router, pubky_identity_acceptor) =
             configure_client_identity(router, &drive.pubky_client_identity, "Pubky TLS")?;
 
-        let (icann_http_handle, icann_http_socket) =
+        let (icann_http_handle, icann_http_socket, icann_http_task) =
             Self::start_icann_http_server(&context, icann_router, icann_identity_acceptor)
                 .await
                 .map_err(ClientServerBuildError::IcannWebServer)?;
-        let (pubky_tls_handle, pubky_tls_socket) =
+        let (pubky_tls_handle, pubky_tls_socket, pubky_tls_task) =
             Self::start_pubky_tls_server(&context, pubky_router, pubky_identity_acceptor)
                 .await
                 .map_err(ClientServerBuildError::PubkyTlsServer)?;
@@ -123,9 +126,11 @@ impl ClientServer {
         Ok(Self {
             context,
             icann_http_handle,
-            pubky_tls_handle,
             icann_http_socket,
+            icann_http_task,
+            pubky_tls_handle,
             pubky_tls_socket,
+            pubky_tls_task,
         })
     }
 
@@ -141,25 +146,25 @@ impl ClientServer {
         context: &AppContext,
         router: Router,
         identity_acceptor: ClientIdentityAcceptor,
-    ) -> Result<(Handle<SocketAddr>, SocketAddr)> {
+    ) -> Result<(Handle<SocketAddr>, SocketAddr, JoinHandle<()>)> {
         // Icann http server
         let http_listener = TcpListener::bind(context.config_toml.drive.icann_listen_socket)?;
         let http_socket = http_listener.local_addr()?;
         let http_handle = Handle::new();
         let server = axum_server::from_tcp(http_listener)?;
-        tokio::spawn(
+        let http_task = tokio::spawn(
             server
                 .first_request_timeout(FIRST_REQUEST_TIMEOUT)
                 .acceptor(identity_acceptor)
                 .handle(http_handle.clone())
                 .serve(router.into_make_service())
-                .map_err(|error| {
+                .unwrap_or_else(|error| {
                     tracing::error!(?error, "Homeserver icann http server error");
                     println!("Homeserver icann http server error: {:?}", error);
                 }),
         );
 
-        Ok((http_handle, http_socket))
+        Ok((http_handle, http_socket, http_task))
     }
 
     /// Start the Pubky TLS server
@@ -167,7 +172,7 @@ impl ClientServer {
         context: &AppContext,
         router: Router,
         identity_acceptor: ClientIdentityAcceptor,
-    ) -> Result<(Handle<SocketAddr>, SocketAddr)> {
+    ) -> Result<(Handle<SocketAddr>, SocketAddr, JoinHandle<()>)> {
         // Pubky tls server
         let https_listener = TcpListener::bind(context.config_toml.drive.pubky_listen_socket)?;
         let https_socket = https_listener.local_addr()?;
@@ -176,19 +181,19 @@ impl ClientServer {
         let tls_config =
             RustlsConfig::from_config(Arc::new(context.keypair.to_rpk_rustls_server_config()));
         let acceptor = pubky_tls_acceptor(tls_config, identity_acceptor);
-        tokio::spawn(
+        let https_task = tokio::spawn(
             server
                 .first_request_timeout(FIRST_REQUEST_TIMEOUT)
                 .acceptor(acceptor)
                 .handle(https_handle.clone())
                 .serve(router.into_make_service())
-                .map_err(|error| {
+                .unwrap_or_else(|error| {
                     tracing::error!(?error, "Homeserver pubky tls server error");
                     println!("Homeserver pubky tls server error: {:?}", error);
                 }),
         );
 
-        Ok((https_handle, https_socket))
+        Ok((https_handle, https_socket, https_task))
     }
     /// Get the URL of the icann http server.
     pub fn icann_http_url_string(&self) -> String {
@@ -211,6 +216,18 @@ impl ClientServer {
             .graceful_shutdown(Some(Duration::from_secs(5)));
         self.pubky_tls_handle
             .graceful_shutdown(Some(Duration::from_secs(5)));
+    }
+
+    /// Stop accepting connections on both listeners and wait until the
+    /// requests in flight have finished, for at most `grace`.
+    ///
+    /// Unlike [`shutdown`](Self::shutdown), this returns only once both
+    /// listeners have stopped.
+    pub(crate) async fn drain(mut self, grace: Duration) {
+        tokio::join!(
+            drain_listener(&self.icann_http_handle, &mut self.icann_http_task, grace),
+            drain_listener(&self.pubky_tls_handle, &mut self.pubky_tls_task, grace),
+        );
     }
 }
 
@@ -337,7 +354,7 @@ mod tests {
     };
     use axum_server::accept::Accept;
     use axum_test::TestServer;
-    use pubky_common::{capabilities::Capability, crypto::Keypair};
+    use pubky_common::{auth::AuthToken, capabilities::Capability, crypto::Keypair};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio::task::JoinHandle;
@@ -439,6 +456,108 @@ mod tests {
         })
         .await
         .expect("both listeners should close an idle connection");
+    }
+
+    /// Sign `user` up over the HTTP listener at `socket` and return the
+    /// session cookie as a `Cookie` header value.
+    async fn signup_cookie_over_http(socket: SocketAddr, user: &Keypair) -> String {
+        let response = reqwest::Client::new()
+            .post(format!("http://{socket}/signup"))
+            .header("pubky-host", user.public_key().z32())
+            .body(AuthToken::sign(user, vec![Capability::root()]).serialize())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        let (cookie, _attributes) = set_cookie.split_once(';').unwrap();
+        cookie.to_string()
+    }
+
+    const UPLOAD_BODY: &[u8] = b"hello";
+
+    /// Start a `PUT` of [`UPLOAD_BODY`] by a new user at `socket` without
+    /// sending the body, and return the connection once the upload is in flight.
+    async fn start_upload(socket: SocketAddr) -> TcpStream {
+        let user = Keypair::random();
+        let cookie = signup_cookie_over_http(socket, &user).await;
+
+        let mut upload = TcpStream::connect(socket).await.unwrap();
+        let head = format!(
+            "PUT /pub/file.txt HTTP/1.1\r\n\
+             pubky-host: {}\r\n\
+             cookie: {cookie}\r\n\
+             content-length: {}\r\n\
+             expect: 100-continue\r\n\r\n",
+            user.public_key().z32(),
+            UPLOAD_BODY.len(),
+        );
+        upload.write_all(head.as_bytes()).await.unwrap();
+
+        // The server answers `100 Continue` when the handler first reads the
+        // body, which is when the upload is in flight.
+        let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut interim = [0; 25];
+        upload.read_exact(&mut interim).await.unwrap();
+        assert_eq!(&interim, expected);
+        upload
+    }
+
+    async fn wait_until_connections_are_refused(socket: SocketAddr) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while TcpStream::connect(socket).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the listener should stop accepting connections");
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn graceful_shutdown_refuses_connections_and_waits_for_an_upload_in_flight() {
+        let server = ClientServer::start(AppContext::test().await).await.unwrap();
+        let socket = server.icann_http_socket;
+        let mut upload = start_upload(socket).await;
+
+        let shutdown = tokio::spawn(server.drain(Duration::from_secs(30)));
+        wait_until_connections_are_refused(socket).await;
+        assert!(!shutdown.is_finished(), "shutdown must wait for the upload");
+
+        upload.write_all(UPLOAD_BODY).await.unwrap();
+        let mut response = String::new();
+        upload.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 201 "),
+            "the upload should succeed: {response}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown should end once the upload has finished")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn graceful_shutdown_closes_an_upload_still_in_flight_after_the_grace_period() {
+        let server = ClientServer::start(AppContext::test().await).await.unwrap();
+        let socket = server.icann_http_socket;
+        let mut upload = start_upload(socket).await;
+
+        let grace = Duration::from_millis(100);
+        tokio::time::timeout(Duration::from_secs(5), server.drain(grace))
+            .await
+            .expect("shutdown should end with the grace period");
+
+        // The connection closes without a response. How it closes, cleanly
+        // or with a reset, is up to the operating system.
+        let mut response = Vec::new();
+        let _closed =
+            tokio::time::timeout(Duration::from_secs(5), upload.read_to_end(&mut response))
+                .await
+                .expect("the connection should close");
+        assert!(response.is_empty());
     }
 
     async fn proxied_tls_status(
