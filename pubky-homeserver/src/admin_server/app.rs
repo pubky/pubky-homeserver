@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::origin_rejection::reject_requests_with_origin;
 use super::routes::{
-    admin_events, dav_handler, delete_entry,
+    admin_events, dav, delete_entry,
     disable_users::{disable_user, enable_user},
     generate_signup_token, info, root, signup_tokens, user_quota, users,
 };
@@ -16,10 +16,12 @@ use crate::{
     shared::{drain_listener, reject_allow},
     AppContextBuildError,
 };
-use axum::routing::{any, delete, post};
+use axum::routing::{delete, post};
 use axum::{http::Method, middleware, routing::get, Router};
 use axum_server::Handle;
 use tokio::task::JoinHandle;
+
+use crate::shared::webdav::endpoint::{self as dav_endpoint, DavAccess};
 
 /// Admin password protected router.
 fn create_protected_router(password: &str) -> Router<AppState> {
@@ -64,7 +66,12 @@ pub(crate) fn create_app(state: AppState) -> axum::routing::IntoMakeService<Rout
     let app = Router::new()
         .merge(admin_router)
         .merge(public_router)
-        .route("/dav{*path}", any(dav_handler::dav_handler))
+        // WebDAV runs under the same origin rejection as the rest of the admin
+        // server: it authenticates with Basic auth, which a browser caches and
+        // attaches itself, so a page must never be able to drive it. Native
+        // clients send no `Origin` and pass through — see `origin_rejection`.
+        // `DavEndpoint`'s own CORS is left in place but unreachable cross-origin.
+        .merge(dav_endpoint::router(DavAccess::ReadWrite, dav::dav_handler))
         .with_state(state)
         // Outermost of the routes' layers, so it runs before any authentication.
         // There is deliberately no CORS layer: see `origin_rejection`.
@@ -585,6 +592,73 @@ mod tests {
             let content_type = response.header("content-type");
             assert!(content_type.to_str().unwrap().starts_with("text/html"));
             response.assert_header(CONTENT_SECURITY_POLICY, "sandbox allow-downloads");
+        }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_dav_options_advertises_compliance_to_file_managers() {
+        // A file manager reads `DAV:` off a bare OPTIONS before it will mount
+        // anything. The server's blanket CORS layer answers every OPTIONS
+        // itself, so while `/dav` sat under it this header never appeared and
+        // Finder and GNOME Files could not mount the admin share at all.
+        let context = AppContext::test().await;
+        let server = create_test_server(&context);
+
+        let response = server
+            .method(Method::OPTIONS, "/dav/")
+            .add_header("Authorization", auth_header().as_str())
+            .await;
+        response.assert_status_ok();
+        let dav = response
+            .headers()
+            .get("dav")
+            .expect("OPTIONS must advertise DAV compliance")
+            .to_str()
+            .unwrap();
+        // Class 1 is WebDAV itself; class 2 is locking, which macOS insists on
+        // before it will mount a share writable.
+        assert!(
+            dav.starts_with('1') && dav.contains('2'),
+            "unexpected DAV classes: {dav}"
+        );
+        let allow = response
+            .headers()
+            .get("allow")
+            .and_then(|v| v.to_str().ok())
+            .expect("OPTIONS must carry Allow");
+        assert!(
+            allow.contains("LOCK"),
+            "the operator's share takes locks: {allow}"
+        );
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_dav_without_credentials_is_challenged() {
+        // The operator's share is every drive, read-write. Nothing on it is
+        // served without the admin password, and the challenge is Basic so a
+        // file manager knows to ask for one.
+        let context = AppContext::test().await;
+        let server = create_test_server(&context);
+
+        for (method, header) in [
+            (Method::from_bytes(b"PROPFIND").unwrap(), None),
+            (Method::GET, None),
+            (Method::GET, Some("Basic YWRtaW46d3Jvbmc=")), // admin:wrong
+            (Method::GET, Some("Bearer admin")),
+        ] {
+            let mut request = server.method(method.clone(), "/dav/");
+            if let Some(header) = header {
+                request = request.add_header("Authorization", header);
+            }
+            let response = request.await;
+            response.assert_status(axum::http::StatusCode::UNAUTHORIZED);
+            response.assert_header("www-authenticate", "Basic");
+            assert!(
+                response.maybe_header("dav").is_none(),
+                "{method} {header:?}: nothing about the share is disclosed"
+            );
         }
     }
 
