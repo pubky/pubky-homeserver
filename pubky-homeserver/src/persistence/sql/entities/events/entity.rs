@@ -8,7 +8,10 @@ use time::PlainDateTime;
 
 use crate::{
     persistence::sql::{events::EventIden, user::UserIden},
-    shared::webdav::{EntryPath, StoragePath},
+    shared::{
+        timestamp,
+        webdav::{EntryPath, StoragePath},
+    },
 };
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -39,14 +42,20 @@ impl EventEntity {
             .data(self.to_sse_data())
     }
 
-    /// Multiline SSE `data:` payload (path, `cursor:`, and `content_hash:` for PUTs).
-    /// Each line is prefixed with `data: ` by the SSE layer.
+    /// Multiline SSE `data:` payload (path, `cursor:`, `content_hash:` for PUTs, and
+    /// `event_time:`). Each line is prefixed with `data: ` by the SSE layer.
     fn to_sse_data(&self) -> String {
         let mut lines = vec![self.pubky_uri(), format!("cursor: {}", self.cursor())];
         if let Some(hash) = self.event_type.content_hash() {
             let hash_base64 =
                 base64::Engine::encode(&base64::engine::general_purpose::STANDARD, hash.as_bytes());
             lines.push(format!("content_hash: {hash_base64}"));
+        }
+        // Appended last, so clients that read the earlier lines by position keep working.
+        match timestamp::to_rfc3339_utc(&self.created_at) {
+            Ok(event_time) => lines.push(format!("event_time: {event_time}")),
+            // Clients treat the time as optional, so the event is still sent without it.
+            Err(error) => tracing::error!("Event {} has an unformattable time: {error}", self.id),
         }
         lines.join("\n")
     }
@@ -111,6 +120,7 @@ mod tests {
     use futures_util::stream;
     use pubky_common::crypto::Keypair;
     use std::convert::Infallible;
+    use time::macros::datetime;
 
     use super::*;
 
@@ -126,7 +136,7 @@ mod tests {
             user_pubkey,
             event_type,
             path,
-            created_at: time::UtcDateTime::UNIX_EPOCH.date().midnight(),
+            created_at: datetime!(2026-10-22 10:11:12.123456),
         }
     }
 
@@ -139,22 +149,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_event_frames_type_uri_cursor_and_content_hash() {
+    async fn put_event_frames_type_uri_cursor_content_hash_and_event_time() {
         let event = sample_event(EventType::Put {
             content_hash: Hash::from_bytes([0; 32]),
         });
         let expected = format!(
-            "event: PUT\ndata: {}\ndata: cursor: 42\ndata: content_hash: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\n",
+            "event: PUT\ndata: {}\ndata: cursor: 42\ndata: content_hash: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\ndata: event_time: 2026-10-22T10:11:12.123456+00:00\n\n",
             event.pubky_uri()
         );
         assert_eq!(render(&event).await, expected);
     }
 
     #[tokio::test]
-    async fn delete_event_frames_type_uri_and_cursor() {
+    async fn delete_event_frames_type_uri_cursor_and_event_time() {
         let event = sample_event(EventType::Delete);
         let expected = format!(
-            "event: DEL\ndata: {}\ndata: cursor: 42\n\n",
+            "event: DEL\ndata: {}\ndata: cursor: 42\ndata: event_time: 2026-10-22T10:11:12.123456+00:00\n\n",
             event.pubky_uri()
         );
         assert_eq!(render(&event).await, expected);

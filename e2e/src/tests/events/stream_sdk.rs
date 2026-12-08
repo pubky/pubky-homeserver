@@ -6,6 +6,7 @@ use pubky_testnet::pubky::{
     ClientId, EventCursor, EventType, PubkySession, PublicKey, ResourcePath,
 };
 use pubky_testnet::pubky_common::storage_path::MAX_STORAGE_PATH_TOTAL_LENGTH;
+use std::time::SystemTime;
 use tokio::time::{timeout, Duration};
 
 /// Sign up a fresh user and return its public key plus an authenticated
@@ -94,6 +95,9 @@ async fn events_stream_sdk_builder_api() {
     let pubky2 = signer2.public_key();
     let pubky3 = signer3.public_key();
 
+    // event_time is truncated to microseconds, so allow for a start time just after it.
+    let writes_started = SystemTime::now() - Duration::from_millis(1);
+
     // Create events for each user
     for i in 0..3 {
         session1
@@ -128,6 +132,11 @@ async fn events_stream_sdk_builder_api() {
     let mut user1_events = Vec::new();
     while let Some(result) = stream.next().await {
         let event = result.unwrap();
+        let event_time = event.event_time.expect("homeserver sends event_time");
+        assert!(
+            (writes_started..=SystemTime::now()).contains(&event_time),
+            "event_time should be when the homeserver recorded the event, got {event_time:?}"
+        );
         user1_events.push(event.resource.path.to_string());
         if user1_events.len() >= 3 {
             break;
