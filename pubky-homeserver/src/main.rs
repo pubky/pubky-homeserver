@@ -5,7 +5,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use pubky_homeserver::{tracing::init_tracing_logs_if_set, HomeserverApp, PersistentDataDir};
 #[cfg(unix)]
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 
 fn default_config_dir_path() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".pubky")
@@ -53,10 +53,20 @@ async fn main() -> Result<()> {
         }
         None => {
             init_tracing_logs_if_set(&args.data_dir)?;
+            // Listen before startup. A signal that arrives while nothing
+            // listens for it kills the process, or is ignored when the
+            // homeserver runs as PID 1 of a container.
+            let mut stop_signals = StopSignals::listen()?;
 
             tracing::info!("Pubky Homeserver version {}", env!("CARGO_PKG_VERSION"));
             tracing::info!("Use data directory: {}", args.data_dir.display());
-            let server = HomeserverApp::start_with_persistent_data_dir_path(args.data_dir).await?;
+            let server = tokio::select! {
+                server = HomeserverApp::start_with_persistent_data_dir_path(args.data_dir) => server?,
+                signal = stop_signals.next() => {
+                    tracing::info!("Received {}. Stopping the Homeserver during startup", signal?);
+                    return Ok(());
+                }
+            };
 
             tracing::info!(
                 "Homeserver HTTP listening on {}",
@@ -85,12 +95,16 @@ async fn main() -> Result<()> {
             }
 
             tracing::info!("Press Ctrl+C to stop the Homeserver");
-            let signal = stop_signal().await?;
+            let signal = stop_signals.next().await?;
 
-            tracing::info!("Received {signal}. Shutting down Homeserver");
+            tracing::info!(
+                "Received {signal}. Shutting down Homeserver, waiting up to {} seconds for \
+                 requests in flight. Send the signal again to stop without waiting",
+                HomeserverApp::SHUTDOWN_GRACE_PERIOD.as_secs()
+            );
             tokio::select! {
                 () = server.shutdown() => tracing::info!("Homeserver stopped"),
-                signal = stop_signal() => {
+                signal = stop_signals.next() => {
                     tracing::warn!(
                         "Received {}. Stopping without waiting for requests in flight",
                         signal?
@@ -103,23 +117,50 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Wait for a signal that asks the homeserver to stop, and return its name.
+/// Listens for the signals that ask the homeserver to stop.
 ///
 /// Ctrl+C sends `SIGINT`. `systemd`, Docker, and Kubernetes send `SIGTERM` to
-/// stop a service.
+/// stop a service. Signals count from [`StopSignals::listen`] on, so none is
+/// lost between two calls of [`StopSignals::next`].
 #[cfg(unix)]
-async fn stop_signal() -> io::Result<&'static str> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
-        _ = interrupt.recv() => Ok("SIGINT"),
-        _ = terminate.recv() => Ok("SIGTERM"),
+struct StopSignals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+#[cfg(unix)]
+impl StopSignals {
+    fn listen() -> io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    /// Wait for the next signal and return its name.
+    async fn next(&mut self) -> io::Result<&'static str> {
+        tokio::select! {
+            _ = self.interrupt.recv() => Ok("SIGINT"),
+            _ = self.terminate.recv() => Ok("SIGTERM"),
+        }
     }
 }
 
-/// Wait for Ctrl+C, the only request to stop that exists on every platform.
+/// Listens for Ctrl+C, the only request to stop that exists on every platform.
+///
+/// Listening starts with the first call of [`StopSignals::next`].
 #[cfg(not(unix))]
-async fn stop_signal() -> io::Result<&'static str> {
-    tokio::signal::ctrl_c().await?;
-    Ok("Ctrl+C")
+struct StopSignals;
+
+#[cfg(not(unix))]
+impl StopSignals {
+    fn listen() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    /// Wait for the next Ctrl+C and return its name.
+    async fn next(&mut self) -> io::Result<&'static str> {
+        tokio::signal::ctrl_c().await?;
+        Ok("Ctrl+C")
+    }
 }

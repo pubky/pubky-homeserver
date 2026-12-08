@@ -1292,6 +1292,8 @@ paths:
         long-lived private subscriber must reconnect at least hourly; the session's
         `token_expires_at` gives the deadline. The stream ends without an error event.
         Slow clients that fall behind in live mode will have their connection closed.
+        A homeserver that shuts down ends its live streams without an error event.
+        Reconnect with the last cursor to resume.
 
         Each SSE message has an event type (`PUT` or `DEL`) and multiline data:
         ```

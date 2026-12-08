@@ -304,7 +304,7 @@ sudo systemctl stop pubky-homeserver           # stop
 2. Gives requests in flight up to 25 seconds to finish. Live event streams end at once.
 3. Closes the connections that are still open, and exits with status 0.
 
-To stop the homeserver without waiting, send the signal a second time, for example by pressing `Ctrl+C` again.
+To stop the homeserver without waiting, send the signal a second time, for example by pressing `Ctrl+C` again. A signal that arrives while the homeserver is still starting also stops it without waiting.
 
 If another tool supervises the homeserver, let it wait at least 30 seconds before it kills the process. systemd waits 90 seconds and Kubernetes 30 seconds by default, so they need no change.
  
