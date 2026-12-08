@@ -222,8 +222,8 @@ impl ClientServer {
     /// requests in flight have finished, for at most `grace`.
     ///
     /// Unlike [`shutdown`](Self::shutdown), this returns only once both
-    /// listeners have stopped. Call it at most once.
-    pub(crate) async fn graceful_shutdown(&mut self, grace: Duration) {
+    /// listeners have stopped.
+    pub(crate) async fn drain(mut self, grace: Duration) {
         tokio::join!(
             drain_listener(&self.icann_http_handle, &mut self.icann_http_task, grace),
             drain_listener(&self.pubky_tls_handle, &mut self.pubky_tls_task, grace),
@@ -477,9 +477,12 @@ mod tests {
 
     const UPLOAD_BODY: &[u8] = b"hello";
 
-    /// Start a `PUT` of [`UPLOAD_BODY`] at `socket` without sending the body,
-    /// and return the connection once the upload is in flight.
-    async fn start_upload(socket: SocketAddr, user: &Keypair, cookie: &str) -> TcpStream {
+    /// Start a `PUT` of [`UPLOAD_BODY`] by a new user at `socket` without
+    /// sending the body, and return the connection once the upload is in flight.
+    async fn start_upload(socket: SocketAddr) -> TcpStream {
+        let user = Keypair::random();
+        let cookie = signup_cookie_over_http(socket, &user).await;
+
         let mut upload = TcpStream::connect(socket).await.unwrap();
         let head = format!(
             "PUT /pub/file.txt HTTP/1.1\r\n\
@@ -514,15 +517,11 @@ mod tests {
     #[tokio::test]
     #[pubky_test_utils::test]
     async fn graceful_shutdown_refuses_connections_and_waits_for_an_upload_in_flight() {
-        let mut server = ClientServer::start(AppContext::test().await).await.unwrap();
+        let server = ClientServer::start(AppContext::test().await).await.unwrap();
         let socket = server.icann_http_socket;
-        let user = Keypair::random();
-        let cookie = signup_cookie_over_http(socket, &user).await;
-        let mut upload = start_upload(socket, &user, &cookie).await;
+        let mut upload = start_upload(socket).await;
 
-        let shutdown = tokio::spawn(async move {
-            server.graceful_shutdown(Duration::from_secs(30)).await;
-        });
+        let shutdown = tokio::spawn(server.drain(Duration::from_secs(30)));
         wait_until_connections_are_refused(socket).await;
         assert!(!shutdown.is_finished(), "shutdown must wait for the upload");
 
@@ -542,14 +541,12 @@ mod tests {
     #[tokio::test]
     #[pubky_test_utils::test]
     async fn graceful_shutdown_closes_an_upload_still_in_flight_after_the_grace_period() {
-        let mut server = ClientServer::start(AppContext::test().await).await.unwrap();
+        let server = ClientServer::start(AppContext::test().await).await.unwrap();
         let socket = server.icann_http_socket;
-        let user = Keypair::random();
-        let cookie = signup_cookie_over_http(socket, &user).await;
-        let mut upload = start_upload(socket, &user, &cookie).await;
+        let mut upload = start_upload(socket).await;
 
         let grace = Duration::from_millis(100);
-        tokio::time::timeout(Duration::from_secs(5), server.graceful_shutdown(grace))
+        tokio::time::timeout(Duration::from_secs(5), server.drain(grace))
             .await
             .expect("shutdown should end with the grace period");
 

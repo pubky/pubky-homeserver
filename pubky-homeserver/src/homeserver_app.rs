@@ -132,20 +132,20 @@ impl HomeserverApp {
     /// after which their connections are closed. Live event streams are ended
     /// at once, because they never finish on their own. Returns once every
     /// server has stopped.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(self) {
         self.context.events_service.close_live_streams();
 
         let grace = Self::SHUTDOWN_GRACE_PERIOD;
         tokio::join!(
-            self.client_server.graceful_shutdown(grace),
+            self.client_server.drain(grace),
             async {
-                if let Some(admin_server) = &mut self.admin_server {
-                    admin_server.graceful_shutdown(grace).await;
+                if let Some(admin_server) = self.admin_server {
+                    admin_server.drain(grace).await;
                 }
             },
             async {
-                if let Some(metrics_server) = &mut self.metrics_server {
-                    metrics_server.graceful_shutdown(grace).await;
+                if let Some(metrics_server) = self.metrics_server {
+                    metrics_server.drain(grace).await;
                 }
             },
         );

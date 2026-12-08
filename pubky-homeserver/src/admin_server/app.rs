@@ -153,8 +153,8 @@ impl AdminServer {
     }
 
     /// Stop accepting connections and wait until the requests in flight have
-    /// finished, for at most `grace`. Call it at most once.
-    pub(crate) async fn graceful_shutdown(&mut self, grace: Duration) {
+    /// finished, for at most `grace`.
+    pub(crate) async fn drain(mut self, grace: Duration) {
         drain_listener(&self.http_handle, &mut self.join_handle, grace).await;
     }
 }
