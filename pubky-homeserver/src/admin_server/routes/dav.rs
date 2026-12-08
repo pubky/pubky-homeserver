@@ -23,7 +23,7 @@ pub async fn dav_handler(
             .expect("This response should always be valid"));
     }
 
-    let mut dav_response = state.inner_dav_handler.handle(req).await.into_response();
+    let mut dav_response = state.dav.handle(req).await;
     // Users choose the files served here, and a browser renders an `.html` one
     // as a page of this server's origin, where its scripts could read `/dav`
     // with the operator's cached login. `sandbox` makes the browser treat each

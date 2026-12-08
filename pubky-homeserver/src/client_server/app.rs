@@ -40,7 +40,7 @@ use super::middleware::{
     trace::with_trace_layer,
     upload_idle_timeout,
 };
-use super::routes::{account, events, info, root, signup_tokens, tenants, website};
+use super::routes::{account, dav, events, info, root, signup_tokens, tenants, website};
 
 // Starts after client identification and any TLS handshake, and ends at request dispatch.
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -323,7 +323,7 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
         .with_state(state.clone())
         .merge(auth::base_router(auth_state.clone()))
         .merge(auth::tenant_router(auth_state))
-        .layer(middleware)
+        .layer(middleware.clone())
         // Keep feature discovery independent of authentication and database-backed quotas.
         .route("/info", get(info::get).with_state(state.clone()));
 
@@ -331,16 +331,37 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
     // requests are therefore logged using their Pubky URL, and website requests
     // using their site file's (`website::resolve` replaces the tenant).
     let app = with_trace_layer(app)
-        .layer(axum_middleware::from_fn_with_state(state, website::resolve))
+        .layer(axum_middleware::from_fn_with_state(
+            state.clone(),
+            website::resolve,
+        ))
         .layer(axum_middleware::from_fn(RequestTenant::resolve));
 
-    if !cors_headers {
-        // A reverse proxy handles CORS. This also drops CORS on the Pubky TLS
-        // listener, which browsers can't reach directly.
+    // Keep CORS outermost so tenant-resolution errors are usable by browsers.
+    // When a reverse proxy handles CORS the layer is dropped, which also drops
+    // it on the Pubky TLS listener that browsers can't reach directly.
+    let app = if cors_headers {
+        app.layer(cors_layer())
+    } else {
+        app
+    };
+
+    if !state.context.config_toml.drive.webdav_enabled {
         return Ok(app);
     }
-    // Keep CORS outermost so tenant-resolution errors are usable by browsers.
-    Ok(app.layer(cors_layer()))
+
+    // WebDAV brings its own CORS and is merged beside the CORS-wrapped routes,
+    // not under them — see `dav_endpoint::router`. It is anonymous, but it
+    // runs behind the REST routes' middleware so the configured request and
+    // bandwidth limits apply to it. Request-count limiters are shared with
+    // REST; bandwidth buckets are per route, so a client's read allowance on
+    // `/dav` is counted separately from its allowance on `/storage`.
+    let dav = dav::router(state).layer(middleware);
+    // No `RequestTenant` here: the endpoint resolves its own tenant from the
+    // URL and nothing on this router reads it.
+    let dav_app = with_trace_layer(dav);
+
+    Ok(app.merge(dav_app))
 }
 
 /// Allows browser apps on every origin to call the homeserver.
