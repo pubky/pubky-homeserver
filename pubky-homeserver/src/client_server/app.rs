@@ -351,9 +351,7 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
     }
     // The default configuration limits listings, but declaring any rate limit
     // replaces the defaults, this one included.
-    let limits_listings = (state.context.config_toml.drive.rate_limits.iter())
-        .any(|limit| limit.method.0.as_str() == "PROPFIND");
-    if !limits_listings {
+    if !dav::limits_listings(&state.context.config_toml.drive.rate_limits) {
         tracing::warn!(
             "WebDAV is enabled with no PROPFIND rate limit: add one to [[drive.rate_limits]], \
              see docs/WEBDAV.md"

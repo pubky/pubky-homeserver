@@ -23,6 +23,15 @@ use std::{future::Future, path::Path};
 
 use super::super::{FileIoError, FileStream, OpendalService, WriteStreamError};
 
+/// What the database records at a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordedAs {
+    /// A file at exactly this path.
+    File,
+    /// A folder: at least one file beneath this path.
+    Folder,
+}
+
 /// The file service creates an abstraction layer over the SqlDb and OpenDAL services.
 /// This way, files can be managed in a unified way.
 #[derive(Debug, Clone)]
@@ -76,19 +85,20 @@ impl FileService {
         }
     }
 
-    /// Whether the database records anything at `path`: a file, or a folder
+    /// What the database records at `path`, if anything: a file, or a folder
     /// with at least one file beneath it. A folder may be named with or
     /// without its trailing slash.
-    pub async fn exists(&self, path: &EntryPath) -> Result<bool, FileIoError> {
+    pub async fn recorded_as(&self, path: &EntryPath) -> Result<Option<RecordedAs>, FileIoError> {
         let mut executor = self.db.pool().into();
         if path.path().is_file() {
             match EntryRepository::get_by_path(path, &mut executor).await {
-                Ok(_) => return Ok(true),
+                Ok(_) => return Ok(Some(RecordedAs::File)),
                 Err(sqlx::Error::RowNotFound) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(EntryRepository::contains_directory(path, &mut executor).await?)
+        let is_folder = EntryRepository::contains_directory(path, &mut executor).await?;
+        Ok(is_folder.then_some(RecordedAs::Folder))
     }
 
     /// List the entries under `dir`, as paths, in path order, or descending

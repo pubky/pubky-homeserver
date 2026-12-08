@@ -43,7 +43,9 @@ use axum::{
 
 use crate::client_server::AppState;
 use crate::constants::PUBLIC_ROOT;
+use crate::persistence::files::RecordedAs;
 use crate::shared::{
+    quota::PathLimit,
     webdav::{
         endpoint::{self as dav_endpoint, DavAccess, DavEndpoint},
         EntryPath, StoragePath,
@@ -57,6 +59,15 @@ pub(crate) const ACCESS: DavAccess = DavAccess::ReadOnly;
 /// The `/dav` routes.
 pub(crate) fn router(state: AppState) -> Router {
     dav_endpoint::router(dav_handler).with_state(state)
+}
+
+/// Whether one of `limits` applies to a listing of a public folder: a
+/// `PROPFIND` rule whose path covers the folder a client mounts. A rule for
+/// some other path does not count.
+pub(crate) fn limits_listings(limits: &[PathLimit]) -> bool {
+    limits
+        .iter()
+        .any(|limit| limit.method.0.as_str() == "PROPFIND" && limit.path.is_match(PUBLIC_ROOT))
 }
 
 async fn dav_handler(
@@ -83,20 +94,39 @@ async fn dav_handler(
     // dav-server reads the blob store, which can hold what the database no
     // longer records: a blob whose delete committed but whose removal failed.
     // `/storage` serves only recorded entries, so a read here does the same.
-    let is_recorded = in_public_folder
-        && (state.context.file_service.exists(&target).await?
-            || is_public_folder_of_a_user(&state, &target).await?);
-    if is_recorded {
-        serve(&state, &target, req).await
-    } else if is_probe {
+    let mut recorded = None;
+    if in_public_folder {
+        recorded = state.context.file_service.recorded_as(&target).await?;
+        if recorded.is_none() && is_public_folder_of_a_user(&state, &target).await? {
+            recorded = Some(RecordedAs::Folder);
+        }
+    }
+    match recorded {
+        Some(RecordedAs::File) => serve(&state, &target, req).await,
+        // Asked of dav-server with its trailing slash, however the request
+        // named it. Without the slash dav-server looks for a file first, and
+        // an object store can still hold the blob of a deleted file that had
+        // the folder's name.
+        Some(RecordedAs::Folder) => serve(&state, &as_folder(&target)?, req).await,
         // A probe of a path with nothing recorded is asked of the drive root
         // instead. The operator refuses that, so every such probe gets the
         // one answer, whatever the blob store holds at the path.
-        let drive_root = EntryPath::new(target.pubkey().clone(), StoragePath::root());
-        serve(&state, &drive_root, req).await
-    } else {
-        Err(HttpError::not_found())
+        None if is_probe => {
+            let drive_root = EntryPath::new(target.pubkey().clone(), StoragePath::root());
+            serve(&state, &drive_root, req).await
+        }
+        None => Err(HttpError::not_found()),
     }
+}
+
+/// `path` named as a folder, with its trailing slash.
+fn as_folder(path: &EntryPath) -> HttpResult<EntryPath> {
+    if path.path().is_directory() {
+        return Ok(path.clone());
+    }
+    let folder = StoragePath::new(&format!("{}/", path.path().as_str()))
+        .map_err(|_| HttpError::bad_request("Invalid storage path"))?;
+    Ok(EntryPath::new(path.pubkey().clone(), folder))
 }
 
 /// Whether `target` is the public folder itself, on the drive of a user this
@@ -176,6 +206,56 @@ mod tests {
             .add_header(header::HOST, share.public_key.clone())
             .await
             .assert_text("hello");
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_name_that_needs_encoding_is_read_and_listed_under_that_name() {
+        // The handler hands dav-server a URL it encodes itself from the path
+        // it checked. dav-server must decode that back to the same key, or
+        // the file checked is not the file served.
+        let share = Share::new().await;
+        let name = "a b%#?é.txt";
+        let encoded = "a%20b%25%23%3F%C3%A9.txt";
+        share.put(encoded, b"hello").await;
+        share.put("other.txt", b"not this one").await;
+
+        share
+            .server
+            .get(&share.dav(&format!("/pub/{encoded}")))
+            .await
+            .assert_text("hello");
+        let response = propfind(&share.server, &share.dav(&format!("/pub/{encoded}"))).await;
+        response.assert_status(StatusCode::MULTI_STATUS);
+        assert_eq!(response.text().matches("<D:response>").count(), 1);
+
+        // The folder lists it at a URL that reads it back.
+        let listing = propfind(&share.server, &share.dav("/pub/")).await.text();
+        let href = listing
+            .split("<D:href>")
+            .filter_map(|rest| rest.split_once("</D:href>"))
+            .map(|(href, _)| href.to_string())
+            .find(|href| !href.ends_with('/') && !href.ends_with("other.txt"))
+            .unwrap_or_else(|| panic!("{name} is not listed: {listing}"));
+        share.server.get(&href).await.assert_text("hello");
+    }
+
+    #[test]
+    fn only_a_propfind_rule_covering_the_public_folder_limits_listings() {
+        let rule = |path: &str, method: &str| -> PathLimit {
+            toml::from_str(&format!(
+                "path = \"{path}\"\nmethod = \"{method}\"\nquota = \"1r/m\"\nkey = \"ip\""
+            ))
+            .unwrap()
+        };
+
+        assert!(limits_listings(&ConfigToml::default().drive.rate_limits));
+        assert!(limits_listings(&[rule("/pub/**", "PROPFIND")]));
+        assert!(limits_listings(&[rule("/**", "PROPFIND")]));
+        // Neither another verb nor another path limits a listing of `/pub/`.
+        assert!(!limits_listings(&[rule("/pub/**", "GET")]));
+        assert!(!limits_listings(&[rule("/session", "PROPFIND")]));
+        assert!(!limits_listings(&[]));
     }
 
     #[tokio::test]
@@ -307,6 +387,41 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_deleted_file_is_not_served_under_the_name_of_a_folder_that_replaced_it() {
+        // An object store can hold a file and a folder of one name. When a
+        // file's blob outlives its delete and a folder then takes the name,
+        // the folder is what is recorded, so the folder is what is served.
+        let share = Share::new().await;
+        share.put("docs", b"deleted").await;
+        let owner = PublicKey::try_from_z32(&share.public_key).unwrap();
+        let file = EntryPath::new(owner, StoragePath::new("/pub/docs").unwrap());
+        EntryRepository::delete_by_path(&file, &mut share.context.sql_db.pool().into())
+            .await
+            .unwrap();
+        share.put("docs/a.txt", b"kept").await;
+        let blob = (share.context.file_service.opendal.operator)
+            .read(file.as_str())
+            .await
+            .expect("the deleted file's blob is still in storage");
+        assert_eq!(blob.to_vec(), b"deleted");
+
+        for path in ["/pub/docs", "/pub/docs/"] {
+            // A folder has no index page; the leftover file is not sent.
+            let response = share.server.get(&share.dav(path)).await;
+            response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
+            let listing = propfind(&share.server, &share.dav(path)).await;
+            listing.assert_status(StatusCode::MULTI_STATUS);
+            assert!(listing.text().contains("a.txt"), "{}", listing.text());
+        }
+        share
+            .server
+            .get(&share.dav("/pub/docs/a.txt"))
+            .await
+            .assert_text("kept");
     }
 
     #[tokio::test]
@@ -484,18 +599,23 @@ mod tests {
         let share = Share::new().await;
         share.put("dav.txt", b"hello").await;
 
-        // Even the owner, with a valid session: this share does not write.
-        // The refusal happens before dav-server sees the request, and
-        // dav-server's own 405 would carry no `Allow`.
-        let response = share
+        // A file manager writes with no session, and must be told the share
+        // is read-only rather than asked to sign in. The owner, with a valid
+        // session, is told the same: this share does not write. dav-server's
+        // own 405 would carry no `Allow`.
+        let anonymous = share.server.put(&share.dav("/pub/dav.txt"));
+        let owner = share
             .server
             .put(&share.dav("/pub/dav.txt"))
-            .add_header(header::COOKIE, share.cookie.clone())
-            .bytes(b"overwritten".to_vec().into())
-            .await;
-
-        response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
-        response.assert_header(header::ALLOW, "OPTIONS, GET, HEAD, PROPFIND");
+            .add_header(header::COOKIE, share.cookie.clone());
+        let lock = share
+            .server
+            .method(Method::from_bytes(b"LOCK").unwrap(), &share.dav("/pub/"));
+        for request in [anonymous, owner, lock] {
+            let response = request.bytes(b"overwritten".to_vec().into()).await;
+            response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
+            response.assert_header(header::ALLOW, "OPTIONS, GET, HEAD, PROPFIND");
+        }
         share
             .server
             .get(&share.storage("/pub/dav.txt"))
