@@ -52,6 +52,10 @@ test("eventStreamForUser: single-user convenience", async (t) => {
     t.equal(event.resource.owner.z32(), userPk.z32(), "owner should match user");
     t.equal(event.eventType, "PUT", "should be PUT events");
     t.ok(event.contentHash, "PUT should have contentHash");
+    t.ok(
+      Math.abs(Date.now() - event.eventTimeMs!) < 60_000,
+      "eventTimeMs should be the time the homeserver recorded the event",
+    );
   }
 
   // === Test 2: Cursor pagination ===
