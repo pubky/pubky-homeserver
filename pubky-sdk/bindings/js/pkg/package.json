@@ -42,7 +42,7 @@
     "@types/tape": "^5.6.4",
     "browser-resolve": "^2.0.0",
     "browserify": "^17.0.1",
-    "electron": "45.4.1",
+    "electron": "45.5.0",
     "esmify": "^2.1.1",
     "playwright-core": "1.65.1",
     "pubky-legacy": "npm:@synonymdev/pubky@0.18.0",
@@ -55,7 +55,7 @@
     "fetch-cookie": "^3.0.1"
   },
   "overrides": {
-    "electron": "45.4.1",
+    "electron": "45.5.0",
     "minimist": "^1.2.8"
   }
 }
