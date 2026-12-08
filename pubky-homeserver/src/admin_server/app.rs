@@ -11,7 +11,10 @@ use super::routes::{
 use super::trace::with_trace_layer;
 use super::{app_state::AppState, auth_middleware::AdminAuthLayer};
 use crate::AppContext;
-use crate::{shared::reject_allow, AppContextBuildError};
+use crate::{
+    shared::{drain_listener, reject_allow},
+    AppContextBuildError,
+};
 use axum::routing::{any, delete, post};
 use axum::{http::Method, routing::get, Router};
 use axum_server::Handle;
@@ -147,6 +150,12 @@ impl AdminServer {
         let response = response.error_for_status()?;
         let body = response.text().await?;
         Ok(body)
+    }
+
+    /// Stop accepting connections and wait until the requests in flight have
+    /// finished, for at most `grace`. Call it at most once.
+    pub(crate) async fn graceful_shutdown(&mut self, grace: Duration) {
+        drain_listener(&self.http_handle, &mut self.join_handle, grace).await;
     }
 }
 

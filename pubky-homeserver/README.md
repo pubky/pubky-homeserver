@@ -61,6 +61,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tokio::signal::ctrl_c().await?;
+    // Let the requests in flight finish before the process exits.
+    app.shutdown().await;
     Ok(())
 }
 ```

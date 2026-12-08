@@ -1,8 +1,11 @@
+use std::io;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use pubky_homeserver::{tracing::init_tracing_logs_if_set, HomeserverApp, PersistentDataDir};
+#[cfg(unix)]
+use tokio::signal::unix::{signal, SignalKind};
 
 fn default_config_dir_path() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".pubky")
@@ -82,11 +85,41 @@ async fn main() -> Result<()> {
             }
 
             tracing::info!("Press Ctrl+C to stop the Homeserver");
-            tokio::signal::ctrl_c().await?;
+            let signal = stop_signal().await?;
 
-            tracing::info!("Shutting down Homeserver");
+            tracing::info!("Received {signal}. Shutting down Homeserver");
+            tokio::select! {
+                () = server.shutdown() => tracing::info!("Homeserver stopped"),
+                signal = stop_signal() => {
+                    tracing::warn!(
+                        "Received {}. Stopping without waiting for requests in flight",
+                        signal?
+                    );
+                }
+            }
         }
     }
 
     Ok(())
+}
+
+/// Wait for a signal that asks the homeserver to stop, and return its name.
+///
+/// Ctrl+C sends `SIGINT`. `systemd`, Docker, and Kubernetes send `SIGTERM` to
+/// stop a service.
+#[cfg(unix)]
+async fn stop_signal() -> io::Result<&'static str> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = interrupt.recv() => Ok("SIGINT"),
+        _ = terminate.recv() => Ok("SIGTERM"),
+    }
+}
+
+/// Wait for Ctrl+C, the only request to stop that exists on every platform.
+#[cfg(not(unix))]
+async fn stop_signal() -> io::Result<&'static str> {
+    tokio::signal::ctrl_c().await?;
+    Ok("Ctrl+C")
 }

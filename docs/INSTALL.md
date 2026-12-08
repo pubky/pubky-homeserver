@@ -223,10 +223,10 @@ sed -i 's|^# \[general\]|[general]|; s|^# database_url = .*|database_url = "post
 ### Docker
 
 ```bash
-docker run -d --name pubky-homeserver --restart unless-stopped --network=host -v ~/.pubky:/root/.pubky pubky-homeserver homeserver
+docker run -d --name pubky-homeserver --restart unless-stopped --stop-timeout 30 --network=host -v ~/.pubky:/root/.pubky pubky-homeserver homeserver
 ```
 
-`--network=host` lets the container reach PostgreSQL on the host and expose its endpoints. The volume mount shares the data directory (config and keypair) with the container. `--restart unless-stopped` ensures the homeserver starts automatically after a reboot.
+`--network=host` lets the container reach PostgreSQL on the host and expose its endpoints. The volume mount shares the data directory (config and keypair) with the container. `--restart unless-stopped` ensures the homeserver starts automatically after a reboot. `--stop-timeout 30` gives the homeserver time to [finish requests in flight](#stopping-the-homeserver) when you stop the container. By default, Docker kills a container after 10 seconds.
 
 Managing the container:
 
@@ -272,8 +272,6 @@ Wants=network-online.target
 ExecStart=/usr/local/bin/pubky-homeserver --data-dir /home/YOUR_USER/.pubky
 # The OS user that the homeserver process runs as
 User=YOUR_USER
-# The homeserver listens for SIGINT (Ctrl+C), not SIGTERM.
-KillSignal=SIGINT
 Restart=on-failure
 RestartSec=5
 
@@ -297,6 +295,18 @@ sudo systemctl restart pubky-homeserver        # restart (e.g. after editing con
 journalctl -u pubky-homeserver -f              # view logs
 sudo systemctl stop pubky-homeserver           # stop
 ```
+
+### Stopping the homeserver
+
+`docker stop`, `systemctl stop`, and `Ctrl+C` all stop the homeserver the same way. When the homeserver receives `SIGTERM` or `SIGINT`, it:
+
+1. Stops accepting new connections.
+2. Gives requests in flight up to 25 seconds to finish. Live event streams end at once.
+3. Closes the connections that are still open, and exits with status 0.
+
+To stop the homeserver without waiting, send the signal a second time, for example by pressing `Ctrl+C` again.
+
+If another tool supervises the homeserver, let it wait at least 30 seconds before it kills the process. systemd waits 90 seconds and Kubernetes 30 seconds by default, so they need no change.
  
 ## Next Steps
 

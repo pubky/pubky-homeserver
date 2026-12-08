@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use futures_util::Stream;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use super::stream::{stream_events, NoGuard, StreamCursor, StreamGuard, StreamOptions};
 use crate::observability::Metrics;
@@ -27,6 +28,8 @@ pub struct EventsService {
     metrics: Metrics,
     event_tx: broadcast::Sender<EventEntity>,
     channel_capacity: usize,
+    /// Cancelled by [`EventsService::close_live_streams`].
+    live_streams_closed: CancellationToken,
 }
 
 /// Ordering + live behavior for an event stream. Encoding the mutually exclusive
@@ -91,6 +94,7 @@ impl EventsService {
             metrics,
             event_tx,
             channel_capacity,
+            live_streams_closed: CancellationToken::new(),
         }
     }
 
@@ -108,6 +112,21 @@ impl EventsService {
     /// Get the maximum capacity of the broadcast channel.
     pub fn channel_capacity(&self) -> usize {
         self.channel_capacity
+    }
+
+    /// End every live stream, and every stream that turns live later. This
+    /// cannot be undone.
+    ///
+    /// A live stream stays open until its client leaves, so it would hold a
+    /// graceful shutdown open for the whole grace period. A stream that is
+    /// still replaying history finishes the replay first.
+    pub(crate) fn close_live_streams(&self) {
+        self.live_streams_closed.cancel();
+    }
+
+    /// Completes once [`close_live_streams`](Self::close_live_streams) was called.
+    pub(super) async fn live_streams_closed(&self) {
+        self.live_streams_closed.cancelled().await;
     }
 
     /// Create a new event in the database.

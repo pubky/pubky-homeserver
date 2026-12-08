@@ -38,7 +38,8 @@ pub enum HomeserverAppBuildError {
 /// Homeserver with all bells and whistles.
 /// Core + Admin + Metrics servers.
 ///
-/// When dropped, the homeserver will stop.
+/// When dropped, the homeserver stops without waiting for requests in flight.
+/// To wait for them, call [`HomeserverApp::shutdown`] instead.
 pub struct HomeserverApp {
     context: Arc<AppContext>,
 
@@ -62,6 +63,12 @@ pub struct HomeserverApp {
 }
 
 impl HomeserverApp {
+    /// How long [`shutdown`](Self::shutdown) lets requests in flight finish.
+    ///
+    /// It stays below the 30 seconds Kubernetes waits by default before it
+    /// kills a container that is told to stop.
+    pub const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(25);
+
     /// Run the homeserver with configurations from a data directory.
     pub async fn start_with_persistent_data_dir_path(dir_path: PathBuf) -> Result<Self> {
         let context = AppContext::from_persistent_dir(dir_path).await?;
@@ -116,6 +123,32 @@ impl HomeserverApp {
             _key_republisher: key_republisher,
             _storage_repair: storage_repair,
         })
+    }
+
+    /// Stop the homeserver and let the requests in flight finish.
+    ///
+    /// The servers stop accepting connections at once. Requests in flight get
+    /// [`SHUTDOWN_GRACE_PERIOD`](Self::SHUTDOWN_GRACE_PERIOD) to finish,
+    /// after which their connections are closed. Live event streams are ended
+    /// at once, because they never finish on their own. Returns once every
+    /// server has stopped.
+    pub async fn shutdown(mut self) {
+        self.context.events_service.close_live_streams();
+
+        let grace = Self::SHUTDOWN_GRACE_PERIOD;
+        tokio::join!(
+            self.client_server.graceful_shutdown(grace),
+            async {
+                if let Some(admin_server) = &mut self.admin_server {
+                    admin_server.graceful_shutdown(grace).await;
+                }
+            },
+            async {
+                if let Some(metrics_server) = &mut self.metrics_server {
+                    metrics_server.graceful_shutdown(grace).await;
+                }
+            },
+        );
     }
 
     /// Get the core of the homeserver app.

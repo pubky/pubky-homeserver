@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::observability::Metrics;
+use crate::shared::drain_listener;
 use crate::AppContext;
 use axum::routing::get;
 use axum::Router;
@@ -68,6 +69,12 @@ impl MetricsServer {
     /// Get the socket address the metrics server is listening on.
     pub fn listen_socket(&self) -> SocketAddr {
         self.socket
+    }
+
+    /// Stop accepting connections and wait until the requests in flight have
+    /// finished, for at most `grace`. Call it at most once.
+    pub(crate) async fn graceful_shutdown(&mut self, grace: Duration) {
+        drain_listener(&self.http_handle, &mut self.join_handle, grace).await;
     }
 }
 
