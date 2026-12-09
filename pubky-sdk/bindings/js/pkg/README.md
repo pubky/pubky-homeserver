@@ -122,6 +122,22 @@ const url = resolvePubky(`${userId}/pub/my-cool-app/file.txt`);
 const res = await client.fetch(url);
 ```
 
+By default SDK requests have no deadline, so a server that accepts the connection but never answers holds the request open. Set `requestTimeout` (milliseconds, `1` to `2147483647`) to bound each request:
+
+```js
+const pubky = Pubky.withClient(new Client({ requestTimeout: 30_000 }));
+```
+
+The deadline runs from sending and covers the wait for a response, the response body, event streams and each auth relay long-poll:
+
+- A request with no response, a stalled storage body or a stalled event stream rejects with `RequestError` reason `Timeout`. `putBlob` reports the HTTP error it already received if its error body stalls.
+- A `live()` event stream ends every time the deadline passes. Resubscribe when it ends, or use a client without `requestTimeout` for live subscriptions.
+- An auth flow polls the relay again when a poll times out.
+- In browsers, read a storage body through `response.body` to get that error: `text()` and `json()` reject with a generic `TypeError` instead.
+- In Node the deadline is best effort once the response arrives: it may not end a body that stalls, including an idle event stream, because Node can garbage-collect the abort signal on a `Request`. A request that follows a redirect in Node also loses its deadline. `putBlob` is not affected by either.
+- `client.fetch` does not apply `requestTimeout`. Pass your own `signal`, such as `AbortSignal.timeout(30_000)`, in its `init`; in Node it has the same limits.
+- `pkarr.requestTimeout` is separate and only bounds pkarr relay lookups.
+
 ---
 
 ### Keys
