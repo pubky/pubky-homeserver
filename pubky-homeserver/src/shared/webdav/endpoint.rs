@@ -340,6 +340,12 @@ async fn screen(mut req: Request<Body>, access: DavAccess) -> Result<Request<Bod
         }
     }
 
+    // A conditional header can ride on any verb, including a read, so this is
+    // checked before the verb gate below.
+    if names_an_unparseable_etag(req.headers()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
     // dav-server refuses a verb the share does not take before it reads a
     // body, and its `405` is what tells a file manager the share is
     // read-only. Only an XML verb's body is read and screened here; see
@@ -366,6 +372,43 @@ fn names_several_ranges(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(header::RANGE).iter();
     let first = values.next();
     values.next().is_some() || first.is_some_and(|range| range.as_bytes().contains(&b','))
+}
+
+/// Whether any entity-tag header holds a value that panics dav-server's parser.
+///
+/// dav-server reads `If-Match`, `If-None-Match` and `If-Range` as entity tags
+/// (`If-Range` after trying a date first). A lone `"` is refused before it
+/// reaches that parser: see [`etag_from_str_would_panic`]. `CatchPanicLayer`
+/// would otherwise turn the panic into a `500`, and a `panic = "abort"` build
+/// into a process crash, either reachable by an anonymous caller at will.
+///
+/// The tokenising matches dav-server: it splits `If-Match` and `If-None-Match`
+/// on commas and trims each tag, but hands the whole `If-Range` value to the
+/// parser, so a comma inside an `If-Range` tag is not a token boundary.
+fn names_an_unparseable_etag(headers: &HeaderMap) -> bool {
+    let list_tags = [&header::IF_MATCH, &header::IF_NONE_MATCH]
+        .into_iter()
+        .flat_map(|name| headers.get_all(name))
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim);
+    let range_tags = headers
+        .get_all(header::IF_RANGE)
+        .into_iter()
+        .filter_map(|value| value.to_str().ok());
+    list_tags.chain(range_tags).any(etag_from_str_would_panic)
+}
+
+/// Whether dav-server's `ETag::from_str` panics on `token` rather than
+/// returning an error.
+///
+/// It slices `s[1..s.len() - 1]` once a value both starts and ends with a
+/// quote, having first stripped a `W/` prefix. A lone `"` does both, so the
+/// slice runs from 1 to 0 and panics. This mirrors that condition so the panic
+/// is refused before dav-server is handed the value.
+fn etag_from_str_would_panic(token: &str) -> bool {
+    let tag = token.strip_prefix("W/").unwrap_or(token);
+    tag.starts_with('"') && tag.ends_with('"') && tag.len() < 2
 }
 
 /// Whether dav-server reads an XML request body for `method`.
@@ -1055,6 +1098,66 @@ mod tests {
         server
             .get("/dav/pub/a.txt")
             .add_header(IF_HEADER, "<")
+            .await
+            .assert_text("hello");
+    }
+
+    #[test]
+    fn a_lone_quote_is_the_only_etag_the_parser_panics_on() {
+        // The panic is dav-server's slice `s[1..s.len() - 1]`, reached only
+        // when a value both opens and closes with a quote.
+        assert!(etag_from_str_would_panic("\""));
+        assert!(etag_from_str_would_panic("W/\""));
+        // A well-formed tag, the empty tag and a bare `W/` are all safe.
+        assert!(!etag_from_str_would_panic("\"abc\""));
+        assert!(!etag_from_str_would_panic("W/\"abc\""));
+        assert!(!etag_from_str_would_panic("\"\""));
+        assert!(!etag_from_str_would_panic("W/"));
+        assert!(!etag_from_str_would_panic("*"));
+    }
+
+    #[test]
+    fn an_if_range_tag_is_not_split_on_its_commas() {
+        // dav-server hands the whole If-Range value to the parser, so a comma
+        // inside the tag is not a token boundary and must not be read as a
+        // lone quote. If-Match and If-None-Match, which it does split, still
+        // catch the lone quote.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_RANGE, HeaderValue::from_static(r#"",x""#));
+        assert!(!names_an_unparseable_etag(&headers));
+
+        for name in [header::IF_MATCH, header::IF_NONE_MATCH, header::IF_RANGE] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_static("\""));
+            assert!(names_an_unparseable_etag(&headers));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conditional_header_that_would_panic_the_parser_is_refused() {
+        // dav-server reads each of these as an entity tag, and a lone `"`
+        // panics its parser. The guard refuses it, and the share keeps serving.
+        for header in ["if-match", "if-none-match", "if-range"] {
+            let (server, _dir) = share(DavAccess::ReadOnly).await;
+
+            server
+                .get("/dav/pub/a.txt")
+                .add_header(header, "\"")
+                .await
+                .assert_status(StatusCode::BAD_REQUEST);
+            assert_still_serving(&server).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_valid_conditional_header_is_served() {
+        // The guard refuses only the panicking value, not conditional reads a
+        // browser makes: a well-formed `If-None-Match` still reaches the file.
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+
+        server
+            .get("/dav/pub/a.txt")
+            .add_header("if-none-match", "\"nomatch\"")
             .await
             .assert_text("hello");
     }
