@@ -9,6 +9,9 @@
 //! Recipients are users of this homeserver and authenticate with their normal
 //! grant session, so revoking the grant also stops them from reading their
 //! inbox.
+//!
+//! The two kinds of routes therefore sit in different places of the client
+//! server; see [`InboxRouters`].
 
 mod error;
 mod extract;
@@ -21,7 +24,7 @@ use axum::{
     http::{header::CACHE_CONTROL, request::Parts, StatusCode},
     middleware,
     response::Response,
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use pubky_common::{auth::custom_pop::CustomPop, inbox as wire};
@@ -45,8 +48,7 @@ use super::{
 };
 use crate::client_server::{
     auth::{
-        grant::session::GrantSession,
-        grant::{middleware::GrantAuthenticationLayer, service_error::AuthServiceError},
+        grant::{service_error::AuthServiceError, session::GrantSession},
         AuthSession, AuthState,
     },
     cache_policy::CACHE_CONTROL_NO_STORE,
@@ -63,34 +65,51 @@ struct InboxRoutes {
     shutdown: CancellationToken,
 }
 
-/// The `/inbox/...` routes. Waiting fetches end when `shutdown` is cancelled.
-pub(super) fn router(inbox: Inbox, auth: AuthState, shutdown: CancellationToken) -> Router {
-    // Only the recipient's routes resolve grant sessions. A send carries its
-    // own proof and needs no account here.
-    let grant_authentication = GrantAuthenticationLayer::new(auth.clone());
+/// The `/inbox/...` routes, split by where the client server merges them.
+pub(crate) struct InboxRouters {
+    /// The route of senders. Merge it outside the client server's
+    /// middleware: a send carries its own proof, not a grant bearer, and the
+    /// inbox applies its own limits to it.
+    pub send: Router,
+    /// The routes of recipients, which fetch and acknowledge. Merge them
+    /// inside the client server's middleware: it resolves their grant
+    /// session, and applies the operator's `drive.rate_limits` to them like
+    /// to any other request with a session.
+    pub recipient: Router,
+}
+
+/// The `/inbox/...` routes. Recipients' sessions are rechecked through
+/// `auth`, and waiting fetches end when `shutdown` is cancelled.
+pub(super) fn routers(inbox: Inbox, auth: AuthState, shutdown: CancellationToken) -> InboxRouters {
     let routes = InboxRoutes {
         inbox,
         auth,
         shutdown,
     };
-    Router::new()
-        .route(
-            wire::PINGS_ROUTE,
-            post(send_ping.layer(DefaultBodyLimit::max(SEND_BODY_MAX_BYTES)))
-                .get(fetch_pings.layer(grant_authentication.clone()))
-                .fallback(method_not_allowed),
-        )
+    // Sending and fetching share a path, and the client server merges their
+    // method routers. Only one of two merged method routers can have a
+    // fallback, so the send's answers that path's unsupported methods.
+    let send = Router::new().route(
+        wire::PINGS_ROUTE,
+        post(send_ping.layer(DefaultBodyLimit::max(SEND_BODY_MAX_BYTES)))
+            .fallback(method_not_allowed),
+    );
+    let recipient = Router::new()
+        .route(wire::PINGS_ROUTE, get(fetch_pings))
         .route(
             wire::ACKNOWLEDGMENTS_ROUTE,
-            post(
-                acknowledge_pings
-                    .layer(grant_authentication)
-                    .layer(DefaultBodyLimit::max(ACK_BODY_MAX_BYTES)),
-            )
-            .fallback(method_not_allowed),
-        )
-        .layer(middleware::map_response(no_store))
-        .with_state(routes)
+            post(acknowledge_pings.layer(DefaultBodyLimit::max(ACK_BODY_MAX_BYTES)))
+                .fallback(method_not_allowed),
+        );
+    let finish = |router: Router<InboxRoutes>| {
+        router
+            .layer(middleware::map_response(no_store))
+            .with_state(routes.clone())
+    };
+    InboxRouters {
+        send: finish(send),
+        recipient: finish(recipient),
+    }
 }
 
 /// Every inbox response is personal: it holds pings, or says something

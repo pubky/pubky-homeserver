@@ -347,14 +347,22 @@ connection of the inbox's pool. Two things bound that:
 Each replica opens up to 5 PostgreSQL connections for the inbox: the 4 of its
 pool, and one that listens for new pings.
 
-#### The proxy limits requests per network
+#### Fetches and acknowledgments are limited like other requests
 
 The inbox doesn't limit fetches or acknowledgments per network. Each costs a
-session lookup before its own query. That lookup uses the homeserver's pool,
-not the inbox's, so one network that floods them could still take the
-homeserver's connections. The operator's reverse proxy
-limits requests per network instead, as for the rest of the homeserver. The
-operator's `drive.rate_limits` don't apply to the inbox routes.
+session lookup before its own query, like any other request with a grant
+session, and that lookup uses the homeserver's pool, not the inbox's. So one
+network that floods them could still take the homeserver's connections, as it
+could with requests to any other route
+([#927](https://github.com/pubky/pubky-homeserver/issues/927)).
+
+These two routes therefore pass the same middleware as the rest of the
+homeserver, and the operator limits them in the same two ways: with the
+reverse proxy, or with `drive.rate_limits` rules for `GET /inbox/pings` and
+`POST /inbox/pings/ack`. A rule is checked before the session lookup. Use
+`key = "ip"`: a rule with `key = "user"` takes the user from the request's
+host or `pubky-host` header, which the SDKs send, and rejects a request
+without one. Sends keep the inbox's own limits, and no rule applies to them.
 
 ## Design rules
 

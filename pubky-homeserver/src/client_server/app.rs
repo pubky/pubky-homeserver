@@ -313,21 +313,30 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
             website::serve,
         ));
 
+    let inbox = state
+        .context
+        .inbox
+        .as_ref()
+        .map(|inbox| inbox.routers(auth_state_for_inbox, state.shutdown.clone()));
+    let (inbox_send, inbox_recipient) = match inbox {
+        Some(routers) => (routers.send, routers.recipient),
+        None => (Router::new(), Router::new()),
+    };
+
     let app = base()
         .merge(tenants::router(state.context.metrics.clone()))
         .with_state(state.clone())
         .merge(auth::base_router(auth_state.clone()))
         .merge(auth::tenant_router(auth_state))
+        // Recipients fetch and acknowledge with a grant session, like any
+        // other request of a signed-in user.
+        .merge(inbox_recipient)
         .layer(middleware)
         // Keep feature discovery independent of authentication and database-backed quotas.
-        .route("/info", get(info::get).with_state(state.clone()));
-    // The inbox authenticates its own requests: a send carries a signed
-    // proof, not a grant bearer, and the recipients' routes resolve grant
-    // sessions themselves.
-    let app = match &state.context.inbox {
-        Some(inbox) => app.merge(inbox.router(auth_state_for_inbox, state.shutdown.clone())),
-        None => app,
-    };
+        .route("/info", get(info::get).with_state(state.clone()))
+        // A send authenticates itself with a signed proof, not a grant
+        // bearer, and the inbox applies its own limits to it.
+        .merge(inbox_send);
 
     // Resolve the target before tracing and authentication. Valid `/storage/...`
     // requests are therefore logged using their Pubky URL, and website requests

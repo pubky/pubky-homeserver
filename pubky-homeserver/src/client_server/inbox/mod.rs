@@ -127,11 +127,11 @@ use std::sync::Arc;
 // The `[inbox]` configuration checks its send rates against these.
 pub(crate) use self::limits::{SENDS_PER_SENDER_PER_MINUTE, SEND_BURST_PER_SENDER};
 
-use axum::Router;
 use pubky_common::crypto::{Keypair, PublicKey};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+pub(crate) use self::http::InboxRouters;
 use self::{
     capacity::PingCapacity,
     client_ip_hash::IpHashPepper,
@@ -248,13 +248,11 @@ impl Inbox {
             .connect_lazy_with((*homeserver_db.connect_options()).clone())
     }
 
-    /// The `/inbox/...` routes. Recipients' grant sessions resolve through
-    /// `auth`. Waiting fetches end when `shutdown` is cancelled.
-    ///
-    /// Merge them outside the client server's middleware: sends carry no
-    /// grant bearer, and the routes apply their own limits.
-    pub(crate) fn router(&self, auth: AuthState, shutdown: CancellationToken) -> Router {
-        http::router(self.clone(), auth, shutdown)
+    /// The `/inbox/...` routes; [`InboxRouters`] says where the client server
+    /// merges each. Recipients' grant sessions are rechecked through `auth`.
+    /// Waiting fetches end when `shutdown` is cancelled.
+    pub(crate) fn routers(&self, auth: AuthState, shutdown: CancellationToken) -> InboxRouters {
+        http::routers(self.clone(), auth, shutdown)
     }
 }
 

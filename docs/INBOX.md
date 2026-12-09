@@ -443,6 +443,11 @@ The SDKs report them as server errors with the status, a message that ends
 with the body, and the `Retry-After` delay. To branch on the `code`, parse the
 JSON at the end of the message.
 
+One response isn't in this format: if the operator limits how often a network
+fetches or acknowledges, a request over that limit gets a `429` with a
+`Retry-After` delay and a plain-text body, like a rate-limited storage
+request. Wait for the delay before you retry.
+
 These responses depend on the state of the inbox, the limits, or your session:
 
 | Response | Meaning and what to do |

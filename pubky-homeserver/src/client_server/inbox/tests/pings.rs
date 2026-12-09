@@ -11,6 +11,7 @@ use super::support::{inbox_path, ping, TestApp, TestRecipient, TestSender};
 use crate::client_server::inbox::limits::{
     MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT, STATEMENT_TIMEOUT,
 };
+use crate::shared::quota::{GlobPattern, HttpMethod, LimitKeyType, PathLimit};
 
 /// A waiting fetch rechecks the database every 5 seconds. One that returns
 /// within this time was woken by a notification.
@@ -195,6 +196,41 @@ async fn an_unsupported_method_gets_the_inbox_error_envelope() {
             .unwrap();
         assert!(allowed.contains("POST"), "{allowed}");
     }
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn the_operators_rate_limits_cover_fetches_and_acknowledgments_but_not_sends() {
+    let once_a_minute = |method: Method, path: &str| PathLimit {
+        path: GlobPattern::new(path),
+        method: HttpMethod(method),
+        quota: "1r/m".parse().unwrap(),
+        key: LimitKeyType::Ip,
+        burst: None,
+        whitelist: Vec::new(),
+    };
+    let app = TestApp::with_config(|config| {
+        config.drive.rate_limits = vec![
+            once_a_minute(Method::POST, "/inbox/pings"),
+            once_a_minute(Method::GET, "/inbox/pings"),
+            once_a_minute(Method::POST, "/inbox/pings/ack"),
+        ];
+    })
+    .await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+
+    // Sends have the inbox's own limits, and no rule applies to them.
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "y")).await;
+
+    let pings = app.pending(&recipient).await;
+    let second_fetch = app.fetch(&recipient.grant_token, "").await;
+    assert_eq!(second_fetch.status, StatusCode::TOO_MANY_REQUESTS);
+
+    let acknowledgment = app.acknowledge(&recipient.grant_token, &pings).await;
+    assert_eq!(acknowledgment.status, StatusCode::NO_CONTENT);
+    let second_acknowledgment = app.acknowledge(&recipient.grant_token, &pings).await;
+    assert_eq!(second_acknowledgment.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]

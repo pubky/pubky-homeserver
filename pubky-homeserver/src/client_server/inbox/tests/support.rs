@@ -72,10 +72,16 @@ impl TestApp {
 
     /// An app whose `[inbox]` settings `configure` changes.
     pub async fn with_inbox_config(configure: impl FnOnce(&mut InboxToml)) -> Self {
+        Self::with_config(|config| configure(&mut config.inbox)).await
+    }
+
+    /// An app whose configuration `configure` changes. It starts without
+    /// `drive.rate_limits`.
+    pub async fn with_config(configure: impl FnOnce(&mut ConfigToml)) -> Self {
         let context = AppContext::test_with_config(|config: &mut ConfigToml| {
             // The default /account and /signup_tokens limits don't concern the inbox.
             config.drive.rate_limits.clear();
-            configure(&mut config.inbox);
+            configure(config);
         })
         .await;
         Self::with_context(context)

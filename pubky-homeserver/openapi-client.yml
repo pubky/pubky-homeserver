@@ -120,11 +120,13 @@ info:
       acknowledging need write capability on it, fetching read capability, so
       each app handles only its own pings.
 
-    Inbox routes return errors as `InboxError` JSON with a stable `code`, carry
-    `Cache-Control: no-store`, and apply their own limits per client network
-    instead of the operator's path limits below. A method that an inbox route
-    doesn't support gets `405 method_not_allowed` with an `Allow` header. A
-    homeserver whose `/info` doesn't list `inbox` has no inbox routes.
+    Inbox routes return errors as `InboxError` JSON with a stable `code` and
+    carry `Cache-Control: no-store`. Sends apply their own limits per client
+    network instead of the operator's path limits below. Fetches and
+    acknowledgments are subject to those path limits, whose `429` isn't
+    `InboxError` JSON. A method that an inbox route doesn't support gets
+    `405 method_not_allowed` with an `Allow` header. A homeserver whose
+    `/info` doesn't list `inbox` has no inbox routes.
 
     ## Rate Limits
 
