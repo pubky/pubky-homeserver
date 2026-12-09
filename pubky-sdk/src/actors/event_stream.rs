@@ -85,7 +85,7 @@
 //! ```
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use std::{io::Cursor, num::NonZeroUsize, pin::Pin};
 
 use crate::PublicKey;
@@ -727,9 +727,10 @@ fn parse_sse_event(sse: &MessageEvent) -> Result<Event> {
 /// The time is advisory, so a value this SDK cannot read is `None` rather than an
 /// error: an error would make the stream skip an otherwise valid event.
 fn parse_event_time(rfc3339: &str) -> Option<SystemTime> {
-    OffsetDateTime::parse(rfc3339, &Rfc3339)
-        .ok()
-        .map(SystemTime::from)
+    let event_time = OffsetDateTime::parse(rfc3339, &Rfc3339).ok()?;
+    // `SystemTime::from(OffsetDateTime)` panics on WASM for a time before the epoch.
+    let since_epoch = Duration::try_from(event_time - OffsetDateTime::UNIX_EPOCH).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(since_epoch)
 }
 
 /// Decode a base64-encoded content hash into a Hash.
@@ -774,7 +775,6 @@ mod tests {
         capabilities::{Capabilities, Capability},
         session::CookieSessionRecord,
     };
-    use std::time::Duration;
 
     /// Helper to create an SSE event for testing
     fn make_sse(event: &str, data: &str) -> MessageEvent {
@@ -829,17 +829,27 @@ mod tests {
 
     #[test]
     fn parse_event_time_as_rfc3339() {
-        let sse = make_sse(
-            "DEL",
-            "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1\nevent_time: 2026-10-22T10:11:12.123456+00:00",
-        );
+        let cases = [
+            ("2026-10-22T10:11:12.123456+00:00", 1_792_663_872_123_456),
+            ("2026-10-22T10:11:12.123456Z", 1_792_663_872_123_456),
+            ("2026-10-22T10:11:12Z", 1_792_663_872_000_000),
+        ];
+        for (value, unix_micros) in cases {
+            let sse = make_sse(
+                "DEL",
+                &format!(
+                    "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1\nevent_time: {value}"
+                ),
+            );
 
-        let event = parse_sse_event(&sse).unwrap();
+            let event = parse_sse_event(&sse).unwrap();
 
-        assert_eq!(
-            event.event_time,
-            Some(SystemTime::UNIX_EPOCH + Duration::from_micros(1_792_663_872_123_456))
-        );
+            assert_eq!(
+                event.event_time,
+                Some(SystemTime::UNIX_EPOCH + Duration::from_micros(unix_micros)),
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -861,6 +871,8 @@ mod tests {
             "1792663872123",
             "2026-10-22T10:11:12",
             "2026-13-01T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "0000-01-01T00:00:00Z",
         ] {
             let sse = make_sse(
                 "DEL",
