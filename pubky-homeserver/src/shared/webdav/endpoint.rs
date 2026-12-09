@@ -323,8 +323,10 @@ impl DavEndpoint {
 /// dav-server parses a request body into an XML tree with no limit on nesting
 /// or on namespaces, and with `DOCTYPE` entity definitions honoured. A small
 /// hostile body can overflow the stack, which aborts the whole process, or
-/// take gigabytes of memory. A body outside the share's [`BodyBudget`] is
-/// `400`, or `413` when it is too large. No WebDAV client sends one.
+/// take gigabytes of memory. Only the verbs in [`parses_xml_body`] reach that
+/// parser, so only their body is read here: it must carry no `DOCTYPE` and fit
+/// the share's [`BodyBudget`], or it is `400`, or `413` when it is too large.
+/// No WebDAV client sends one that does not.
 async fn screen(mut req: Request<Body>, access: DavAccess) -> Result<Request<Body>, StatusCode> {
     let headers = req.headers_mut();
     headers.remove(LITMUS_HEADER);
@@ -340,9 +342,9 @@ async fn screen(mut req: Request<Body>, access: DavAccess) -> Result<Request<Bod
 
     // dav-server refuses a verb the share does not take before it reads a
     // body, and its `405` is what tells a file manager the share is
-    // read-only. An upload is streamed to storage and never parsed.
-    let is_upload = req.method() == Method::PUT || req.method() == Method::PATCH;
-    if !access.allows(req.method()) || is_upload {
+    // read-only. Only an XML verb's body is read and screened here; see
+    // `parses_xml_body`.
+    if !access.allows(req.method()) || !parses_xml_body(req.method()) {
         return Ok(req);
     }
 
@@ -351,7 +353,9 @@ async fn screen(mut req: Request<Body>, access: DavAccess) -> Result<Request<Bod
     let body = body::to_bytes(body, budget.bytes)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    if !is_within_budget(&body, budget) {
+    // The `DOCTYPE` check reads the raw bytes, before the parser, because the
+    // parser does its damage while it reads: see `declares_a_doctype`.
+    if declares_a_doctype(&body) || !is_within_budget(&body, budget) {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(Request::from_parts(parts, Body::from(body)))
@@ -364,14 +368,53 @@ fn names_several_ranges(headers: &HeaderMap) -> bool {
     values.next().is_some() || first.is_some_and(|range| range.as_bytes().contains(&b','))
 }
 
-/// Whether dav-server can build an XML tree from `body` within `budget`, and
-/// without a `DOCTYPE`.
+/// Whether dav-server reads an XML request body for `method`.
+///
+/// dav-server 0.11 builds an XML tree only for these verbs. A body on any
+/// other verb goes unparsed: a non-empty one is dav-server's own `415`, and
+/// `PUT`/`PATCH` stream to storage. So these are the only verbs whose body is
+/// screened, and `GET`, `HEAD` and `OPTIONS` never reach the parser.
+///
+/// dav-server also parses `REPORT`, `MKCALENDAR` and `MKADDRESSBOOK`, but only
+/// under its `caldav`/`carddav` features, which are off here; without them
+/// those verbs are `501` and never parse a body. Enabling either feature
+/// would need those verbs added to this list, or their bodies would reach the
+/// parser unscreened.
+fn parses_xml_body(method: &Method) -> bool {
+    matches!(method.as_str(), "PROPFIND" | "PROPPATCH" | "LOCK")
+}
+
+/// The bytes that open a document type declaration.
+const DOCTYPE: &[u8] = b"<!DOCTYPE";
+
+/// Whether `body` opens a `DOCTYPE`, read from the raw bytes before parsing.
+///
+/// A `DOCTYPE` internal subset can define entities that reference one another.
+/// dav-server's parser (`xml` 1.4) appends a parameter entity's value to its
+/// buffer the moment it reads a reference to it, and no length or depth limit
+/// applies on that path. A few nested definitions, each ten times the last,
+/// expand to gigabytes while the subset is still being read — before the
+/// `Doctype` event by which [`is_within_budget`] could refuse it. So the only
+/// safe check is one that never parses.
+///
+/// `xml` reads a body with no NUL byte as UTF-8, ISO-8859-1 or US-ASCII, and
+/// an `encoding=` declaration can only choose among those; in all three
+/// `<!DOCTYPE` is these same bytes. It reads UTF-16, in which they are not,
+/// only on finding a byte-order mark, and UTF-16 puts a NUL beside every
+/// ASCII byte. So a NUL byte is refused, which rules UTF-16 out, and the rest
+/// is scanned for the literal.
+fn declares_a_doctype(body: &[u8]) -> bool {
+    body.contains(&0) || body.windows(DOCTYPE.len()).any(|window| window == DOCTYPE)
+}
+
+/// Whether dav-server can build an XML tree from `body` within `budget`.
 ///
 /// This reads the body with the parser dav-server uses, configured as
 /// `xmltree` configures it, so the two cannot disagree about where an element
 /// starts. It reads events one at a time and keeps only counts, and it stops
-/// at the first element over budget and at a `DOCTYPE`, which comes before
-/// any content that could reference an entity.
+/// at the first element over budget. [`declares_a_doctype`] has already
+/// refused a `DOCTYPE`, so the parser here only ever sees a body with none;
+/// the `Doctype` arm below is a backstop that should be unreachable.
 fn is_within_budget(body: &[u8], budget: BodyBudget) -> bool {
     let config = ParserConfig::new().ignore_comments(false);
     let mut depth = 0usize;
@@ -898,18 +941,66 @@ mod tests {
             .assert_status(StatusCode::MULTI_STATUS);
     }
 
+    /// A `DOCTYPE` whose parameter entities reference one another, each four
+    /// times the last. dav-server's parser expands these as it reads the
+    /// internal subset, so each line multiplies the memory the last asked for.
+    /// This is the attack `declares_a_doctype` refuses before any parsing
+    /// begins; the factor is kept small so the body stays harmless even to a
+    /// parser that was handed it by mistake.
+    fn nested_entity_doctype() -> String {
+        let mut dtd = String::from(r#"<!ENTITY % e0 "aaaa">"#);
+        for level in 1..=6 {
+            let references = format!("%e{};", level - 1).repeat(4);
+            dtd += &format!(r#"<!ENTITY % e{level} "{references}">"#);
+        }
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE d [{dtd}]><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#
+        )
+    }
+
+    #[test]
+    fn a_doctype_is_refused_from_its_bytes_whatever_it_would_cost() {
+        // `declares_a_doctype` never parses, so it costs the same whatever the
+        // entities inside would expand to: the amplifying body is refused as
+        // cheaply as a bare one.
+        assert!(declares_a_doctype(nested_entity_doctype().as_bytes()));
+        assert!(declares_a_doctype(
+            br#"<?xml version="1.0"?><!DOCTYPE d []><d/>"#
+        ));
+        // UTF-16 spells the literal across NUL bytes; the NUL check refuses it.
+        assert!(declares_a_doctype(b"<\0!\0D\0O\0C\0T\0Y\0P\0E\0"));
+        // An ordinary PROPFIND body has neither a DOCTYPE nor a NUL.
+        assert!(!declares_a_doctype(
+            br#"<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#
+        ));
+    }
+
     #[tokio::test]
     async fn a_body_with_a_doctype_is_refused() {
-        // A DOCTYPE can define entities, and dav-server's parser expands them
-        // with no limit on the total. No WebDAV client sends one.
+        // The amplifying body reaches `screen`, which refuses it from its raw
+        // bytes before the parser runs, and the share keeps serving.
         let (server, _dir) = share(DavAccess::ReadOnly).await;
-        let body = r#"<?xml version="1.0"?>
-            <!DOCTYPE propfind [<!ENTITY e "x">]>
-            <D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#;
 
-        let response = propfind_with_body(&server, body.to_string()).await;
+        let response = propfind_with_body(&server, nested_entity_doctype()).await;
 
         response.assert_status(StatusCode::BAD_REQUEST);
+        assert_still_serving(&server).await;
+    }
+
+    #[tokio::test]
+    async fn a_read_verbs_body_is_left_to_dav_server_unparsed() {
+        // GET is not one of `parses_xml_body`'s verbs, so the screen neither
+        // reads nor parses its body: a DOCTYPE here is never expanded.
+        // dav-server answers a body it will not read with `415`, not the `400`
+        // of a parsed-and-refused one, which shows the screen let it through.
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+
+        let response = server
+            .method(Method::GET, "/dav/pub/a.txt")
+            .bytes(nested_entity_doctype().into())
+            .await;
+
+        response.assert_status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_still_serving(&server).await;
     }
 
