@@ -28,12 +28,15 @@ origin:
   | Header | Used for |
   | --- | --- |
   | `Retry-After` | The wait time on a `429 Too Many Requests` from the rate limiter. |
+  | `Pubky-Next-Cursor` | The last grant ID in a page of the grant list. The SDK sends it back to fetch the next page. |
+  | `Pubky-Page-Limit` | The page size applied to a page of the grant list. |
   | `Lock-Token` | The token of a granted WebDAV lock. The SDK sends it back to unlock. |
   | `Timeout` | How long a granted WebDAV lock lasts. |
 
   By default, a page can only read a few safelisted headers, such as
   `Content-Type`, from a cross-origin response. Without this list, the
-  browser SDK can't read a granted lock and fails to lock files.
+  browser SDK can't read a granted lock and fails to lock files, and it
+  reads only the first page of the grant list.
 
 ## Handle CORS in nginx
 
@@ -58,7 +61,7 @@ To let nginx handle CORS:
 
    map $http_origin $cors_expose_headers {
        ""      "";
-       default "Retry-After, Lock-Token, Timeout";
+       default "Retry-After, Pubky-Next-Cursor, Pubky-Page-Limit, Lock-Token, Timeout";
    }
    ```
 
@@ -114,14 +117,15 @@ To let nginx handle CORS:
    `Access-Control-Allow-Headers: authorization`. If a header appears twice,
    the homeserver still has `cors_enabled = true`.
 
-1. Check that a normal request exposes the lock and rate-limit headers:
+1. Check that a normal request exposes the rate-limit, grant-list, and lock
+   headers:
 
    ```sh
    curl -si https://homeserver.example.com/info -H "Origin: https://app.example"
    ```
 
    The response includes
-   `Access-Control-Expose-Headers: Retry-After, Lock-Token, Timeout`.
+   `Access-Control-Expose-Headers: Retry-After, Pubky-Next-Cursor, Pubky-Page-Limit, Lock-Token, Timeout`.
 
 ## Simplify once credentials are gone
 
