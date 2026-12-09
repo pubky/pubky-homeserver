@@ -2,10 +2,10 @@
 //!
 //! A fetch or an acknowledgment runs one short query. While the database is
 //! slow, each one holds a pooled connection for as long as its query takes,
-//! and together they could take every connection the sends leave free and
-//! stall file storage. So their queries run in at most a quarter of the pool.
-//! Sends use at most half; see [`SendQueues`](super::send_queue::SendQueues).
-//! The rest stays free for everything else the homeserver does.
+//! and together they could take every connection the sends leave free. So
+//! their queries run in at most a quarter of the inbox's pool. Sends use at
+//! most half; see [`SendQueues`](super::send_queue::SendQueues). The rest
+//! stays free for the inbox's background tasks.
 //!
 //! Waits are bounded: a request that gets no slot within the timeout gives
 //! up, like one that gets no pooled connection in time.

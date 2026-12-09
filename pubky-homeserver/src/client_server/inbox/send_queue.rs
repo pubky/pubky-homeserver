@@ -5,7 +5,8 @@
 //! waits. Concurrent sends that share one of them could take every connection
 //! that way and stall all other requests. So sends wait here first, in memory:
 //! one at a time per sender and per recipient, in [`KeyedQueues`] of at most
-//! [`SEND_QUEUE_MAX_LENGTH`] sends, and only up to half the pool at once.
+//! [`SEND_QUEUE_MAX_LENGTH`] sends, and only up to half the inbox's pool at
+//! once.
 //!
 //! Waits are bounded too: a send that doesn't get its turn within the turn
 //! timeout gives up, like a request that gets no pooled connection in time.
@@ -44,8 +45,8 @@ impl From<QueueFull> for NoSendTurn {
 pub(crate) struct SendQueues {
     senders: KeyedQueues<PublicKey>,
     recipients: KeyedQueues<PublicKey>,
-    /// Limits concurrent send transactions to half the pool, so sends always
-    /// leave connections for everything else.
+    /// Limits concurrent send transactions to half the inbox's pool, so sends
+    /// always leave connections for fetches and acknowledgments.
     transaction_slots: Arc<Semaphore>,
     /// How long a send waits for its turn before it gives up.
     turn_timeout: Duration,

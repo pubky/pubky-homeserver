@@ -277,7 +277,7 @@ impl AppContext {
         .map_err(AppContextBuildError::Storage)?;
         let pkarr_builder = Self::build_pkarr_builder_from_config(&config)?;
         let inbox = if config.inbox.enabled {
-            let inbox = Inbox::start(sql_db.pool().clone(), &keypair, &config.inbox, &metrics)
+            let inbox = Inbox::start(sql_db.pool(), &keypair, &config.inbox, &metrics)
                 .await
                 .map_err(AppContextBuildError::Inbox)?;
             Some(inbox)

@@ -102,7 +102,7 @@ pub(crate) async fn inbox_is_open(
 /// because a lock would make all sends from one origin run one at a time, and
 /// all users behind one shared address wait for each other. Concurrent sends
 /// from one origin therefore don't see each other's pings, and can exceed its
-/// limits by the number of sends in progress, at most half the pool per
+/// limits by the number of sends in progress, at most half the inbox's pool per
 /// instance.
 pub(crate) async fn count_pending_pings(
     transaction: &mut PgConnection,

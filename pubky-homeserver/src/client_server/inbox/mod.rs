@@ -129,13 +129,16 @@ pub(crate) use self::limits::{SENDS_PER_SENDER_PER_MINUTE, SEND_BURST_PER_SENDER
 
 use axum::Router;
 use pubky_common::crypto::{Keypair, PublicKey};
-use sqlx::PgPool;
+use sqlx::{postgres::PgPoolOptions, PgPool};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use self::{
     capacity::PingCapacity,
     client_ip_hash::IpHashPepper,
-    limits::{QUERY_SLOT_TIMEOUT, SEND_TURN_TIMEOUT},
+    limits::{
+        POOL_ACQUIRE_TIMEOUT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT, SEND_TURN_TIMEOUT,
+        STATEMENT_TIMEOUT,
+    },
     long_polls::LongPolls,
     metrics::InboxMetrics,
     notifier::PingNotifier,
@@ -153,6 +156,7 @@ use crate::{client_server::auth::AuthState, observability::Metrics, InboxToml};
 /// The use cases are in [`service`].
 #[derive(Clone)]
 pub(crate) struct Inbox {
+    /// The inbox's own pool; see [`Inbox::connect_own_pool`].
     db: PgPool,
     /// The audience every ping proof must name.
     homeserver: PublicKey,
@@ -171,22 +175,24 @@ pub(crate) struct Inbox {
 }
 
 impl Inbox {
-    /// Starts the inbox's background tasks: the ping notifier, which holds
-    /// one dedicated database connection, the refresh of the pending-ping
-    /// count, the pruning of the send rates, and the cleanup of expired
-    /// pings. The proofs senders sign must name `keypair`'s public key, and
-    /// the client IP hashes are keyed with a secret derived from it.
+    /// Opens the inbox's own connection pool to the database of
+    /// `homeserver_db`, and starts the inbox's background tasks: the ping
+    /// notifier, which holds one more dedicated connection, the refresh of
+    /// the pending-ping count, the pruning of the send rates, and the cleanup
+    /// of expired pings. The proofs senders sign must name `keypair`'s public
+    /// key, and the client IP hashes are keyed with a secret derived from it.
     ///
     /// `config` must be valid; see [`InboxToml::validate`].
     ///
     /// # Errors
     /// Fails if the notifier can't connect or the pings can't be counted.
     pub(crate) async fn start(
-        db: PgPool,
+        homeserver_db: &PgPool,
         keypair: &Keypair,
         config: &InboxToml,
         metrics: &Metrics,
     ) -> Result<Self, sqlx::Error> {
+        let db = Self::connect_own_pool(homeserver_db);
         let stop = CancellationToken::new();
         // Also stops the tasks started so far if a later step fails.
         let stop_background_tasks = stop.clone().drop_guard();
@@ -194,7 +200,6 @@ impl Inbox {
 
         let notifier = PingNotifier::start(&db, inbox_metrics.clone(), stop.clone()).await?;
         let capacity = PingCapacity::start(&db, config, stop.clone()).await?;
-        let pool_size = db.options().get_max_connections();
         tokio::spawn(cleanup::run_cleanup_worker(
             db.clone(),
             inbox_metrics.clone(),
@@ -209,13 +214,38 @@ impl Inbox {
             long_polls: LongPolls::new(inbox_metrics.clone()),
             capacity,
             send_rate_limit: SendRateLimit::start(config, stop.clone()),
-            send_queues: SendQueues::new(pool_size, SEND_TURN_TIMEOUT),
-            query_slots: QuerySlots::new(pool_size, QUERY_SLOT_TIMEOUT),
+            send_queues: SendQueues::new(POOL_CONNECTIONS, SEND_TURN_TIMEOUT),
+            query_slots: QuerySlots::new(POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT),
             ip_hash_pepper: IpHashPepper::derive_from(keypair),
             ttl_policy: TtlPolicy::new(config),
             metrics: inbox_metrics,
             _stop_background_tasks: Arc::new(stop_background_tasks),
         })
+    }
+
+    /// The pool every inbox query runs in, with [`POOL_CONNECTIONS`]
+    /// connections to the database of `homeserver_db`. It opens them when
+    /// they're first needed.
+    ///
+    /// The inbox doesn't use the homeserver's pool, so that file storage and
+    /// sign-in keep their connections however slow the pings table is. A
+    /// share of one pool wouldn't do: a cancelled request frees its share at
+    /// once, while its connection stays busy until its statement ends.
+    /// [`STATEMENT_TIMEOUT`] ends such statements.
+    fn connect_own_pool(homeserver_db: &PgPool) -> PgPool {
+        PgPoolOptions::new()
+            .max_connections(POOL_CONNECTIONS)
+            .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+            .after_connect(|connection, _| {
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                        .bind(STATEMENT_TIMEOUT.as_millis().to_string())
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_lazy_with((*homeserver_db.connect_options()).clone())
     }
 
     /// The `/inbox/...` routes. Recipients' grant sessions resolve through

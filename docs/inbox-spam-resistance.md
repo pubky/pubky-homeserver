@@ -294,18 +294,22 @@ and keeps no record of the proofs it has seen.
 - **Recording proofs would cost a database write per send**, and a table that
   free identities could fill.
 
-#### Inbox requests can't take the connection pool
+#### Inbox requests can't take the homeserver's connections
+
+The inbox runs its queries in a connection pool of its own, with 4
+connections. File storage and sign-in use the homeserver's pool, so they keep
+their connections however slow the pings table is.
 
 Every send takes the advisory locks of its sender and its recipient. A request
 that waited for one in the database would hold a pooled connection while
-waiting, so a burst could take every connection the homeserver has. Sends wait
+waiting, so a burst could take every connection the inbox has. Sends wait
 for their turn in memory first:
 
 - One send at a time runs per sender and per recipient. The others wait
   without a connection, in arrival order.
 - At most 32 sends per sender and per recipient can be in progress. The next
   one gets `429 rate_limited` right away.
-- All sends together use at most half the pool.
+- All sends together use at most half the inbox's pool.
 - A request that doesn't get its turn within 5 seconds fails with
   `503 storage_unavailable` instead of piling up.
 
@@ -313,10 +317,9 @@ The advisory locks stay, for correctness across replicas.
 
 Fetches and acknowledgments take no locks and run one short query each. While
 the database is slow, each query still holds a connection for as long as it
-takes, so their queries share a quarter of the pool, and at least one
-connection. A query that gets none within 5 seconds fails with
-`503 storage_unavailable`. A waiting fetch holds a connection only while it
-checks for pings, not while it waits.
+takes, so their queries share a quarter of the inbox's pool. A query that
+gets no share within 5 seconds fails with `503 storage_unavailable`. A waiting
+fetch holds a connection only while it checks for pings, not while it waits.
 
 A send that a full inbox rejects runs one more query, which measures the inbox
 for the metrics. That query takes one of the connections of fetches and
@@ -325,17 +328,31 @@ Otherwise the inbox goes unmeasured. Sends need no account, so if they waited
 in line there, a flood of them could keep recipients from fetching and
 acknowledging.
 
-The pool has 10 connections. Two listeners outside the inbox each hold one of
-them, for storage events and for grant revocations. Sends use up to 5 and these
-queries up to 2. That leaves 1 for file storage and sign-in, however slow the
-pings table is.
+So sends use up to 2 connections and these queries 1. The fourth is for the
+inbox's background tasks, which count the pending pings and delete the
+expired ones. Inbox statements take milliseconds, so few connections carry
+many requests.
+
+These shares hold only while requests run to their end. A request that is
+cancelled, for example because its client disconnects, frees its turn or its
+slot at once, but its connection stays busy until its statement ends. Clients
+that retry while a lock stalls the pings table can therefore take every
+connection of the inbox's pool. Two things bound that:
+
+- The pool is the inbox's own, so only inbox requests wait. One that gets no
+  connection within 5 seconds fails with `503 storage_unavailable`.
+- PostgreSQL cancels every statement on the inbox's pool after 30 seconds,
+  lock waits included, so the connections come back.
+
+Each replica opens up to 5 PostgreSQL connections for the inbox: the 4 of its
+pool, and one that listens for new pings.
 
 #### The proxy limits requests per network
 
 The inbox doesn't limit fetches or acknowledgments per network. Each costs a
-session lookup before its own query, and the share of the pool above doesn't
-cover that lookup, so one network that floods them could still take the
-connection pool. The operator's reverse proxy
+session lookup before its own query. That lookup uses the homeserver's pool,
+not the inbox's, so one network that floods them could still take the
+homeserver's connections. The operator's reverse proxy
 limits requests per network instead, as for the rest of the homeserver. The
 operator's `drive.rate_limits` don't apply to the inbox routes.
 

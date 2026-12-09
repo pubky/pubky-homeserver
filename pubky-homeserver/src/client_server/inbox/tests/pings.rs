@@ -8,7 +8,9 @@ use pubky_common::{capabilities::Capability, crypto::Keypair};
 use serde_json::{json, Value};
 
 use super::support::{inbox_path, ping, TestApp, TestRecipient, TestSender};
-use crate::client_server::inbox::limits::{MAX_LONG_POLLS_PER_GRANT, QUERY_SLOT_TIMEOUT};
+use crate::client_server::inbox::limits::{
+    MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT, STATEMENT_TIMEOUT,
+};
 
 /// A waiting fetch rechecks the database every 5 seconds. One that returns
 /// within this time was woken by a notification.
@@ -494,8 +496,8 @@ async fn a_send_to_a_full_inbox_measures_it_without_waiting_for_a_query_slot() {
     // While fetches and acknowledgments use every query slot, a send is
     // answered at once and the inbox goes unmeasured.
     let inbox = app.context.inbox.as_ref().unwrap();
-    let pool_size = app.context.sql_db.pool().options().get_max_connections();
-    let busy_query_slots = join_all((0..pool_size / 4).map(|_| inbox.query_slots.acquire())).await;
+    let busy_query_slots =
+        join_all((0..POOL_CONNECTIONS / 4).map(|_| inbox.query_slots.acquire())).await;
     let send = async { app.send_ping(&TestSender::new(), &new_ping).await };
     let full = tokio::time::timeout(QUERY_SLOT_TIMEOUT / 2, send)
         .await
@@ -873,8 +875,8 @@ async fn fetches_stalled_by_the_database_leave_connections_for_other_requests() 
     let app = TestApp::new().await;
     let recipient = app.sign_up_recipient().await;
     let pool = app.context.sql_db.pool();
-    let pool_size = pool.options().get_max_connections() as usize;
-    let query_slots = pool_size / 4;
+    let fetch_count = POOL_CONNECTIONS as usize;
+    let query_slots = fetch_count / 4;
     // A lock on the pings table stalls the query of every fetch.
     let mut table_lock = pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE inbox_pings IN ACCESS EXCLUSIVE MODE")
@@ -882,7 +884,7 @@ async fn fetches_stalled_by_the_database_leave_connections_for_other_requests() 
         .await
         .unwrap();
 
-    let fetches = join_all((0..pool_size).map(|_| app.fetch(&recipient.grant_token, "")));
+    let fetches = join_all((0..fetch_count).map(|_| app.fetch(&recipient.grant_token, "")));
     let meanwhile = async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         // The stalled fetches hold only their share of the pool, so a query
@@ -905,7 +907,55 @@ async fn fetches_stalled_by_the_database_leave_connections_for_other_requests() 
         .iter()
         .filter(|response| response.error_code() == "storage_unavailable");
     assert_eq!(answered.count(), query_slots);
-    assert_eq!(gave_up.count(), pool_size - query_slots);
+    assert_eq!(gave_up.count(), fetch_count - query_slots);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn cancelled_fetches_stalled_by_the_database_leave_the_homeservers_connections_free() {
+    let app = TestApp::new().await;
+    let recipient = app.sign_up_recipient().await;
+    let pool = app.context.sql_db.pool();
+    let pool_size = pool.options().get_max_connections() as usize;
+    // A lock on the pings table stalls the query of every fetch.
+    let mut table_lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE inbox_pings IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *table_lock)
+        .await
+        .unwrap();
+
+    // Clients give up and retry. A cancelled fetch frees its query slot at
+    // once, but its connection stays busy until its statement ends, so every
+    // round takes more connections.
+    for _ in 0..pool_size {
+        let fetches = join_all((0..pool_size).map(|_| app.fetch(&recipient.grant_token, "")));
+        let cancelled = tokio::time::timeout(Duration::from_millis(200), fetches).await;
+        assert!(cancelled.is_err(), "the fetches are stalled");
+    }
+
+    // They are connections of the inbox's own pool, so a query that doesn't
+    // touch the pings still gets one of the homeserver's at once.
+    let other_query = sqlx::query("SELECT count(*) FROM users").execute(pool);
+    tokio::time::timeout(Duration::from_secs(1), other_query)
+        .await
+        .expect("a connection is free")
+        .unwrap();
+    table_lock.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn postgresql_cancels_inbox_statements_that_run_too_long() {
+    let app = TestApp::new().await;
+    let inbox = app.context.inbox.as_ref().unwrap();
+
+    let timeout_ms: String =
+        sqlx::query_scalar("SELECT setting FROM pg_settings WHERE name = 'statement_timeout'")
+            .fetch_one(&inbox.db)
+            .await
+            .unwrap();
+
+    assert_eq!(timeout_ms, STATEMENT_TIMEOUT.as_millis().to_string());
 }
 
 #[tokio::test]

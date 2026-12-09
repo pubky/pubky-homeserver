@@ -67,6 +67,32 @@ pub(crate) const SEND_TURN_TIMEOUT: Duration = Duration::from_secs(5);
 /// before it gives up with `503 storage_unavailable`, for the same reason.
 pub(crate) const QUERY_SLOT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Connections in the inbox's own database pool. Sends use up to half of
+/// them and the queries of fetches and acknowledgments up to a quarter; the
+/// rest is for the inbox's background tasks, which count the pending pings
+/// and delete the expired ones.
+///
+/// Four are the fewest that give each of the three a connection of its own.
+/// Inbox statements take milliseconds, so few connections carry many
+/// requests.
+pub(crate) const POOL_CONNECTIONS: u32 = 4;
+
+/// How long a query waits for a connection of the inbox's pool before it
+/// gives up with `503 storage_unavailable`. The turns and slots above keep
+/// requests within the pool, so a query only waits here while cancelled
+/// requests' statements still run; see [`STATEMENT_TIMEOUT`].
+pub(crate) const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long PostgreSQL lets a statement on the inbox's pool run, lock waits
+/// included, before it cancels it. Inbox statements take milliseconds; the
+/// slowest, counting all pending pings, stays far below this.
+///
+/// A request that is cancelled, for example because its client disconnects,
+/// frees its turn or slot at once, but its connection stays busy until the
+/// statement ends. This timeout bounds that, so a lock that stalls the pings
+/// table can't hold the pool's connections for as long as it lasts.
+pub(crate) const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The `Retry-After` of a send rejected for capacity, in seconds. It's
 /// advisory: capacity frees up when recipients acknowledge pings or pings
 /// expire, which the inbox can't predict, so a retry after this delay can
