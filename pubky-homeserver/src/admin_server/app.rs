@@ -174,7 +174,7 @@ mod tests {
     use std::str::FromStr;
 
     use axum::http::{
-        header::{ALLOW, CONTENT_SECURITY_POLICY},
+        header::{ALLOW, CONTENT_SECURITY_POLICY, VARY},
         Method, StatusCode,
     };
     use axum_test::TestServer;
@@ -489,6 +489,7 @@ mod tests {
                         .is_none(),
                     "{method} {path} must not carry CORS headers"
                 );
+                response.assert_header(VARY, "origin");
             }
         }
 
@@ -514,12 +515,14 @@ mod tests {
             .maybe_header("access-control-allow-origin")
             .is_none());
 
-        // The refused PUT wrote nothing.
-        server
+        // The refused PUT wrote nothing. A request without `Origin` is answered,
+        // and tells caches that the answer depended on the header's absence.
+        let without_origin = server
             .get(&file_url)
             .add_header("Authorization", auth_header().as_str())
-            .await
-            .assert_status_not_found();
+            .await;
+        without_origin.assert_status_not_found();
+        without_origin.assert_header(VARY, "origin");
     }
 
     fn auth_header() -> String {

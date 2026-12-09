@@ -20,7 +20,10 @@
 
 use axum::{
     extract::Request,
-    http::header::ORIGIN,
+    http::{
+        header::{ORIGIN, VARY},
+        HeaderValue,
+    },
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -30,12 +33,22 @@ use crate::shared::HttpError;
 /// Answer `403 Forbidden` to a request that carries an `Origin` header, before
 /// authentication or any handler runs. This includes CORS preflights, so a
 /// browser never gets permission to send the request it asked about.
+///
+/// Every response says `Vary: Origin`, so a cache in front of this server
+/// cannot answer a request that has the header with a response stored for one
+/// that did not.
 pub(super) async fn reject_requests_with_origin(request: Request, next: Next) -> Response {
-    if request.headers().contains_key(ORIGIN) {
-        return HttpError::forbidden_with_message(
+    let mut response = if request.headers().contains_key(ORIGIN) {
+        HttpError::forbidden_with_message(
             "The admin server does not accept requests from web pages (requests with an Origin header)",
         )
-        .into_response();
-    }
-    next.run(request).await
+        .into_response()
+    } else {
+        next.run(request).await
+    };
+    // Appended, to keep a `Vary` the handler set.
+    response
+        .headers_mut()
+        .append(VARY, HeaderValue::from_static("origin"));
+    response
 }
