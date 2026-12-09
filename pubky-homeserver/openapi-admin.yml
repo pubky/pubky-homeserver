@@ -323,6 +323,14 @@ paths:
       responses:
         '200':
           description: File content
+          headers:
+            Content-Security-Policy:
+              description: |-
+                Always `sandbox allow-downloads`, so a browser that opens a
+                stored HTML file does not run its scripts. Every response the
+                WebDAV handler produces carries it, whatever the method.
+              schema:
+                type: string
         '404':
           description: Not found
     put:

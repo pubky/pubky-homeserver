@@ -173,7 +173,10 @@ impl Drop for AdminServer {
 mod tests {
     use std::str::FromStr;
 
-    use axum::http::{header::ALLOW, Method, StatusCode};
+    use axum::http::{
+        header::{ALLOW, CONTENT_SECURITY_POLICY},
+        Method, StatusCode,
+    };
     use axum_test::TestServer;
     use base64::Engine;
     use pubky_common::crypto::Keypair;
@@ -548,6 +551,38 @@ mod tests {
             .expect_success()
             .await;
         response.assert_status_ok();
+    }
+
+    /// A browser must not run a user's uploaded page as a page of the admin
+    /// server, so file and listing responses under /dav are sandboxed.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_dav_responses_are_sandboxed() {
+        let context = AppContext::test().await;
+        let server = create_test_server(&context);
+        let pubkey = Keypair::random().public_key();
+        context.user_service.create(&pubkey).await.unwrap();
+        let directory_url = format!("/dav/{}/pub/", pubkey.z32());
+        let page_url = format!("{directory_url}page.html");
+
+        server
+            .put(&page_url)
+            .add_header("Authorization", auth_header().as_str())
+            .bytes(b"<script>alert(1)</script>".to_vec().into())
+            .expect_success()
+            .await;
+
+        for url in [&page_url, &directory_url] {
+            let response = server
+                .get(url)
+                .add_header("Authorization", auth_header().as_str())
+                .await;
+            response.assert_status_ok();
+            // Both are pages a browser would render.
+            let content_type = response.header("content-type");
+            assert!(content_type.to_str().unwrap().starts_with("text/html"));
+            response.assert_header(CONTENT_SECURITY_POLICY, "sandbox allow-downloads");
+        }
     }
 
     /// PUT a file via WebDAV, GET it back, then DELETE it.
