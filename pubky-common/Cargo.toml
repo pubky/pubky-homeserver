@@ -25,7 +25,7 @@ zeroize = { version = "1", features = ["serde"] }
 argon2 = { version = "0.6" }
 pubky-timestamp = { version = "0.4", features = ["full"] }
 serde.workspace = true
-pkarr.workspace = true
+pkarr = { workspace = true, features = ["signed_packet"] }
 url.workspace = true
 serde_json.workspace = true
 base64.workspace = true

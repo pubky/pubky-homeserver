@@ -7,11 +7,8 @@
 
 use std::time::Duration;
 
-use pkarr::{
-    ResolvePolicy, SignedPacket, Timestamp,
-    dns::rdata::{RData, SVCB},
-    errors::ResolveError,
-};
+use pkarr::{ResolvePolicy, SignedPacket, Timestamp, dns::rdata::SVCB, errors::ResolveError};
+use pubky_common::homeserver::homeserver_key_from_packet;
 
 use crate::{
     Keypair, PubkyHttpClient, PubkySigner, PublicKey, cross_log,
@@ -184,7 +181,7 @@ impl Pkdns {
         resolution: std::result::Result<SignedPacket, ResolveError>,
     ) -> Result<Option<PublicKey>> {
         match resolution {
-            Ok(packet) => homeserver_pubkey_from_packet(&packet),
+            Ok(packet) => homeserver_key_from_packet(&packet).map_err(Error::from),
             Err(ResolveError::NotFound) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -492,35 +489,7 @@ fn determine_host(
     let Some(packet) = dht_packet else {
         return Ok(None);
     };
-    Ok(homeserver_pubkey_from_packet(packet)?.map(|pk| pk.z32()))
-}
-
-/// Resolve the `_pubky` homeserver pointer from a signed Pkarr packet into a [`PublicKey`].
-///
-/// Returns `Ok(None)` when the packet has no `_pubky` SVCB/HTTPS record, and
-/// [`PkarrError::InvalidRecord`] when the record is present but its target is not a valid
-/// public key.
-fn homeserver_pubkey_from_packet(packet: &SignedPacket) -> Result<Option<PublicKey>> {
-    let Some(host) = extract_host_from_packet(packet) else {
-        return Ok(None);
-    };
-    PublicKey::try_from_z32(&host).map(Some).map_err(|e| {
-        PkarrError::InvalidRecord(format!(
-            "`_pubky` target `{host}` is not a valid homeserver public key: {e}"
-        ))
-        .into()
-    })
-}
-
-/// Extract `_pubky` SVCB/HTTPS target from a signed Pkarr packet.
-pub fn extract_host_from_packet(packet: &SignedPacket) -> Option<String> {
-    packet
-        .resource_records("_pubky")
-        .find_map(|rr| match &rr.rdata {
-            RData::SVCB(svcb) => Some(svcb.target.to_string()),
-            RData::HTTPS(https) => Some(https.0.target.to_string()),
-            _ => None,
-        })
+    Ok(homeserver_key_from_packet(packet)?.map(|pk| pk.z32()))
 }
 
 #[cfg(test)]
@@ -528,7 +497,10 @@ mod tests {
     use super::*;
     use std::{num::NonZeroUsize, sync::Arc};
 
-    use pkarr::{Cache, InMemoryCache, dns::rdata::TXT};
+    use pkarr::{
+        Cache, InMemoryCache,
+        dns::rdata::{RData, TXT},
+    };
 
     #[tokio::test]
     async fn require_homeserver_of_returns_validation_when_packet_has_no_pubky_record() {
@@ -625,10 +597,14 @@ mod tests {
             Pkdns::build_homeserver_packet(&keypair, &new_host, Some(&existing_packet))
                 .expect("republished packet");
 
-        assert_eq!(
-            extract_host_from_packet(&republished),
-            Some(new_host.clone())
-        );
+        let target = republished
+            .resource_records("_pubky")
+            .find_map(|record| match &record.rdata {
+                RData::HTTPS(https) => Some(&https.0.target),
+                _ => None,
+            })
+            .expect("republished _pubky HTTPS record");
+        assert_eq!(target.to_string(), new_host);
 
         let original_dnslink = existing_packet
             .all_resource_records()
@@ -647,26 +623,30 @@ mod tests {
     }
 
     #[test]
-    fn homeserver_pubkey_from_packet_returns_valid_host() {
+    fn lookup_and_refresh_use_the_key_in_a_qualified_target() {
         let user = Keypair::random();
         let host = Keypair::random().public_key();
-        let host_z32 = host.z32();
+        let target = format!("_pubky.{}", host.z32());
 
         let packet = SignedPacket::builder()
             .https(
                 "_pubky".try_into().expect("_pubky name"),
-                SVCB::new(0, host_z32.as_str().try_into().expect("host name")),
+                SVCB::new(0, target.as_str().try_into().expect("host name")),
                 3600,
             )
             .sign(&user)
             .expect("signed packet");
 
-        let resolved = homeserver_pubkey_from_packet(&packet).expect("parse should succeed");
+        assert_eq!(
+            determine_host(None, Some(&packet)).unwrap(),
+            Some(host.z32())
+        );
+        let resolved = Pkdns::homeserver_pubkey_from_resolution(Ok(packet)).expect("valid pointer");
         assert_eq!(resolved, Some(host));
     }
 
     #[test]
-    fn homeserver_pubkey_from_packet_without_pubky_record_is_none() {
+    fn lookup_returns_none_without_a_pubky_record() {
         let user = Keypair::random();
 
         let mut dnslink_txt = TXT::new();
@@ -684,13 +664,13 @@ mod tests {
             .expect("signed packet");
 
         assert_eq!(
-            homeserver_pubkey_from_packet(&packet).expect("parse should succeed"),
+            Pkdns::homeserver_pubkey_from_resolution(Ok(packet)).expect("missing pointer"),
             None
         );
     }
 
     #[test]
-    fn homeserver_pubkey_from_packet_with_malformed_target_errors() {
+    fn lookup_reports_a_malformed_target() {
         let user = Keypair::random();
 
         let packet = SignedPacket::builder()
@@ -702,8 +682,8 @@ mod tests {
             .sign(&user)
             .expect("signed packet");
 
-        let err =
-            homeserver_pubkey_from_packet(&packet).expect_err("malformed target must be rejected");
+        let err = Pkdns::homeserver_pubkey_from_resolution(Ok(packet))
+            .expect_err("malformed target must be rejected");
         assert!(
             matches!(err, Error::Pkarr(PkarrError::InvalidRecord(_))),
             "expected PkarrError::InvalidRecord, got {err:?}"
