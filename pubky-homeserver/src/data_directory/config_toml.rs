@@ -81,7 +81,7 @@ pub struct DriveToml {
     /// Answer CORS preflights and add CORS headers to responses. Disable it
     /// when a reverse proxy handles CORS, so browsers don't receive the
     /// headers twice.
-    pub cors_enabled: bool,
+    pub cors_headers: bool,
 }
 
 fn deserialize_path_limits<'de, D>(deserializer: D) -> Result<Vec<PathLimit>, D::Error>
@@ -507,7 +507,7 @@ mod tests {
             c.admin.listen_socket,
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 6288))
         );
-        assert!(c.drive.cors_enabled);
+        assert!(c.drive.cors_headers);
         assert_eq!(c.admin.admin_password, "admin");
         assert_eq!(c.pkdns.public_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
         assert_eq!(c.pkdns.public_pubky_tls_port, None);
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(parsed.admin, ConfigToml::default().admin);
         assert_eq!(parsed.logging, ConfigToml::default().logging);
         // Existing configs keep the built-in CORS layer.
-        assert!(parsed.drive.cors_enabled);
+        assert!(parsed.drive.cors_headers);
     }
 
     #[test]
@@ -685,9 +685,9 @@ trusted_proxies = ["127.0.0.1/32"]"#,
     }
 
     #[test]
-    fn test_cors_can_be_disabled() {
-        let s = "[drive]\ncors_enabled = false\n";
+    fn test_cors_headers_can_be_disabled() {
+        let s = "[drive]\ncors_headers = false\n";
         let parsed = ConfigToml::from_str_with_defaults(s).unwrap();
-        assert!(!parsed.drive.cors_enabled);
+        assert!(!parsed.drive.cors_headers);
     }
 }

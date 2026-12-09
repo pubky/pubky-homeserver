@@ -9,7 +9,7 @@ icann_listen_socket = "127.0.0.1:6286"
 websites = true
 icann_client_identity = { mode = "direct" }
 pubky_client_identity = { mode = "direct" }
-cors_enabled = true
+cors_headers = true
 
 [[drive.rate_limits]]
 path = "/signup_tokens/*"

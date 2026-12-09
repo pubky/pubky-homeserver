@@ -5,14 +5,14 @@ they read needs CORS headers. Either the homeserver or your reverse proxy
 can send them, but not both. If both add them, browsers receive the headers
 twice and reject the response.
 
-| Setup | `[drive] cors_enabled` | Reverse proxy |
+| Setup | `[drive] cors_headers` | Reverse proxy |
 | --- | --- | --- |
 | Homeserver handles CORS (default) | `true` | Sends no CORS headers. |
 | Reverse proxy handles CORS | `false` | Sends the headers described below. |
 
 ## What the homeserver sends
 
-With `cors_enabled = true`, the homeserver allows browser apps on every
+With `cors_headers = true`, the homeserver allows browser apps on every
 origin:
 
 - It answers every `OPTIONS` request as a preflight. The request doesn't
@@ -47,7 +47,7 @@ To let nginx handle CORS:
 
    ```toml
    [drive]
-   cors_enabled = false
+   cors_headers = false
    ```
 
 1. Add these `map` blocks to the `http` context, next to your `server` block:
@@ -115,7 +115,7 @@ To let nginx handle CORS:
    `Access-Control-Allow-Credentials: true`,
    `Access-Control-Allow-Methods: PUT`, and
    `Access-Control-Allow-Headers: authorization`. If a header appears twice,
-   the homeserver still has `cors_enabled = true`.
+   the homeserver still has `cors_headers = true`.
 
 1. Check that a normal request exposes the rate-limit, grant-list, and lock
    headers:

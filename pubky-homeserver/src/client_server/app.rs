@@ -295,7 +295,7 @@ fn base() -> Router<AppState> {
 
 pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBuildError> {
     let auth_state = state.auth_state.clone();
-    let cors_enabled = state.context.config_toml.drive.cors_enabled;
+    let cors_headers = state.context.config_toml.drive.cors_headers;
     let request_rate_limit_layer = RequestRateLimitLayer::from_path_limits(
         state.context.config_toml.drive.rate_limits.clone(),
     )
@@ -334,7 +334,7 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
         .layer(axum_middleware::from_fn_with_state(state, website::resolve))
         .layer(axum_middleware::from_fn(RequestTenant::resolve));
 
-    if !cors_enabled {
+    if !cors_headers {
         // A reverse proxy handles CORS. This also drops CORS on the Pubky TLS
         // listener, which browsers can't reach directly.
         return Ok(app);
@@ -776,12 +776,12 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn cors_headers_follow_the_cors_enabled_setting() {
+    async fn cors_headers_setting_controls_cors_headers() {
         const ORIGIN: &str = "https://app.example";
 
-        for cors_enabled in [true, false] {
+        for cors_headers in [true, false] {
             let context =
-                AppContext::test_with_config(|c| c.drive.cors_enabled = cors_enabled).await;
+                AppContext::test_with_config(|c| c.drive.cors_headers = cors_headers).await;
             let server = TestServer::new(ClientServer::create_router(context).unwrap());
 
             let response = server.get("/info").add_header(header::ORIGIN, ORIGIN).await;
@@ -796,8 +796,8 @@ mod tests {
                     response
                         .headers()
                         .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
-                    cors_enabled,
-                    "cors_enabled = {cors_enabled}"
+                    cors_headers,
+                    "cors_headers = {cors_headers}"
                 );
             }
         }
