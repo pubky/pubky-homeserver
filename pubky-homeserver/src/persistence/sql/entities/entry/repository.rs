@@ -216,9 +216,11 @@ impl EntryRepository {
             full_path.push('/');
         }
 
+        // One matching row answers the question. Counting them would read
+        // every entry beneath the folder.
         let statement = Query::select()
             .from(ENTRY_TABLE)
-            .expr(Expr::col((ENTRY_TABLE, EntryIden::Id)).count())
+            .column((ENTRY_TABLE, EntryIden::Id))
             .left_join(
                 USER_TABLE,
                 Expr::col((ENTRY_TABLE, EntryIden::User)).eq(Expr::col((USER_TABLE, UserIden::Id))),
@@ -233,11 +235,9 @@ impl EntryRepository {
 
         let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
         let con = executor.get_con().await?;
-        let count: i64 = sqlx::query_scalar_with(&query, values)
-            .fetch_one(con)
-            .await?;
+        let found = sqlx::query_with(&query, values).fetch_optional(con).await?;
 
-        Ok(count > 0)
+        Ok(found.is_some())
     }
 
     /// Check if writing `path` would make an exact file path collide with an
