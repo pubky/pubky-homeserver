@@ -82,11 +82,10 @@ impl From<pubky::Event> for Event {
             }
             pubky::EventType::Delete => ("DEL".to_string(), None),
         };
-        let event_time_ms = value.event_time.map(|time| {
-            time.duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as f64
-        });
+        let event_time_ms = value
+            .event_time
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since_epoch| since_epoch.as_millis() as f64);
 
         Event {
             event_type,
