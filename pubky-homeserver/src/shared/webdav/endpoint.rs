@@ -455,16 +455,16 @@ fn declares_a_doctype(body: &[u8]) -> bool {
 /// This reads the body with the parser dav-server uses, configured as
 /// `xmltree` configures it, so the two cannot disagree about where an element
 /// starts. It reads events one at a time and keeps only counts, and it stops
-/// at the first element over budget. [`declares_a_doctype`] has already
-/// refused a `DOCTYPE`, so the parser here only ever sees a body with none;
-/// the `Doctype` arm below is a backstop that should be unreachable.
+/// at the first element over budget. A `DOCTYPE` never reaches here: it does
+/// its damage as the parser reads it, so [`declares_a_doctype`] refuses one
+/// from the raw bytes before this runs. Refusing it on the parser's `Doctype`
+/// event would be too late, which is why that is not done here.
 fn is_within_budget(body: &[u8], budget: BodyBudget) -> bool {
     let config = ParserConfig::new().ignore_comments(false);
     let mut depth = 0usize;
     let mut elements = 0usize;
     for event in EventReader::new_with_config(body, config) {
         match event {
-            Ok(XmlEvent::Doctype { .. }) => return false,
             Ok(XmlEvent::StartElement { namespace, .. }) => {
                 depth += 1;
                 elements += 1;
