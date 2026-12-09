@@ -237,10 +237,10 @@ test("auth flow completes when requestTimeout is shorter than the relay long-pol
     if (request.method === "GET" && request.url.startsWith(TESTNET_HTTP_RELAY)) polls += 1;
     return undefined;
   });
-  const flow = sdkWithRequestTimeout().startCookieAuthFlow(
+  const flow = await sdkWithRequestTimeout().startGrantAuthFlow(
     "/pub/request-timeout.test/:rw",
     AuthFlowKind.signin(),
-    TESTNET_HTTP_RELAY,
+    { clientId: "request-timeout.test", relay: TESTNET_HTTP_RELAY },
   );
   const approval = flow.awaitApproval();
   // A fourth poll means three polls timed out without the flow giving up, which it does
