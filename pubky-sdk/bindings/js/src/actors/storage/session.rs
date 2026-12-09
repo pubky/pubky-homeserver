@@ -18,7 +18,9 @@ const TS_PATH: &'static str = r#"export type Path = `/pub/${string}` | `/priv/${
 /// Failures reject with a {@link PubkyError}. Path validation, transport, and HTTP
 /// failures use `RequestError`; only HTTP errors include `data.statusCode`.
 /// Automatic grant refresh failures use `CredentialRefreshError`, with the
-/// refresh HTTP status in `data.statusCode` when available. URL parsing failures
+/// refresh HTTP status in `data.statusCode` when available, or
+/// `data.reason` set to `"Oversized"` when the refresh response exceeded the
+/// client's byte limit. URL parsing failures
 /// use `InvalidInput`. Other credential preparation and reading response bodies
 /// can also fail.
 ///
@@ -35,11 +37,11 @@ impl SessionStorage {
     /// List a directory (absolute session path).
     ///
     /// @param {Path} path Must end with `/`.
-    /// @param {string|null=} cursor Optional last entry URL to start **after**.
+    /// @param {string|null=} cursor Optional last entry (as returned) to start **after**.
     /// @param {boolean=} reverse Default `false`.
     /// @param {number=} limit Optional result limit.
     /// @param {boolean=} shallow Default `false`.
-    /// @returns {Promise<string[]>} `pubky://…` entry URLs, or an empty array for an empty page.
+    /// @returns {Promise<string[]>} `pubky://<pk><path>` entries, or an empty array for an empty page.
     /// @throws {PubkyError} Missing directory (404), invalid cursor (400), invalid response
     /// entries, or shared errors (see {@link SessionStorage}).
     #[wasm_bindgen]
@@ -152,7 +154,8 @@ impl SessionStorage {
     ///
     /// @param {Path} path File path; must not end with `/`.
     /// @param {Uint8Array} body
-    /// @returns {Promise<void>}
+    /// @returns {Promise<void>} Resolves once the homeserver confirmed it stored the
+    /// file; a pending or partial write never resolves as success.
     /// @throws {PubkyError} Upload or shared write/request errors (see {@link SessionStorage}).
     #[wasm_bindgen(js_name = "putBytes")]
     pub async fn put_bytes(
@@ -168,7 +171,7 @@ impl SessionStorage {
     ///
     /// @param {Path} path File path; must not end with `/`.
     /// @param {Blob} body A Blob or File to upload.
-    /// @returns {Promise<void>}
+    /// @returns {Promise<void>} Resolves as {@link SessionStorage.putBytes}.
     /// @throws {PubkyError} `InvalidInput` if body is not a Blob or File;
     /// otherwise upload or shared write/request errors (see {@link SessionStorage}).
     /// @example
@@ -187,7 +190,7 @@ impl SessionStorage {
     ///
     /// @param {Path} path File path; must not end with `/`.
     /// @param {string} body
-    /// @returns {Promise<void>}
+    /// @returns {Promise<void>} Resolves as {@link SessionStorage.putBytes}.
     /// @throws {PubkyError} Upload or shared write/request errors (see {@link SessionStorage}).
     #[wasm_bindgen(js_name = "putText")]
     pub async fn put_text(
@@ -203,7 +206,7 @@ impl SessionStorage {
     ///
     /// @param {Path} path File path (e.g. `"/pub/app/data.json"`); must not end with `/`.
     /// @param {any} body JSON-serializable value.
-    /// @returns {Promise<void>}
+    /// @returns {Promise<void>} Resolves as {@link SessionStorage.putBytes}.
     /// @throws {PubkyError} `InvalidInput` if `body` cannot be converted to JSON;
     /// otherwise serialization, upload, or shared write/request errors (see {@link SessionStorage}).
     #[wasm_bindgen(js_name = "putJson")]
@@ -220,7 +223,8 @@ impl SessionStorage {
     /// Delete a file. Directory targets are unsupported.
     ///
     /// @param {Path} path File path; must not end with `/`.
-    /// @returns {Promise<void>}
+    /// @returns {Promise<void>} Resolves once the homeserver confirmed the file is
+    /// deleted.
     /// @throws {PubkyError} Missing file (404), directory target (400), or shared errors
     /// (see {@link SessionStorage}).
     #[wasm_bindgen]
@@ -249,9 +253,8 @@ impl SessionStorage {
         }
         let mut retried = false;
         loop {
-            let (request, limit, lease) = self.0.prepare_blob_put(path).await?;
+            let (request, limit) = self.0.prepare_blob_put(path).await?;
             let response = super::utils::send_blob_put(&request, body, if_header).await?;
-            drop(lease);
             if !retried && response.status() == 401 && self.0.retry_blob_put(&request).await? {
                 retried = true;
                 continue;

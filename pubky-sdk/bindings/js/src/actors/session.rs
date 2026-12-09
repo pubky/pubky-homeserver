@@ -13,7 +13,7 @@ use crate::wrappers::session_info::SessionInfo;
 
 /// An authenticated context “as the user”.
 /// - Use `storage` for reads/writes (absolute paths like `/pub/app/file.txt`)
-/// - Cookie is managed automatically by the underlying fetch client
+/// - Storage requests use the session's grant or restored legacy cookie.
 #[wasm_bindgen]
 pub struct Session(pub(crate) pubky::PubkySession);
 
@@ -56,27 +56,53 @@ impl Session {
         self.0.as_cookie().map(|_| CookieSession(self.0.clone()))
     }
 
-    /// Invalidate the session on the server (clears server cookie).
-    /// Further calls to storage API will fail.
+    /// Revoke this session's grant on the homeserver. This signs out every
+    /// tab that uses the same grant. On homeservers without `grant-proof-logout`,
+    /// the session's bearer token must still be valid to revoke the grant.
+    ///
+    /// For a legacy cookie session, the homeserver invalidates the session cookie.
     ///
     /// @returns {Promise<void>}
     #[wasm_bindgen]
     pub async fn signout(&self) -> JsResult<()> {
-        match self.0.clone().signout().await {
-            Ok(()) => Ok(()),
-            Err((e, _s)) => Err(PubkyError::from(e)),
-        }
+        let child = if let Some(grant) = self.0.as_grant()
+            && let Some(parent) = grant.parent_grant()
+            && grant.export_delegated_restore_state().await.is_some()
+        {
+            Some((grant.session_info().await.client_id, parent.to_owned()))
+        } else {
+            None
+        };
+        let result = self
+            .0
+            .clone()
+            .signout()
+            .await
+            .map_err(|(error, _)| PubkyError::from(error));
+        let cleanup = match child {
+            Some((client_id, parent)) => {
+                super::redirect_auth_flow::finish_signout(
+                    self.0.client(),
+                    client_id.as_str(),
+                    &parent,
+                    None,
+                )
+                .await
+            }
+            None => Ok(()),
+        };
+        result.and(cleanup)
     }
 
-    /// Export the session metadata so it can be restored after a tab refresh.
-    ///
-    /// The export string contains **no secrets**; it only serializes the public `SessionInfo`.
-    /// Browsers remain responsible for persisting the HTTP-only session cookie.
+    /// Export metadata for a legacy cookie session only. To restore the
+    /// snapshot, the browser must still hold the original HTTP-only cookie.
     ///
     /// @returns {string}
     /// A base64 string to store (e.g. in `localStorage`).
     ///
-    /// @deprecated Use `GrantSession.exportLocalSecret()` instead.
+    /// @deprecated For grant sessions in a browser, use
+    /// `pubky.browserSessionStore.save(session)`. To export a local grant
+    /// session's secret, use `session.exportLocalSecret()`.
     #[wasm_bindgen]
     pub fn export(&self) -> String {
         self.0

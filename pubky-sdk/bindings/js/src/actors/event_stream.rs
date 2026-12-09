@@ -152,6 +152,14 @@ impl EventStreamBuilder {
     ///
     /// **Note**: Cannot be combined with `reverse()`.
     ///
+    /// A stream that includes a private path ends when the homeserver revokes
+    /// the credential that opened it or that credential's bearer expires.
+    /// A bearer lasts at most an hour, and the SDK refreshing it for other
+    /// requests does not extend an open stream, so a long-lived private
+    /// subscription ends at least hourly. It ends like any other stream, with
+    /// no error. Subscribe again with a valid session, from the last cursor
+    /// received, to keep receiving events.
+    ///
     /// ## Cleanup
     /// To stop a live stream, use the reader's `cancel()` method:
     /// ```typescript
@@ -233,6 +241,10 @@ impl EventStreamBuilder {
     /// - `{ name: "RequestError" }` if the homeserver cannot be resolved
     /// - `{ name: "ValidationError" }` if `live=true` and `reverse=true` (invalid combination)
     /// - Propagates HTTP request errors
+    ///
+    /// Reading the stream rejects with `{ name: "RequestError" }` and ends it:
+    /// `data.reason` is `"Oversized"` when an event exceeds `maxEventBytes`, or
+    /// the transport's reason when the connection fails mid-stream.
     ///
     /// @example
     /// ```typescript

@@ -15,6 +15,7 @@ use crate::{
     persistence::sql::ConnectionString,
     shared::toml_merge,
 };
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::Debug,
@@ -24,6 +25,7 @@ use std::{
     path::Path,
     str::FromStr,
 };
+use tcp_client_addr::{ConfigError, IdentityMode, ProxyProtocol};
 use url::Url;
 
 /// Embedded copy of the default configuration (single source of truth for defaults)
@@ -67,7 +69,12 @@ pub struct PkdnsToml {
 pub struct DriveToml {
     pub pubky_listen_socket: SocketAddr,
     pub icann_listen_socket: SocketAddr,
-    /// Per-path request-count rate limits.
+    /// How the ICANN HTTP listener determines the client address.
+    pub icann_client_identity: ClientIdentityToml,
+    /// How the Pubky TLS listener determines the client address.
+    pub pubky_client_identity: ClientIdentityToml,
+    /// Per-path request-count rate limits, validated during deserialization.
+    #[serde(deserialize_with = "deserialize_path_limits")]
     pub rate_limits: Vec<PathLimit>,
     /// Serve users' static websites from `/pub/website/` by `Host`.
     pub websites: bool,
@@ -75,6 +82,73 @@ pub struct DriveToml {
     /// when a reverse proxy handles CORS, so browsers don't receive the
     /// headers twice.
     pub cors_enabled: bool,
+}
+
+fn deserialize_path_limits<'de, D>(deserializer: D) -> Result<Vec<PathLimit>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let limits = Vec::<PathLimit>::deserialize(deserializer)?;
+    for limit in &limits {
+        limit.validate().map_err(serde::de::Error::custom)?;
+    }
+    Ok(limits)
+}
+
+/// Client address source for one TCP listener.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClientIdentityToml {
+    /// Use the direct TCP peer address.
+    // An empty struct variant makes Serde reject fields intended for proxy mode.
+    Direct {},
+    /// Require a single-IP HTTP header from a trusted immediate peer.
+    HttpHeader {
+        /// Single-IP header overwritten by the trusted proxy.
+        header: String,
+        /// Networks permitted to supply a client address.
+        #[serde(deserialize_with = "deserialize_trusted_proxies")]
+        trusted_proxies: Vec<IpNet>,
+    },
+    /// Require a PROXY preface from a trusted immediate peer.
+    ProxyProtocol {
+        /// Networks permitted to supply a client address.
+        #[serde(deserialize_with = "deserialize_trusted_proxies")]
+        trusted_proxies: Vec<IpNet>,
+    },
+}
+
+fn deserialize_trusted_proxies<'de, D>(deserializer: D) -> Result<Vec<IpNet>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let trusted_proxies = Vec::<IpNet>::deserialize(deserializer)?;
+    if trusted_proxies.is_empty() {
+        return Err(serde::de::Error::custom(
+            "trusted_proxies must not be empty",
+        ));
+    }
+    Ok(trusted_proxies)
+}
+
+impl ClientIdentityToml {
+    pub(crate) fn to_identity_mode(&self) -> Result<IdentityMode, ConfigError> {
+        match self {
+            Self::Direct {} => Ok(IdentityMode::Direct),
+            Self::HttpHeader {
+                trusted_proxies, ..
+            } => {
+                if trusted_proxies.is_empty() {
+                    return Err(ConfigError::NoTrustedProxies);
+                }
+                Ok(IdentityMode::Direct)
+            }
+            Self::ProxyProtocol { trusted_proxies } => {
+                let proxy = ProxyProtocol::new(trusted_proxies.iter().copied())?;
+                Ok(IdentityMode::ProxyProtocol(proxy))
+            }
+        }
+    }
 }
 
 /// Admin server configuration
@@ -222,7 +296,7 @@ impl ConfigToml {
     #[cfg(any(test, feature = "testing"))]
     pub fn default_test_config() -> Self {
         let mut config = Self::default();
-        config.general.database_url = None; // Resolved downstream via env var or default fallback.
+        config.general.database_url = None; // Ephemeral mode does not read it; see `AppContext::new_ephemeral`.
         config.general.signup_mode = SignupMode::Open;
         // Use ephemeral ports (0) so parallel tests don't collide.
         config.drive.icann_listen_socket = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -231,6 +305,12 @@ impl ConfigToml {
         config.admin.listen_socket = SocketAddr::from(([127, 0, 0, 1], 0));
         config.pkdns.icann_domain =
             Some(Domain::from_str("localhost").expect("localhost is a valid domain"));
+        // Keep tests off the public DHT: custom bootstrap nodes replace the mainnet ones
+        // and disable the default relays. Nothing listens on this address; a testnet
+        // overwrites it with its own bootstrap nodes.
+        config.pkdns.dht_bootstrap_nodes = Some(vec![
+            DomainPort::from_str("127.0.0.1:9").expect("127.0.0.1:9 is a valid domain:port")
+        ]);
         config.pkdns.dht_relay_nodes = None;
         config.storage.backend = StorageConfigToml::InMemory;
         config.logging = None;
@@ -289,12 +369,109 @@ impl FromStr for ConfigToml {
 #[cfg(test)]
 mod tests {
     use crate::data_directory::log_level::LogLevel;
+    #[cfg(feature = "storage-gcs")]
+    use crate::data_directory::storage_config::{
+        GoogleBucketConfig, GoogleServiceAccountKeyConfig,
+    };
+    use crate::shared::quota::{LimitKey, LimitKeyType};
 
     use super::*;
+    use axum::http::Method;
+    use pubky_common::crypto::Keypair;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
         str::FromStr,
     };
+
+    #[cfg(feature = "storage-gcs")]
+    fn google_bucket_config_toml(bucket_name: &str) -> String {
+        let mut config = ConfigToml::default();
+        config.storage.backend = StorageConfigToml::GoogleBucket(GoogleBucketConfig {
+            bucket_name: bucket_name.to_owned(),
+            credential: GoogleServiceAccountKeyConfig::Inline(
+                r#"{"type":"service_account","auth_provider_x509_cert_url":"https://example.com"}"#
+                    .to_owned(),
+            ),
+        });
+        toml::to_string(&config).unwrap()
+    }
+
+    #[cfg(feature = "storage-gcs")]
+    #[test]
+    fn google_bucket_config_rejects_empty_names() {
+        let raw = google_bucket_config_toml("");
+
+        let error = ConfigToml::from_str(&raw).unwrap_err();
+        assert!(error.to_string().contains("string must not be empty"));
+
+        let error = ConfigToml::from_str_with_defaults(&raw).unwrap_err();
+        assert!(error.to_string().contains("string must not be empty"));
+    }
+
+    #[cfg(feature = "storage-gcs")]
+    #[test]
+    fn google_bucket_config_preserves_nonempty_names() {
+        // This check only rejects empty strings; it does not trim or enforce GCS naming rules.
+        for bucket_name in ["test-bucket", " "] {
+            let raw = google_bucket_config_toml(bucket_name);
+            let configs = [
+                ConfigToml::from_str(&raw).unwrap(),
+                ConfigToml::from_str_with_defaults(&raw).unwrap(),
+            ];
+            for config in configs {
+                let StorageConfigToml::GoogleBucket(bucket) = config.storage.backend else {
+                    panic!("expected Google bucket storage");
+                };
+                assert_eq!(bucket.bucket_name, bucket_name);
+            }
+        }
+    }
+
+    #[test]
+    fn path_limit_config_rejects_mismatched_whitelist_keys() {
+        for key in [LimitKeyType::Ip, LimitKeyType::User] {
+            let mut config = ConfigToml::default();
+            let limit = &mut config.drive.rate_limits[0];
+            limit.key = key;
+            limit.whitelist = vec![
+                LimitKey::Ip(Ipv4Addr::LOCALHOST.into()),
+                LimitKey::User(Keypair::random().public_key()),
+            ];
+            let raw = toml::to_string(&config).unwrap();
+
+            let error = ConfigToml::from_str(&raw).unwrap_err();
+            assert!(error.to_string().contains("Whitelist key type mismatch"));
+
+            let error = ConfigToml::from_str_with_defaults(&raw).unwrap_err();
+            assert!(error.to_string().contains("Whitelist key type mismatch"));
+        }
+    }
+
+    #[test]
+    fn path_limit_config_preserves_matching_whitelist_keys() {
+        for whitelist_key in [
+            LimitKey::Ip(Ipv4Addr::LOCALHOST.into()),
+            LimitKey::User(Keypair::random().public_key()),
+        ] {
+            let mut config = ConfigToml::default();
+            let limit = &mut config.drive.rate_limits[0];
+            limit.key = whitelist_key.get_type();
+            limit.whitelist = vec![whitelist_key];
+            let raw = toml::to_string(&config).unwrap();
+
+            assert_eq!(
+                ConfigToml::from_str(&raw).unwrap().drive.rate_limits,
+                config.drive.rate_limits
+            );
+            assert_eq!(
+                ConfigToml::from_str_with_defaults(&raw)
+                    .unwrap()
+                    .drive
+                    .rate_limits,
+                config.drive.rate_limits
+            );
+        }
+    }
 
     #[test]
     fn pkarr_request_timeouts_reject_zero() {
@@ -324,6 +501,8 @@ mod tests {
             c.drive.pubky_listen_socket,
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 6287))
         );
+        assert_eq!(c.drive.icann_client_identity, ClientIdentityToml::Direct {});
+        assert_eq!(c.drive.pubky_client_identity, ClientIdentityToml::Direct {});
         assert_eq!(
             c.admin.listen_socket,
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 6288))
@@ -337,8 +516,10 @@ mod tests {
         assert_eq!(c.pkdns.dht_bootstrap_nodes, None);
         assert_eq!(c.pkdns.dht_request_timeout_ms, None);
         assert_eq!(c.pkdns.relay_request_timeout_ms, None);
-        assert_eq!(c.drive.rate_limits.len(), 1);
+        assert_eq!(c.drive.rate_limits.len(), 2);
         assert_eq!(c.drive.rate_limits[0].path.0, "/signup_tokens/*");
+        assert_eq!(c.drive.rate_limits[1].path.0, "/account");
+        assert_eq!(c.drive.rate_limits[1].method.0, Method::GET);
         assert_eq!(c.default_quotas, DefaultQuotasToml::default());
         assert_eq!(c.storage.default_quota_mb, None);
         assert_eq!(c.storage.backend, StorageConfigToml::FileSystem);
@@ -385,12 +566,108 @@ mod tests {
     }
 
     #[test]
+    fn http_header_configuration_requires_header_and_trusted_peers() {
+        let config: ClientIdentityToml = toml::from_str(
+            r#"mode = "http_header"
+header = "X-Real-IP"
+trusted_proxies = ["127.0.0.1/32"]"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            config.to_identity_mode().unwrap(),
+            IdentityMode::Direct
+        ));
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(
+            toml::from_str::<ClientIdentityToml>(&encoded).unwrap(),
+            config
+        );
+        for invalid in [
+            "mode = 'http_header'\nheader = 'X-Real-IP'",
+            "mode = 'http_header'\ntrusted_proxies = ['127.0.0.1/32']",
+            "mode = 'http_header'\nheader = 'X-Real-IP'\ntrusted_proxies = []",
+        ] {
+            assert!(toml::from_str::<ClientIdentityToml>(invalid).is_err());
+        }
+        let empty = ClientIdentityToml::HttpHeader {
+            header: "X-Real-IP".into(),
+            trusted_proxies: vec![],
+        };
+        assert!(empty.to_identity_mode().is_err());
+    }
+
+    #[test]
+    fn client_identity_modes_are_independent() {
+        let config = ConfigToml::from_str_with_defaults(
+            r#"
+            [drive]
+            icann_client_identity = { mode = "proxy_protocol", trusted_proxies = ["127.0.0.1/32"] }
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.drive.icann_client_identity,
+            ClientIdentityToml::ProxyProtocol {
+                trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+            }
+        );
+        assert_eq!(
+            config.drive.pubky_client_identity,
+            ClientIdentityToml::Direct {}
+        );
+        assert!(config
+            .drive
+            .icann_client_identity
+            .to_identity_mode()
+            .is_ok());
+    }
+
+    #[test]
+    fn unknown_drive_settings_are_ignored() {
+        let config = r#"
+            [drive]
+            icann_client_identitiy = { mode = "proxy_protocol", trusted_proxies = ["127.0.0.1/32"] }
+            "#;
+
+        let parsed = ConfigToml::from_str_with_defaults(config).unwrap();
+        assert_eq!(parsed.drive, ConfigToml::default().drive);
+    }
+
+    #[test]
+    fn direct_identity_rejects_proxy_settings() {
+        for identity in [
+            r#"{ trusted_proxies = ["127.0.0.1/32"] }"#,
+            r#"{ mode = "direct", trusted_proxies = ["127.0.0.1/32"] }"#,
+        ] {
+            let config = format!("[drive]\nicann_client_identity = {identity}");
+            assert!(
+                ConfigToml::from_str_with_defaults(&config).is_err(),
+                "accepted invalid identity: {identity}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_identity_requires_trusted_peers() {
+        let error = ConfigToml::from_str_with_defaults(
+            r#"
+            [drive]
+            pubky_client_identity = { mode = "proxy_protocol", trusted_proxies = [] }
+            "#,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("trusted"), "{error}");
+    }
+
+    #[test]
     fn test_merged_config() {
         // Test that a minimal config with optional logging section with empty module_levels
         let s = "[logging]\nlevel=\"trace\"\nmodule_levels = [ ]";
         let merged: ConfigToml = ConfigToml::from_str_with_defaults(s).unwrap();
         // Default rate limits should be preserved from defaults
-        assert_eq!(merged.drive.rate_limits.len(), 1);
+        assert_eq!(merged.drive.rate_limits.len(), 2);
         assert_eq!(merged.drive.rate_limits[0].path.0, "/signup_tokens/*");
         let expected_logging = Some(LoggingToml {
             level: LogLevel::from_str("trace").unwrap(),

@@ -14,9 +14,13 @@ use crate::js_error::{JsResult, PubkyError, PubkyErrorName};
 
 #[wasm_bindgen(inline_js = r#"
 const PUBKY_GRANT_KEYS_DB_NAME = "pubky-auth";
-const PUBKY_GRANT_KEYS_DB_VERSION = 1;
+// Keep the version and stores in sync with `openSessionStoreDb` in
+// session_store/browser.rs: both open this database.
+const PUBKY_GRANT_KEYS_DB_VERSION = 2;
 const PUBKY_GRANT_KEYS_STORE_NAME = "delegatedGrantKeys";
 const PUBKY_GRANT_KEYS_SESSION_STORE_NAME = "storedSessions";
+const PUBKY_GRANT_KEYS_REDIRECT_STORE_NAME = "redirectFlows";
+const PUBKY_GRANT_KEYS_OPEN_TIMEOUT_MS = 10_000;
 let canUseDelegationPromise;
 const TEST_CAN_USE_DELEGATION_OVERRIDE = "__pubkyGrantCanUseDelegationOverride";
 
@@ -39,7 +43,7 @@ function requireBrowserCrypto() {
 }
 
 function contextualError(message, cause) {
-  const error = new Error(message, { cause });
+  const error = new Error(cause?.name === "TimeoutError" ? cause.message : message, { cause });
   if (cause !== undefined && error.cause === undefined) {
     error.cause = cause;
   }
@@ -88,7 +92,12 @@ export async function __pubkyGrantCanUseDelegation() {
         });
         await deleteRecord(keyId);
         return true;
-      } catch (_error) {
+      } catch (error) {
+        // Another tab can unblock the key store. Let the next sign-in probe again.
+        if (error?.cause?.name === "TimeoutError") {
+          canUseDelegationPromise = undefined;
+          throw error;
+        }
         return false;
       }
     })();
@@ -106,6 +115,15 @@ function openGrantKeyDb() {
   requireBrowserCrypto();
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(PUBKY_GRANT_KEYS_DB_NAME, PUBKY_GRANT_KEYS_DB_VERSION);
+    // Opens queued behind a blocked upgrade do not receive their own blocked event.
+    const timeout = setTimeout(() => {
+      request.onupgradeneeded = () => request.transaction.abort();
+      request.onsuccess = () => request.result.close();
+      reject(new DOMException(
+        "Opening the delegated grant key store timed out. Close or reload other tabs using this site and retry.",
+        "TimeoutError",
+      ));
+    }, PUBKY_GRANT_KEYS_OPEN_TIMEOUT_MS);
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(PUBKY_GRANT_KEYS_STORE_NAME)) {
@@ -114,9 +132,20 @@ function openGrantKeyDb() {
       if (!db.objectStoreNames.contains(PUBKY_GRANT_KEYS_SESSION_STORE_NAME)) {
         db.createObjectStore(PUBKY_GRANT_KEYS_SESSION_STORE_NAME, { keyPath: "id" });
       }
+      if (!db.objectStoreNames.contains(PUBKY_GRANT_KEYS_REDIRECT_STORE_NAME)) {
+        db.createObjectStore(PUBKY_GRANT_KEYS_REDIRECT_STORE_NAME, { keyPath: "callbackUrl" });
+      }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("Opening delegated grant key store failed."));
+    request.onsuccess = () => {
+      clearTimeout(timeout);
+      const db = request.result;
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
+    request.onerror = () => {
+      clearTimeout(timeout);
+      reject(request.error ?? new Error("Opening delegated grant key store failed."));
+    };
   });
 }
 
@@ -239,6 +268,10 @@ export async function __pubkyGrantEnsureDelegatedKey(keyId) {
   return { keyId: resolvedKeyId, publicKey: publicKeyRaw };
 }
 
+export function __pubkyGrantDeleteDelegatedKey(keyId) {
+  return deleteRecord(keyId);
+}
+
 /**
  * Load the public key bytes for a delegated grant key.
  *
@@ -290,6 +323,9 @@ extern "C" {
     #[wasm_bindgen(js_name = __pubkyGrantEnsureDelegatedKey)]
     fn js_ensure_delegated_key(key_id: Option<String>) -> js_sys::Promise;
 
+    #[wasm_bindgen(js_name = __pubkyGrantDeleteDelegatedKey)]
+    fn js_delete_delegated_key(key_id: String) -> js_sys::Promise;
+
     #[wasm_bindgen(js_name = __pubkyGrantLoadDelegatedPublicKey)]
     fn js_load_delegated_public_key(key_id: String) -> js_sys::Promise;
 
@@ -311,11 +347,11 @@ impl BrowserGrantKeyStore {
     }
 
     /// Return whether this runtime can create, persist, and use browser-held Ed25519 keys.
-    pub(crate) async fn can_use_delegation() -> bool {
-        match JsFuture::from(js_can_use_delegation()).await {
-            Ok(value) => value.as_bool().unwrap_or(false),
-            Err(_) => false,
-        }
+    pub(crate) async fn can_use_delegation() -> JsResult<bool> {
+        let value = JsFuture::from(js_can_use_delegation())
+            .await
+            .map_err(js_error)?;
+        Ok(value.as_bool().unwrap_or(false))
     }
 
     /// Ensure a browser-held delegated grant key exists and return its key id and public key.
@@ -349,6 +385,14 @@ impl BrowserGrantKeyStore {
             .await
             .map_err(js_error)?;
         public_key_from_js(value)
+    }
+
+    /// Delete a browser-held delegated grant key.
+    pub(crate) async fn delete_key(key_id: String) -> JsResult<()> {
+        JsFuture::from(js_delete_delegated_key(key_id))
+            .await
+            .map_err(js_error)?;
+        Ok(())
     }
 
     /// Build the Rust delegated signing callback for a browser-held grant key.

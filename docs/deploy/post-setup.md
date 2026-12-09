@@ -62,3 +62,16 @@ Verify that port 6287 is open in your firewall and that the homeserver is listen
 ```bash
 sudo ss -tlnp | grep 6287
 ```
+
+### Proxy requests fail or return 502
+
+Check that Caddy sends `proxy_protocol v2` and the homeserver's
+`icann_client_identity` uses `proxy_protocol` mode with the proxy's TCP address
+in `trusted_proxies` (`127.0.0.1/32` for these guides). A missing preface or
+untrusted peer causes `Rejected connection during client identification`.
+HTTP requests without a PROXY preface also fail on this listener.
+Cloudflare Tunnel uses `direct` mode by default. To preserve individual client
+IPs, use [HTTP header mode](../DEPLOY.md#client-addresses-and-rate-limits)
+with `CF-Connecting-IP` and trust only the connector's TCP source address.
+In header mode, an untrusted peer is disconnected before HTTP processing;
+missing, duplicate, or invalid header values return `400 Bad Request`.

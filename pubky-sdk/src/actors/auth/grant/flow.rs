@@ -50,19 +50,21 @@
 
 use std::{fmt, str::FromStr};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use pubky_common::{
-    auth::jws::ClientId,
+    auth::{grant::caps_within, jws::ClientId},
     crypto::{Keypair, PublicKey},
 };
 use url::Url;
 
 use crate::actors::Pkdns;
 use crate::actors::auth::deep_links::{DeepLink, GrantRelayChannel};
-use crate::actors::auth::grant::approval::GrantApproval;
+use crate::actors::auth::grant::approval::{GrantApproval, ParentApproval};
 use crate::actors::auth::grant::approval_encryption::ApprovalRecipientSecret;
 use crate::actors::auth::grant::builder::GrantAuthFlowBuilder;
-use crate::actors::auth::grant::credential::GrantCredential;
+use crate::actors::auth::grant::credential::{GrantChain, GrantCredential};
 use crate::actors::auth::grant::grant_exchange::credential_from_grant_exchange;
+use crate::actors::auth::grant::parent_credential::ParentGrantCredential;
 use crate::actors::auth::grant::pop_signer::{DelegatedSignFn, GrantPopSigner};
 use crate::actors::auth::kind::AuthFlowKind;
 use crate::actors::auth::relay::{AuthRelayMessage, auth_relay_listener::AuthRelayListener};
@@ -415,6 +417,35 @@ impl PubkyGrantAuthFlow {
         Ok(Some(credential))
     }
 
+    /// Block until the signer approves a parent grant requested with
+    /// [`GrantAuthFlowBuilder::parent_grant`], and verify its approval.
+    ///
+    /// This creates no session. The credential issues child grants, and its keys
+    /// cover exactly the `e` scopes the user approved, which may be none.
+    ///
+    /// # Errors
+    /// - Rejects flows that didn't request a parent grant.
+    /// - Rejects approvals that don't match the pending request.
+    /// - Returns [`crate::errors::Error::Authentication`] if the relay channel
+    ///   expires before approval.
+    pub async fn await_parent_credential(self) -> Result<ParentGrantCredential> {
+        let Self {
+            relay_listener,
+            client_signer,
+            auth_url,
+            approval_key_secret,
+            ..
+        } = self;
+        check_flow_kind(&auth_url, true)?;
+        let message = relay_listener.await_message().await?;
+        decode_parent_credential(
+            &message,
+            &auth_url,
+            approval_key_secret.as_ref(),
+            client_signer,
+        )
+    }
+
     async fn exchange_for_credential(
         client: &PubkyHttpClient,
         approval: GrantApproval,
@@ -428,8 +459,15 @@ impl PubkyGrantAuthFlow {
 
         let pkdns = Pkdns::with_client(client.clone());
         let hs_pk = pkdns.require_homeserver_of(&claims.iss).await?;
-        let mut credential =
-            credential_from_grant_exchange(client, grant_jws, claims, client_signer, hs_pk).await?;
+        let mut credential = credential_from_grant_exchange(
+            client,
+            grant_jws,
+            claims,
+            client_signer,
+            hs_pk,
+            GrantChain::Direct,
+        )
+        .await?;
         credential.retain_verified_approval(verified_approval);
         Ok(credential)
     }
@@ -439,11 +477,13 @@ impl PubkyGrantAuthFlow {
         auth_url: &Url,
         approval_key_secret: Option<&ApprovalRecipientSecret>,
     ) -> Result<GrantApproval> {
+        check_flow_kind(auth_url, false)?;
         let message = relay_listener.await_message().await?;
         decode_relay_approval(&message, auth_url, approval_key_secret)
     }
 
     fn try_decoded_approval(&self) -> Result<Option<GrantApproval>> {
+        check_flow_kind(&self.auth_url, false)?;
         let Some(message) = self.relay_listener.try_message() else {
             return Ok(None);
         };
@@ -453,6 +493,24 @@ impl PubkyGrantAuthFlow {
             self.approval_key_secret.as_ref(),
         )?))
     }
+}
+
+/// Check the flow's kind before the relay is read, so calling the wrong method
+/// can't use up the user's approval.
+fn check_flow_kind(auth_url: &Url, parent: bool) -> Result<()> {
+    let is_parent = matches!(
+        DeepLink::from_str(auth_url.as_str()),
+        Ok(DeepLink::ParentGrant(_))
+    );
+    if is_parent == parent {
+        return Ok(());
+    }
+    let message = if parent {
+        "this flow did not request a parent grant"
+    } else {
+        "this flow requested a parent grant, not a session"
+    };
+    Err(AuthError::Validation(message.into()).into())
 }
 
 fn decode_relay_approval(
@@ -471,7 +529,8 @@ fn decode_and_validate_approval(
     request: &DeepLink,
     approval_key_secret: Option<&ApprovalRecipientSecret>,
 ) -> Result<GrantApproval> {
-    let (client_id, client_pk, capabilities, format, relay_channel) = match request {
+    let (client_id, client_pk, capabilities, format, relay_channel, expected_signer) = match request
+    {
         DeepLink::SigninGrant(link) => {
             let params = link.params();
             (
@@ -480,6 +539,7 @@ fn decode_and_validate_approval(
                 &params.capabilities,
                 params.approval_format,
                 params.relay_channel,
+                params.expected_signer.as_ref(),
             )
         }
         DeepLink::SignupGrant(link) => {
@@ -490,6 +550,7 @@ fn decode_and_validate_approval(
                 &params.capabilities,
                 params.approval_format,
                 params.relay_channel,
+                None,
             )
         }
         _ => {
@@ -513,6 +574,12 @@ fn decode_and_validate_approval(
         )
         .into());
     }
+    if expected_signer.is_some_and(|expected| expected != &approval.claims.iss) {
+        return Err(AuthError::Validation(
+            "approved grant was issued by a different key than the request expected".into(),
+        )
+        .into());
+    }
     // The homeserver decides expiry using its own clock during exchange.
     // A different app clock must not reject a grant the homeserver can accept.
     if approval.claims.iat >= approval.claims.exp {
@@ -520,20 +587,45 @@ fn decode_and_validate_approval(
     }
     // Signers may narrow scopes or actions. Each approved action must be
     // covered by a requested capability, including split read/write requests.
-    for approved in &approval.claims.caps {
-        for action in approved.actions() {
-            if !capabilities.iter().any(|requested| {
-                requested.scope_covers_path(approved.scope())
-                    && requested.actions().contains(action)
-            }) {
-                return Err(AuthError::Validation(
-                    "approved capabilities exceed the pending request".into(),
-                )
-                .into());
-            }
-        }
+    if !caps_within(capabilities, &approval.claims.caps) {
+        return Err(AuthError::Validation(
+            "approved capabilities exceed the pending request".into(),
+        )
+        .into());
     }
     Ok(approval)
+}
+
+/// Decrypt and verify a parent approval, then bind it to the pending request.
+fn decode_parent_credential(
+    message: &AuthRelayMessage,
+    auth_url: &Url,
+    approval_key_secret: Option<&ApprovalRecipientSecret>,
+    client_signer: GrantPopSigner,
+) -> Result<ParentGrantCredential> {
+    let invalid = |message: &str| AuthError::Validation(message.to_owned());
+    let request = DeepLink::from_str(auth_url.as_str())
+        .map_err(|_err| invalid("invalid grant request URL"))?;
+    let DeepLink::ParentGrant(link) = request else {
+        return Err(invalid("this flow did not request a parent grant").into());
+    };
+    let params = link.params();
+    validate_approval_key(params.relay_channel(), approval_key_secret)?;
+    let secret = approval_key_secret.ok_or_else(|| invalid("missing HPKE key"))?;
+    let plain = secret.open(message.as_bytes())?;
+    let text = std::str::from_utf8(&plain).map_err(|_err| invalid("invalid approval encoding"))?;
+    let approval = ParentApproval::decode(text)?;
+    if approval.recipient != URL_SAFE_NO_PAD.encode(params.ephemeral_public_key)
+        || approval.claims.cnf != params.client_pk
+        || approval.claims.client_id != params.client_id
+    {
+        return Err(invalid("approved parent grant does not match the pending request").into());
+    }
+    // Signers may narrow scopes or actions, including declining `e`.
+    if !caps_within(&params.capabilities, &approval.claims.caps) {
+        return Err(invalid("approved capabilities exceed the pending request").into());
+    }
+    ParentGrantCredential::new(approval, client_signer)
 }
 
 fn grant_deep_link_parts(deep_link: &DeepLink) -> Result<(&Url, GrantRelayChannel, &PublicKey)> {
@@ -546,6 +638,11 @@ fn grant_deep_link_parts(deep_link: &DeepLink) -> Result<(&Url, GrantRelayChanne
         DeepLink::SignupGrant(link) => Ok((
             &link.params().relay,
             link.params().relay_channel,
+            &link.params().client_pk,
+        )),
+        DeepLink::ParentGrant(link) => Ok((
+            &link.params().relay,
+            link.params().relay_channel(),
             &link.params().client_pk,
         )),
         _ => Err(AuthError::Validation(
@@ -595,12 +692,15 @@ fn validate_approval_key(
 mod tests {
     use super::*;
     use crate::actors::auth::deep_links::{
-        DeepLinkScheme, GrantApprovalFormat, SigninDeepLink, SigninGrantDeepLink,
-        SigninGrantParams, SigninParams, XCallbackParams,
+        DeepLinkScheme, GrantApprovalFormat, ParentGrantDeepLink, ParentGrantParams,
+        SigninDeepLink, SigninGrantDeepLink, SigninGrantParams, SigninParams, XCallbackParams,
     };
     use crate::actors::auth::grant::approval_encryption;
 
-    use super::super::{approval_envelope::GrantApprovalEnvelope, credential::now_unix};
+    use super::super::{
+        approval_envelope::{GrantApprovalEnvelope, ParentApprovalEnvelope},
+        credential::now_unix,
+    };
     use pubky_common::{
         auth::{grant::GrantClaims, jws::GrantId},
         capabilities::Capability,
@@ -624,6 +724,7 @@ mod tests {
             relay: Url::parse("http://localhost/inbox").unwrap(),
             relay_channel,
             approval_format: format,
+            expected_signer: None,
         }
     }
 
@@ -672,6 +773,131 @@ mod tests {
 
     fn decode_signed_approval(message: &AuthRelayMessage) -> Result<GrantApproval> {
         decode_request(message, &request(GrantApprovalFormat::SignedApprovalV1))
+    }
+
+    fn parent_request() -> ParentGrantParams {
+        ParentGrantParams {
+            client_id: ClientId::new("https://parent.example/auth/callback").unwrap(),
+            client_pk: Keypair::from_secret(&[8; 32]).public_key(),
+            capabilities: "/pub/app/:rwe".parse().unwrap(),
+            relay: Url::parse("http://localhost/inbox").unwrap(),
+            ephemeral_public_key: ApprovalRecipientSecret::from_bytes([9; 32]).public_key(),
+        }
+    }
+
+    fn decode_parent_approval(
+        user: &Keypair,
+        claims: &GrantClaims,
+        request: &ParentGrantParams,
+        recipient: &[u8; 32],
+    ) -> Result<ParentGrantCredential> {
+        let signed = ParentApprovalEnvelope::sign(user, claims, recipient);
+        let secret = ApprovalRecipientSecret::from_bytes([9; 32]);
+        // Even a mismatched recipient claim arrives encrypted to the pending
+        // request's key, so HPKE authentication cannot mask the binding check.
+        let encrypted = approval_encryption::seal(&secret.public_key(), signed.as_bytes())?;
+        let auth_url = ParentGrantDeepLink::new(DeepLinkScheme::PubkyAuth, request.clone()).into();
+        decode_parent_credential(
+            &AuthRelayMessage::new(encrypted),
+            &auth_url,
+            Some(&secret),
+            GrantPopSigner::local(Keypair::from_secret(&[8; 32])),
+        )
+    }
+
+    #[test]
+    fn parent_approvals_reject_recipient_and_client_mismatches() {
+        let user = Keypair::random();
+        let request = parent_request();
+        let original = GrantClaims {
+            client_id: request.client_id.clone(),
+            ..claims(&user)
+        };
+        for (label, changed, recipient) in [
+            (
+                "recipient",
+                original.clone(),
+                ApprovalRecipientSecret::from_bytes([10; 32]).public_key(),
+            ),
+            (
+                "client key",
+                GrantClaims {
+                    cnf: Keypair::random().public_key(),
+                    ..original.clone()
+                },
+                request.ephemeral_public_key,
+            ),
+            (
+                "client id",
+                GrantClaims {
+                    client_id: ClientId::new("https://other.example/auth/callback").unwrap(),
+                    ..original
+                },
+                request.ephemeral_public_key,
+            ),
+        ] {
+            let error = decode_parent_approval(&user, &changed, &request, &recipient).unwrap_err();
+            assert!(
+                matches!(&error, crate::Error::Authentication(AuthError::Validation(message))
+                    if message == "approved parent grant does not match the pending request"),
+                "{label}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_approvals_cannot_expand_requested_capabilities() {
+        let user = Keypair::random();
+        // All approvals fit the parent ceiling and carry matching key scopes.
+        // Only their binding to the narrower pending request should fail.
+        for (requested, approved) in [
+            ("/pub/app/:rwe", "/pub/:rwe"),
+            ("/pub/app/:rwe", "/pub/app-evil/:rwe"),
+            ("/pub/app/:r", "/pub/app/:rw"),
+            ("/pub/app/:rw", "/pub/app/:rwe"),
+        ] {
+            let request = ParentGrantParams {
+                capabilities: requested.parse().unwrap(),
+                ..parent_request()
+            };
+            let claims = GrantClaims {
+                client_id: request.client_id.clone(),
+                caps: approved.parse::<Capabilities>().unwrap().to_vec(),
+                ..claims(&user)
+            };
+            let error =
+                decode_parent_approval(&user, &claims, &request, &request.ephemeral_public_key)
+                    .unwrap_err();
+            assert!(
+                matches!(&error, crate::Error::Authentication(AuthError::Validation(message))
+                    if message == "approved capabilities exceed the pending request"),
+                "{requested} -> {approved}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_approvals_accept_matching_narrowed_and_empty_capabilities() {
+        let user = Keypair::random();
+        let request = parent_request();
+        for approved in ["/pub/app/:rwe", "/pub/app/file:re", "/pub/app/:rw", ""] {
+            let claims = GrantClaims {
+                client_id: request.client_id.clone(),
+                caps: approved.parse::<Capabilities>().unwrap().to_vec(),
+                ..claims(&user)
+            };
+            let parent =
+                decode_parent_approval(&user, &claims, &request, &request.ephemeral_public_key)
+                    .unwrap();
+            assert_eq!(parent.claims(), &claims);
+            assert!(
+                parent.encryption_keys().scopes().eq(claims
+                    .caps
+                    .iter()
+                    .filter(|cap| cap.grants_encryption_keys())
+                    .map(Capability::scope))
+            );
+        }
     }
 
     #[test]
@@ -816,6 +1042,136 @@ mod tests {
             Capability::encryption_keys("/pub/app/").unwrap(),
         ]);
         decode_request(&message(&user, &claims(&user)), &split_request).unwrap();
+    }
+
+    fn approval_in_format(
+        user: &Keypair,
+        request: &SigninGrantParams,
+        format: GrantApprovalFormat,
+    ) -> AuthRelayMessage {
+        let claims = GrantClaims {
+            caps: request.capabilities.to_vec(),
+            cnf: request.client_pk.clone(),
+            ..claims(user)
+        };
+        match format {
+            GrantApprovalFormat::BareGrant => AuthRelayMessage::new(
+                claims
+                    .sign(user, pubky_common::auth::jws::GRANT_JWS_TYP)
+                    .into_bytes(),
+            ),
+            GrantApprovalFormat::SignedApprovalV1 => message(user, &claims),
+        }
+    }
+
+    fn is_expected_signer_mismatch(error: &crate::Error) -> bool {
+        matches!(
+            error,
+            crate::Error::Authentication(AuthError::Validation(message))
+                if message.contains("different key than the request expected")
+        )
+    }
+
+    #[test]
+    fn approvals_must_come_from_the_expected_signer() {
+        let expected = Keypair::random();
+        let other = Keypair::random();
+        for format in [
+            GrantApprovalFormat::BareGrant,
+            GrantApprovalFormat::SignedApprovalV1,
+        ] {
+            let mut request = request(format);
+            request.expected_signer = Some(expected.public_key());
+
+            let error = decode_request(&approval_in_format(&other, &request, format), &request)
+                .unwrap_err();
+            assert!(is_expected_signer_mismatch(&error), "{format:?}: {error}");
+
+            let approval =
+                decode_request(&approval_in_format(&expected, &request, format), &request).unwrap();
+            assert_eq!(approval.claims.iss, expected.public_key());
+        }
+    }
+
+    #[test]
+    fn a_request_without_an_expected_identity_accepts_any_key() {
+        // Switching accounts means a fresh request without `spk`.
+        for format in [
+            GrantApprovalFormat::BareGrant,
+            GrantApprovalFormat::SignedApprovalV1,
+        ] {
+            let request = request(format);
+            for user in [Keypair::random(), Keypair::random()] {
+                let approval =
+                    decode_request(&approval_in_format(&user, &request, format), &request).unwrap();
+                assert_eq!(approval.claims.iss, user.public_key());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_sets_expected_signer_for_signin_only() {
+        let caps: Capabilities = "/pub/app/:rw".parse().unwrap();
+        let user = Keypair::random();
+        let relay = http_relay::HttpRelay::builder()
+            .http_port(0)
+            .run()
+            .await
+            .unwrap();
+        let flow = PubkyGrantAuthFlow::builder(
+            &caps,
+            AuthFlowKind::signin(),
+            ClientId::new("test.app").unwrap(),
+        )
+        .relay(relay.local_url().join("inbox").unwrap())
+        .expected_signer(user.public_key())
+        .start()
+        .unwrap();
+        let spk = |url: Url| -> Vec<String> {
+            url.query_pairs()
+                .filter(|(name, _)| name == "spk")
+                .map(|(_, value)| value.into_owned())
+                .collect()
+        };
+        assert_eq!(spk(flow.authorization_url()), vec![user.public_key().z32()]);
+
+        let restored = PubkyGrantAuthFlow::restore(
+            flow.save_local().unwrap(),
+            PubkyHttpClient::new().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            spk(restored.authorization_url()),
+            vec![user.public_key().z32()]
+        );
+        let mut pending = request(GrantApprovalFormat::BareGrant);
+        pending.capabilities = caps.clone();
+        pending.client_pk = restored.client_signer.public_key();
+        for (signer, accepted) in [(&Keypair::random(), false), (&user, true)] {
+            let result = decode_relay_approval(
+                &approval_in_format(signer, &pending, GrantApprovalFormat::BareGrant),
+                &restored.auth_url,
+                restored.approval_key_secret.as_ref(),
+            );
+            match result {
+                Ok(approval) => assert!(accepted && approval.claims.iss == user.public_key()),
+                Err(error) => assert!(!accepted && is_expected_signer_mismatch(&error), "{error}"),
+            }
+        }
+
+        let signup = PubkyGrantAuthFlow::builder(
+            &caps,
+            AuthFlowKind::signup(Keypair::random().public_key(), None),
+            ClientId::new("test.app").unwrap(),
+        )
+        .expected_signer(user.public_key())
+        .start();
+        assert!(
+            signup
+                .unwrap_err()
+                .to_string()
+                .contains("sign-in flows only")
+        );
     }
 
     #[tokio::test]
@@ -1130,6 +1486,7 @@ mod tests {
                 client_id: ClientId::new("mismatch.test").unwrap(),
                 client_pk: expected_client.public_key(),
                 approval_format: GrantApprovalFormat::BareGrant,
+                expected_signer: None,
             },
         )
         .to_string();

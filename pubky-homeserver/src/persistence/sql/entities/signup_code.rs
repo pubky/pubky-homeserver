@@ -10,7 +10,7 @@ use sqlx::{postgres::PgRow, FromRow, Row};
 
 use crate::{
     persistence::sql::UnifiedExecutor,
-    shared::{effective_list_limit, quota::UserQuota},
+    shared::{effective_list_limit, quota::UserQuota, split_list_page},
 };
 
 pub const SIGNUP_CODE_TABLE: &str = "signup_codes";
@@ -159,19 +159,11 @@ impl SignupCodeRepository {
 
         let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
         let con = executor.get_con().await?;
-        let mut codes: Vec<SignupCodeEntity> =
+        let codes: Vec<SignupCodeEntity> =
             sqlx::query_as_with(&query, values).fetch_all(con).await?;
-        let next_cursor = if codes.len() > limit as usize {
-            codes.truncate(limit as usize);
-            codes.last().map(|code| code.id.clone())
-        } else {
-            None
-        };
+        let (items, next_cursor) = split_list_page(codes, limit, |code| code.id.clone());
 
-        Ok(SignupCodeListPage {
-            items: codes,
-            next_cursor,
-        })
+        Ok(SignupCodeListPage { items, next_cursor })
     }
 
     /// Get overview statistics for signup codes.
@@ -337,8 +329,8 @@ pub struct SignupCodeOverview {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct SignupCodeEntity {
     pub id: SignupCode,
-    pub created_at: sqlx::types::chrono::NaiveDateTime,
-    pub used_at: Option<sqlx::types::chrono::NaiveDateTime>,
+    pub created_at: time::PlainDateTime,
+    pub used_at: Option<time::PlainDateTime>,
     pub used_by: Option<PublicKey>,
     /// Per-user storage quota in MB. `None` = Default (resolved from system config at enforcement time).
     pub quota_storage_mb: Option<i32>,
@@ -377,9 +369,9 @@ impl FromRow<'_, PgRow> for SignupCodeEntity {
                 e,
             )))
         })?;
-        let created_at: sqlx::types::chrono::NaiveDateTime =
+        let created_at: time::PlainDateTime =
             row.try_get(SignupCodeIden::CreatedAt.to_string().as_str())?;
-        let used_at: Option<sqlx::types::chrono::NaiveDateTime> =
+        let used_at: Option<time::PlainDateTime> =
             row.try_get(SignupCodeIden::UsedAt.to_string().as_str())?;
         let used_by_raw: Option<String> =
             row.try_get(SignupCodeIden::UsedBy.to_string().as_str())?;
@@ -424,7 +416,7 @@ mod tests {
 
     use super::*;
 
-    async fn current_db_timestamp(db: &SqlDb) -> sqlx::types::chrono::NaiveDateTime {
+    async fn current_db_timestamp(db: &SqlDb) -> time::PlainDateTime {
         sqlx::query_scalar("SELECT CURRENT_TIMESTAMP::timestamp")
             .fetch_one(db.pool())
             .await

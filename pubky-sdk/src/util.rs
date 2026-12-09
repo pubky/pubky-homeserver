@@ -1,7 +1,10 @@
-use std::fmt::Write;
+use std::{fmt::Write, time::Duration};
 
 use futures_util::{StreamExt, TryStreamExt};
-use reqwest::{Response, StatusCode};
+use reqwest::{
+    Response, StatusCode,
+    header::{HeaderMap, RETRY_AFTER},
+};
 
 use crate::{
     PubkyHttpClient,
@@ -9,39 +12,85 @@ use crate::{
     errors::{Error, RequestError, Result},
 };
 
-/// Failure to receive a complete response within the caller's byte limit.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ResponseBodyError {
-    #[error("Response body exceeds the byte limit")]
-    TooLarge,
-    #[error(transparent)]
-    Transport(#[from] reqwest::Error),
-}
-
-/// Read a complete response within `max_bytes`, rejecting oversized declarations
-/// and enforcing the limit incrementally. Dropping the stream on failure cancels
-/// the unread browser `ReadableStream` as well as native response consumption.
+/// Read a complete response of at most `max_bytes` (inclusive), rejecting
+/// oversized declarations and enforcing the limit incrementally. An overflow
+/// reports [`RequestError::Oversized`], naming `label`. Dropping the stream on
+/// failure cancels the unread browser `ReadableStream` as well as native
+/// response consumption.
 pub(crate) async fn read_response_body(
     response: Response,
     max_bytes: usize,
-) -> std::result::Result<Vec<u8>, ResponseBodyError> {
+    label: &str,
+) -> Result<Vec<u8>> {
+    let oversized = || RequestError::Oversized {
+        limit: max_bytes,
+        label: label.to_owned(),
+    };
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
     {
         drop(response.bytes_stream());
-        return Err(ResponseBodyError::TooLarge);
+        return Err(oversized().into());
     }
 
     let mut body = Vec::new();
     let mut chunks = response.bytes_stream();
     while let Some(chunk) = chunks.try_next().await? {
         if chunk.len() > max_bytes - body.len() {
-            return Err(ResponseBodyError::TooLarge);
+            return Err(oversized().into());
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// Read a JSON response within `max_bytes` and decode it. An oversized body
+/// reports [`RequestError::Oversized`] and an undecodable one
+/// [`RequestError::DecodeJson`], both naming `label`.
+pub(crate) async fn read_json_body<T: serde::de::DeserializeOwned>(
+    response: Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<T> {
+    let body = read_response_body(response, max_bytes, label).await?;
+    decode_json_body(&body, label)
+}
+
+pub(crate) fn decode_json_body<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    label: &str,
+) -> Result<T> {
+    serde_json::from_slice(body).map_err(|e| {
+        RequestError::DecodeJson {
+            message: format!("decoding {label}: {e}"),
+        }
+        .into()
+    })
+}
+
+/// Parse a delta-seconds `Retry-After` value (RFC 9110). Anything else,
+/// including the HTTP-date form the homeserver doesn't send, gives `None`.
+/// Public only so the JS bindings share it.
+#[doc(hidden)]
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim_matches([' ', '\t']);
+    // `u64::from_str` would also accept a leading `+`.
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().map(Duration::from_secs)
+}
+
+/// Repeated `Retry-After` headers are ambiguous, so they count as none, as in
+/// a browser, which joins them into one unparseable value.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let mut values = headers.get_all(RETRY_AFTER).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    parse_retry_after(value.to_str().ok()?)
 }
 
 impl PubkyHttpClient {
@@ -53,6 +102,7 @@ impl PubkyHttpClient {
             return Ok(response);
         }
         let status = response.status();
+        let retry_after = retry_after(response.headers());
         let message = if self.max_error_body_bytes == 0 {
             // `bytes_stream()` acquires the browser body reader; dropping the unpolled
             // stream cancels the underlying `ReadableStream`.
@@ -62,7 +112,11 @@ impl PubkyHttpClient {
             self.read_error_message(response).await.ok()
         }
         .unwrap_or_else(|| Self::status_reason(status));
-        Err(Error::from(RequestError::Server { status, message }))
+        Err(Error::from(RequestError::Server {
+            status,
+            message,
+            retry_after,
+        }))
     }
 
     fn status_reason(status: StatusCode) -> String {

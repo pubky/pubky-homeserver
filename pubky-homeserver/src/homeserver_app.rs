@@ -7,6 +7,7 @@
 //! migration) and graceful shutdown.
 
 use crate::admin_server::{AdminServer, AdminServerBuildError};
+use crate::app_context::AppContext;
 use crate::client_server::{ClientServer, ClientServerBuildError};
 use crate::metrics_server::{MetricsServer, MetricsServerBuildError};
 use crate::persistence::files::StorageRepair;
@@ -14,9 +15,6 @@ use crate::republishers::{
     HomeserverKeyRepublisher, KeyRepublisherBuildError, UserKeysRepublisherJob,
 };
 use crate::tracing::init_tracing_logs_with_config_if_set;
-#[cfg(any(test, feature = "testing"))]
-use crate::MockDataDir;
-use crate::{app_context::AppContext, data_directory::PersistentDataDir};
 use anyhow::Result;
 use pubky_common::crypto::PublicKey;
 use std::path::PathBuf;
@@ -40,7 +38,8 @@ pub enum HomeserverAppBuildError {
 /// Homeserver with all bells and whistles.
 /// Core + Admin + Metrics servers.
 ///
-/// When dropped, the homeserver will stop.
+/// When dropped, the homeserver stops without waiting for requests in flight.
+/// To wait for them, call [`HomeserverApp::shutdown`] instead.
 pub struct HomeserverApp {
     context: Arc<AppContext>,
 
@@ -64,23 +63,15 @@ pub struct HomeserverApp {
 }
 
 impl HomeserverApp {
+    /// How long [`shutdown`](Self::shutdown) lets requests in flight finish.
+    ///
+    /// It stays below the 30 seconds Kubernetes waits by default before it
+    /// kills a container that is told to stop.
+    pub const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(25);
+
     /// Run the homeserver with configurations from a data directory.
     pub async fn start_with_persistent_data_dir_path(dir_path: PathBuf) -> Result<Self> {
-        let data_dir = PersistentDataDir::new(dir_path);
-        let context = AppContext::read_from(data_dir).await?;
-        Self::start(context).await
-    }
-
-    /// Run the homeserver with configurations from a data directory.
-    pub async fn start_with_persistent_data_dir(dir: PersistentDataDir) -> Result<Self> {
-        let context = AppContext::read_from(dir).await?;
-        Self::start(context).await
-    }
-
-    /// Run the homeserver with configurations from a data directory mock.
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn start_with_mock_data_dir(dir: MockDataDir) -> Result<Self> {
-        let context = AppContext::read_from(dir).await?;
+        let context = AppContext::from_persistent_dir(dir_path).await?;
         Self::start(context).await
     }
 
@@ -90,7 +81,7 @@ impl HomeserverApp {
         let _ = init_tracing_logs_with_config_if_set(&context.config_toml);
         let context = Arc::new(context);
 
-        tracing::debug!("Homeserver data dir: {}", context.data_dir.path().display());
+        tracing::debug!("Homeserver data dir: {}", context.data_path.display());
 
         let republish_interval =
             Duration::from_secs(context.config_toml.pkdns.user_keys_republisher_interval);
@@ -134,6 +125,32 @@ impl HomeserverApp {
         })
     }
 
+    /// Stop the homeserver and let the requests in flight finish.
+    ///
+    /// The servers stop accepting connections at once. Requests in flight get
+    /// [`SHUTDOWN_GRACE_PERIOD`](Self::SHUTDOWN_GRACE_PERIOD) to finish,
+    /// after which their connections are closed. Live event streams are ended
+    /// at once, because they never finish on their own. Returns once every
+    /// server has stopped.
+    pub async fn shutdown(self) {
+        self.context.events_service.close_live_streams();
+
+        let grace = Self::SHUTDOWN_GRACE_PERIOD;
+        tokio::join!(
+            self.client_server.drain(grace),
+            async {
+                if let Some(admin_server) = self.admin_server {
+                    admin_server.drain(grace).await;
+                }
+            },
+            async {
+                if let Some(metrics_server) = self.metrics_server {
+                    metrics_server.drain(grace).await;
+                }
+            },
+        );
+    }
+
     /// Get the core of the homeserver app.
     pub fn client_server(&self) -> &ClientServer {
         &self.client_server
@@ -147,6 +164,13 @@ impl HomeserverApp {
     /// Get the metrics server of the homeserver app.
     pub fn metrics_server(&self) -> Option<&MetricsServer> {
         self.metrics_server.as_ref()
+    }
+
+    /// The pkarr client builder this homeserver uses, for tests that check
+    /// which network it joins.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pkarr_builder(&self) -> &pkarr::ClientBuilder {
+        &self.context.pkarr_builder
     }
 
     /// Returns the public_key of this server.

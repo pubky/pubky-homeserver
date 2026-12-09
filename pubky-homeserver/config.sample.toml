@@ -29,6 +29,28 @@ icann_listen_socket = "127.0.0.1:6286"
 # `<user-key>` or `<label>.<user-key>`. See docs/WEBSITES.md.
 websites = true
 
+# Configure each listener independently. Default: "direct" (TCP peer address).
+# Behind a proxy, direct mode shares its IP-based limits across visitors.
+icann_client_identity = { mode = "direct" }
+pubky_client_identity = { mode = "direct" }
+
+# For a local proxy that sends a PROXY v1/v2 preface, replace the ICANN line:
+# icann_client_identity = { mode = "proxy_protocol", trusted_proxies = ["127.0.0.1/32"] }
+# For Pubky TLS, the PROXY preface must precede the TLS handshake.
+
+# For a proxy that overwrites a single-IP HTTP header, replace the ICANN line:
+# icann_client_identity = { mode = "http_header", header = "X-Real-IP", trusted_proxies = ["127.0.0.1/32"] }
+# Every request must supply one bare IPv4 or IPv6 address, without a port.
+# Missing, duplicate, or invalid values get 400. Address lists are unsupported.
+# For Cloudflare Tunnel, use header = "CF-Connecting-IP".
+
+# Both proxy modes require a nonempty trusted_proxies list. Trust only the
+# immediate proxy's TCP source address or network: it can claim any client IP.
+# Other peers are disconnected before HTTP processing or the TLS handshake.
+# Both proxy modes also support pubky_client_identity. Direct and PROXY
+# protocol modes ignore HTTP client identity headers. User-based limits
+# remain separate. See docs/DEPLOY.md for setup details.
+
 # Answer CORS preflights and add CORS headers to responses, so browser apps
 # on any origin can call the homeserver. Set it to false only when a reverse
 # proxy handles CORS; otherwise browsers receive the headers twice and reject
@@ -37,6 +59,10 @@ cors_enabled = true
 
 # Rate limit endpoints by request count.
 # `path` is a glob pattern of the path. See syntax in https://crates.io/crates/fast-glob
+#  Storage requests match their decoded, normalized, owner-relative storage
+#  path: `/%70ub/file`, `/pub//file`, `/pub/./file` and `/storage/<user>/pub/file`
+#  all match "/pub/file". Write encoded names decoded: "/pub/a b" matches
+#  `/pub/a%20b`. Other endpoints match the request path as sent.
 # `method` is the HTTP method. Examples: GET, POST, PUT, HEAD, DELETE
 # `quota` defines the limit in the format $rate"r"/$time_unit (request-count only).
 #  - $rate is a positive integer, max 4'294'967'296.
@@ -56,6 +82,14 @@ cors_enabled = true
 # path = "/signup_tokens/*"
 # method = "GET"
 # quota = "10r/m"
+# key = "ip"
+#
+# Default: Limit account reads to 60 requests per minute per IP. Each one
+# costs a database lookup on top of authentication.
+# [[drive.rate_limits]]
+# path = "/account"
+# method = "GET"
+# quota = "60r/m"
 # key = "ip"
 #
 # Limit login attempts to 20 requests per minute per IP.
@@ -97,6 +131,10 @@ type = "file_system"
 # Default per-user storage quota (in MB).
 # Omit for unlimited. 0 means zero storage (not unlimited).
 # default_quota_mb = 1024
+
+# Maximum simultaneous uploads for one user on this replica (positive integer).
+# Both storage PUT routes share the limit. Additional uploads receive HTTP 429.
+max_concurrent_uploads_per_user_per_replica = 4
 
 # Google Cloud Bucket
 # Files are saved in a Google Cloud Bucket.

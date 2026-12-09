@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use pubky_common::crypto::PublicKey;
+use reqwest::{Method, Response};
 
 use super::SessionInfo;
 
 use super::credential::SessionCredential;
+use crate::client::user_endpoint_url;
 use crate::errors::Error;
 use crate::{PubkyHttpClient, Result, SessionStorage, cross_log};
 
@@ -107,6 +109,29 @@ impl PubkySession {
         self.info().public_key().clone()
     }
 
+    /// Send an authenticated account request and check the homeserver's response status.
+    pub(crate) async fn send_account_request(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> Result<Response> {
+        let user = self.public_key();
+        let request = match self.credential.bound_homeserver().await {
+            Some(homeserver) => {
+                self.client
+                    .cross_request_via_homeserver(method, &homeserver, &user, path)
+                    .await?
+            }
+            None => {
+                self.client
+                    .cross_request(method, user_endpoint_url(&user, path)?)
+                    .await?
+            }
+        };
+        let response = self.credential.send(request, &self.client).await?;
+        self.client.check_http_status(response).await
+    }
+
     /// Round-trip the current session with the homeserver to verify it's still valid.
     ///
     /// Returns:
@@ -114,13 +139,14 @@ impl PubkySession {
     /// - `Ok(None)` if the session no longer exists (expired/invalidated).
     /// - `Err(_)` for transport or server errors unrelated to validity.
     ///
-    /// Browser-managed sessions may adopt or refresh their shared bearer during this check.
+    /// Grant sessions may refresh their bearer during this check; browser-managed
+    /// sessions may also adopt a newer shared bearer.
     ///
     /// # Errors
     /// - Propagates transport failures from the session endpoint.
     /// - Returns [`crate::errors::Error::Authentication`] if the homeserver rejects the request.
-    /// - Returns [`crate::errors::Error::CredentialRefresh`] when a browser-managed
-    ///   session fails to refresh its bearer for a reason other than revocation.
+    /// - Returns [`crate::errors::Error::CredentialRefresh`] when a grant session
+    ///   fails to refresh its bearer for a reason other than revocation.
     pub async fn revalidate(&self) -> Result<Option<SessionInfo>> {
         let user = self.info().public_key().clone();
         cross_log!(info, "Revalidating session for {}", user);

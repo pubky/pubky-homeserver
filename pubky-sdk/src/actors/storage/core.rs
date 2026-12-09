@@ -2,28 +2,26 @@ use crate::PublicKey;
 use crate::actors::session::credential::SessionCredential;
 use reqwest::{Method, RequestBuilder, Response};
 use std::sync::Arc;
+use url::Url;
 
-use super::resource::{IntoPubkyResource, IntoResourcePath, PubkyResource, ResourcePath};
-use crate::{
-    PubkyHttpClient, PubkySession, cross_log,
-    errors::{RequestError, Result},
-};
+use super::resource::{IntoPubkyResource, IntoResourcePath, PubkyResource};
+use crate::{PubkyHttpClient, PubkySession, Result, cross_log};
 
 /// Read and write **your own data** with simple path-based operations (authenticated).
 ///
 /// Obtained via [`PubkySession::storage()`]. The user is implied by the session —
 /// you only supply **absolute paths** (e.g. `"/pub/my.app/file.txt"`).
-/// The SDK resolves the homeserver and attaches credentials automatically.
+/// Grant-backed requests always use the homeserver that issued the session bearer.
 ///
 /// # Request failures
 ///
-/// Invalid paths return [`RequestError::Validation`] inside [`crate::Error::Request`];
+/// Invalid paths return [`Validation`](crate::errors::RequestError::Validation) inside [`crate::Error::Request`];
 /// URL parsing returns [`crate::Error::Parse`]. Automatic grant refresh failures
 /// return [`crate::Error::CredentialRefresh`]; its secret-safe payload retains
 /// an optional refresh HTTP status. Homeserver resolution, other credential
 /// preparation, and transport errors propagate.
 ///
-/// Non-success HTTP statuses return [`RequestError::Server`] with the status and
+/// Non-success HTTP statuses return [`Server`](crate::errors::RequestError::Server) with the status and
 /// server message, including authentication/permission failures (401/403) and 5xx.
 /// Only [`exists`](Self::exists) and [`stats`](Self::stats) treat 404/410 as missing.
 ///
@@ -31,6 +29,7 @@ use crate::{
 ///
 /// - Paths under `/pub/` are **publicly readable** by anyone via [`PublicStorage`].
 /// - Paths under `/priv/` are **private** to the signed-in user.
+/// - Paths are plain names, such as `"/pub/my.app/My File.txt"`; see [`ResourcePath`](crate::ResourcePath).
 ///
 /// # Example
 ///
@@ -99,17 +98,29 @@ impl SessionStorage {
         method: Method,
         path: P,
     ) -> Result<RequestBuilder> {
-        let path: ResourcePath = path.into_abs_path()?;
-        let resource = PubkyResource::new(self.user.clone(), path.as_str())?;
+        let resource = PubkyResource::new(self.user.clone(), path)?;
         let url = resource.to_transport_url()?;
         cross_log!(debug, "Session storage {} request {}", method, url);
-        self.client.cross_request(method, url).await
+        session_storage_request(&self.client, self.credential.as_ref(), method, url).await
     }
 
     /// Attach credentials and keep their coordination lock through the send.
     pub(crate) async fn send(&self, rb: RequestBuilder) -> Result<Response> {
         self.credential.send(rb, &self.client).await
     }
+}
+
+/// Keep the storage owner in the path while routing through the credential's issuer.
+pub(super) async fn session_storage_request(
+    client: &PubkyHttpClient,
+    credential: &dyn SessionCredential,
+    method: Method,
+    mut url: Url,
+) -> Result<RequestBuilder> {
+    if let Some(homeserver) = credential.bound_homeserver().await {
+        url.set_host(Some(&homeserver.z32()))?;
+    }
+    client.cross_request(method, url).await
 }
 
 /// Read **anyone's public data** without signing in (unauthenticated).
@@ -178,15 +189,6 @@ impl PublicStorage {
         let resource: PubkyResource = addr.into_pubky_resource()?;
         let url = resource.to_transport_url()?;
         cross_log!(debug, "Public storage {} request {}", method, url);
-        let rb = self.client.cross_request(method, url).await?;
-        Ok(rb)
-    }
-}
-
-/// Helper: validation error for directory listings without trailing slash.
-#[inline]
-pub fn dir_trailing_slash_error() -> RequestError {
-    RequestError::Validation {
-        message: "directory listings must end with `/`".into(),
+        self.client.cross_request(method, url).await
     }
 }

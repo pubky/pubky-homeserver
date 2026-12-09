@@ -7,14 +7,15 @@
 //! Entirely homeserver-side for Phase 1. The SDK will create PoP proofs
 //! in Phase 2.
 
-use chrono::{DateTime, Utc};
 use pubky_common::{
     auth::{
-        jws::{GrantId, PopNonce, POP_JWS_TYP},
-        pop::PopProofClaims,
+        jws::{ClientId, GrantId, PopNonce, POP_JWS_TYP, RECONNECT_JWS_TYP},
+        pop::{PopProofClaims, ReconnectProofClaims},
     },
     crypto::PublicKey,
 };
+use serde::de::DeserializeOwned;
+use time::Timestamp;
 
 use super::jws_crypto::{self, JwsCompact};
 
@@ -34,7 +35,7 @@ pub struct PopProof {
     pub nonce: PopNonce,
     /// When the proof was issued.
     #[allow(dead_code)]
-    pub issued_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
 }
 
 /// Context required to verify a PoP proof.
@@ -59,29 +60,47 @@ impl PopProof {
     ///
     /// Nonce replay checking is done separately via the database.
     pub fn verify(compact: &JwsCompact, context: &PopVerificationContext) -> Result<Self, Error> {
-        let raw = verify_signature(compact.as_str(), context.cnf_key)?;
-        check_header_type(compact.as_str())?;
-        check_audience(&raw, context.expected_audience)?;
-        check_grant_binding(&raw, context.expected_grant_id)?;
-        check_timestamp(&raw)?;
-        parse_verified_pop(raw)
+        let raw: PopProofClaims = verify_signed(compact.as_str(), context.cnf_key, POP_JWS_TYP)?;
+        check_bindings(raw, context)
+    }
+
+    /// Verify a `pubky-reconnect` proof and return the client ID it unblocks.
+    ///
+    /// Applies the same signature, audience, grant and timestamp checks as
+    /// [`Self::verify`]. `context` names the parent grant.
+    pub fn verify_reconnect(
+        compact: &JwsCompact,
+        context: &PopVerificationContext,
+    ) -> Result<(Self, ClientId), Error> {
+        let raw: ReconnectProofClaims =
+            verify_signed(compact.as_str(), context.cnf_key, RECONNECT_JWS_TYP)?;
+        Ok((check_bindings(raw.pop, context)?, raw.client_id))
     }
 }
 
-/// Check that the JWS header has `typ: "pubky-pop"`.
-fn check_header_type(compact: &str) -> Result<(), Error> {
-    let header = jsonwebtoken::decode_header(compact).map_err(|_| Error::InvalidFormat)?;
-    match header.typ.as_deref() {
-        Some(POP_JWS_TYP) => Ok(()),
-        _ => Err(Error::InvalidHeaderType),
-    }
+fn check_bindings(
+    raw: PopProofClaims,
+    context: &PopVerificationContext,
+) -> Result<PopProof, Error> {
+    check_audience(&raw, context.expected_audience)?;
+    check_grant_binding(&raw, context.expected_grant_id)?;
+    check_timestamp(&raw)?;
+    parse_verified_pop(raw)
 }
 
-fn verify_signature(compact: &str, cnf_key: &PublicKey) -> Result<PopProofClaims, Error> {
+/// Verify the JWS signature against `cnf_key`, then its `typ` header.
+fn verify_signed<T: DeserializeOwned>(
+    compact: &str,
+    cnf_key: &PublicKey,
+    typ: &'static str,
+) -> Result<T, Error> {
     let decoding_key = jws_crypto::decoding_key(cnf_key);
     let validation = jws_crypto::eddsa_validation();
-    let token_data = jsonwebtoken::decode::<PopProofClaims>(compact, &decoding_key, &validation)
+    let token_data = jsonwebtoken::decode::<T>(compact, &decoding_key, &validation)
         .map_err(|_| Error::InvalidSignature)?;
+    if token_data.header.typ.as_deref() != Some(typ) {
+        return Err(Error::InvalidHeaderType(typ));
+    }
     Ok(token_data.claims)
 }
 
@@ -100,7 +119,7 @@ fn check_grant_binding(raw: &PopProofClaims, expected: &GrantId) -> Result<(), E
 }
 
 fn check_timestamp(raw: &PopProofClaims) -> Result<(), Error> {
-    let now = Utc::now().timestamp() as u64;
+    let now = Timestamp::now().as_seconds() as u64;
     if now.abs_diff(raw.iat) > POP_MAX_AGE_SECS {
         return Err(Error::TimestampOutOfRange);
     }
@@ -108,7 +127,7 @@ fn check_timestamp(raw: &PopProofClaims) -> Result<(), Error> {
 }
 
 fn parse_verified_pop(raw: PopProofClaims) -> Result<PopProof, Error> {
-    let issued_at = DateTime::from_timestamp(raw.iat as i64, 0).ok_or(Error::InvalidTimestamp)?;
+    let issued_at = Timestamp::from_seconds(raw.iat as i64).map_err(|_| Error::InvalidTimestamp)?;
     Ok(PopProof {
         grant_id: raw.gid,
         nonce: raw.nonce,
@@ -119,13 +138,9 @@ fn parse_verified_pop(raw: PopProofClaims) -> Result<PopProof, Error> {
 /// Errors from PoP proof verification.
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
-    /// The JWS format is invalid or unparseable.
-    #[error("invalid PoP format")]
-    InvalidFormat,
-
-    /// The JWS header `typ` is not `"pubky-pop"`.
-    #[error("invalid PoP header type, expected pubky-pop")]
-    InvalidHeaderType,
+    /// The JWS header `typ` is not the proof type this operation requires.
+    #[error("invalid PoP header type, expected {0}")]
+    InvalidHeaderType(&'static str),
 
     /// The Ed25519 signature does not match the `cnf` key.
     #[error("invalid PoP signature")]
@@ -150,15 +165,12 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
-    use pubky_common::crypto::Keypair;
+    use pubky_common::{auth::jws::sign_jws, crypto::Keypair};
 
-    use super::jws_crypto;
     use super::*;
 
     fn sign_pop(client_kp: &Keypair, raw: &PopProofClaims) -> JwsCompact {
-        let header = jws_crypto::eddsa_header(POP_JWS_TYP);
-        let enc = jws_crypto::encoding_key(client_kp);
-        let token = jsonwebtoken::encode(&header, raw, &enc).unwrap();
+        let token = sign_jws(client_kp, POP_JWS_TYP, raw);
         JwsCompact::parse(&token).unwrap()
     }
 
@@ -167,7 +179,7 @@ mod tests {
             aud: hs_kp.public_key(),
             gid: GrantId::generate(),
             nonce: PopNonce::generate(),
-            iat: Utc::now().timestamp() as u64,
+            iat: Timestamp::now().as_seconds() as u64,
         }
     }
 
@@ -278,10 +290,7 @@ mod tests {
         let raw = make_valid_pop(&hs_kp);
 
         // Sign with wrong typ header
-        let header = jws_crypto::eddsa_header("wrong-typ");
-        let enc = jws_crypto::encoding_key(&client_kp);
-        let compact =
-            JwsCompact::parse(&jsonwebtoken::encode(&header, &raw, &enc).unwrap()).unwrap();
+        let compact = JwsCompact::parse(&sign_jws(&client_kp, "wrong-typ", &raw)).unwrap();
 
         let cnf_key = client_kp.public_key();
         let aud = hs_kp.public_key().z32();
@@ -292,7 +301,7 @@ mod tests {
         };
 
         let result = PopProof::verify(&compact, &context);
-        assert!(matches!(result, Err(Error::InvalidHeaderType)));
+        assert!(matches!(result, Err(Error::InvalidHeaderType(POP_JWS_TYP))));
     }
 
     #[test]
@@ -313,5 +322,42 @@ mod tests {
 
         let result = PopProof::verify(&compact, &context);
         assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+    }
+
+    #[test]
+    fn reconnect_proofs_and_ordinary_proofs_are_not_interchangeable() {
+        let client_kp = Keypair::random();
+        let hs_kp = Keypair::random();
+        let raw = make_valid_pop(&hs_kp);
+        let reconnect = ReconnectProofClaims {
+            pop: raw.clone(),
+            client_id: ClientId::new("https://chat.example/cb").unwrap(),
+        };
+
+        let cnf_key = client_kp.public_key();
+        let aud = hs_kp.public_key().z32();
+        let context = PopVerificationContext {
+            cnf_key: &cnf_key,
+            expected_audience: &aud,
+            expected_grant_id: &raw.gid,
+        };
+        let sign = |typ: &str| {
+            let token = pubky_common::auth::jws::sign_jws(&client_kp, typ, &reconnect);
+            JwsCompact::parse(&token).unwrap()
+        };
+
+        let (pop, client_id) =
+            PopProof::verify_reconnect(&sign(RECONNECT_JWS_TYP), &context).unwrap();
+        assert_eq!(pop.nonce, raw.nonce);
+        assert_eq!(client_id, reconnect.client_id);
+
+        assert!(matches!(
+            PopProof::verify_reconnect(&sign(POP_JWS_TYP), &context),
+            Err(Error::InvalidHeaderType(RECONNECT_JWS_TYP))
+        ));
+        assert!(matches!(
+            PopProof::verify(&sign(RECONNECT_JWS_TYP), &context),
+            Err(Error::InvalidHeaderType(POP_JWS_TYP))
+        ));
     }
 }

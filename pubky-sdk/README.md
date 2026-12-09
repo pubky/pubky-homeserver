@@ -88,7 +88,8 @@ let pubky = Pubky::with_client(client);
 The setting applies to checked requests made through that client except
 credential refresh. Refresh HTTP failures always skip and cancel response
 bodies regardless of `max_error_body_bytes`. Refresh request failures surface
-as `Error::CredentialRefresh(CredentialRefreshError)`. Other error categories
+as `Error::CredentialRefresh(CredentialRefreshError)`; a refresh response over
+the client's byte limit is its `Oversized` variant. Other error categories
 keep their original variants. The refresh request error retains an optional
 HTTP status but redacts HTTP response bodies and request URLs from `Display`
 and `Debug`. Other checked request errors use the captured message. Set the
@@ -161,7 +162,7 @@ Use a shared `Pubky` (via cloning it, passing down as argument or behind `OnceCe
 
 - `Pubky` - facade, always start here! Owns the transport and constructs actors.
 - `PubkySigner` - local key holder. Can `signup`, `signin`, approve QR auth, publish PKDNS.
-- `PubkySession` - authenticated “as me” handle. Exposes session-scoped storage.
+- `PubkySession` - authenticated “as me” handle. Exposes session-scoped storage. `session.as_grant()` adds grant-only calls such as `account()` for storage use and quota (sessions with read permission on `/`).
 - `GrantManager` - account-level grant listing and revocation using an authenticated root session.
 - `PublicStorage` - unauthenticated reads of others’ public data.
 - `Pkdns` - resolve/publish `_pubky` records.
@@ -228,6 +229,8 @@ Path rules:
 
 - Session storage uses **absolute** paths under `/pub/` or `/priv/`.
 - Public storage uses **addressed** form `pubky<user>/pub/app/file.txt` (preferred) or `pubky://<user>/...`.
+- A path is the file's plain name, such as `/pub/app/My File.txt`; the SDK percent-encodes it when it builds the HTTP URL.
+- Listings and events return `pubky://<user><path>` with the same plain name, which is also the form a listing cursor takes.
 - A storage path cannot be both an exact file and an implicit folder prefix. For example:
   - if `/pub/app/foo` exists, writing `/pub/app/foo/bar.json` returns `409 Conflict`.
   - if descendants under `/pub/app/foo/` exist, writing `/pub/app/foo` returns `409 Conflict`.
@@ -287,9 +290,29 @@ Request an authorization URL and await approval.
 
 **Typical usage:**
 
-1. Start an auth flow with `pubky.start_grant_auth_flow(&caps, ..)`. You can also use `PubkyGrantAuthFlow::builder()` to set a custom relay. The deprecated cookie flow remains available only for compatibility.
+1. Start a flow with `pubky.start_grant_auth_flow(&caps, ..)`. To set a custom
+   relay, use `PubkyGrantAuthFlow::builder()`.
 2. Show `authorization_url()` (QR/deeplink) to the signing device (e.g., [Pubky Ring](https://github.com/pubky/pubky-ring) — [iOS](https://apps.apple.com/om/app/pubky-ring/id6739356756) / [Android](https://play.google.com/store/apps/details?id=to.pubky.ring)).
-3. Await `await_approval()` to obtain a session-bound `PubkySession`, or `await_credential()` for a raw `GrantCredential`/`CookieCredential` that you can persist, inspect, or lift into a session later via `PubkySession::from_{grant,cookie}_credential`.
+3. Call `await_approval()` to get a `PubkySession`. To work with the grant
+   credential directly, call `await_credential()`. You can build a session
+   from it later with `PubkySession::from_grant_credential`.
+
+Grant sign-up and sign-in require homeserver v0.10.0 or later. If your app
+uses cookie requests for QR or deep-link login, confirm that the signing apps
+your users rely on support grant links before upgrading the requesting app.
+
+Start a grant sign-in if the signer has already registered the account. Use
+grant sign-up if the account still needs to be created. Signers can still
+approve legacy requests from older apps.
+
+You can use a restored cookie session until signout or expiry. Choose the
+restore method that matches what your app saved.
+
+- For a `<pubkey>:<cookie_secret>` string, use `pubky.restore_session(&secret)`.
+- For a browser WASM snapshot from `PubkySession::export()`, use
+  `PubkySession::import(&snapshot, Some(pubky.client().clone()))`. The
+  snapshot holds base64-encoded metadata. The original browser cookie jar
+  must still contain the session cookie.
 
 ```rust
 # use pubky::{AuthFlowKind, Capabilities, ClientId, Keypair, Pubky};
@@ -319,8 +342,7 @@ let session = flow.await_approval().await?;
 ```
 
 Optional x-callback parameters let the authenticator return control to the
-requesting app after it has handled the deep link. They work with both cookie
-and grant flows:
+requesting app after it has handled the deep link.
 
 ```rust
 # use pubky::{AuthFlowKind, Capabilities, ClientId, PubkyGrantAuthFlow};
@@ -438,6 +460,69 @@ use them. For details and offline key recovery, see the rustdoc of
 When you recover keys from saved material, check that they belong to the user
 and grant you expect.
 
+#### Issue child grants through a parent grant
+
+With one Ring approval, a parent app such as Pubky Suite can sign in multiple
+first-party apps. It issues each app a child grant with keys for only that app's
+`e` scopes. The parent app can decrypt everything under its approved scopes,
+so read [parent and child grants](../docs/delegated-grants.md) first.
+
+```rust no_run
+# use pubky::{AuthFlowKind, Capabilities, ClientId, Pubky, PubkyGrantAuthFlow};
+# use pubky::deep_links::ChildGrantRequest;
+# use pubky::errors::RedirectDenial;
+# async fn parent_grants(
+#     pubky: Pubky,
+#     app_request: url::Url,
+# ) -> Result<url::Url, Box<dyn std::error::Error>> {
+// Get the parent grant from Ring. This opens no session.
+let caps: Capabilities = "/pub/:rwe,/priv/:rwe".parse()?;
+let flow = PubkyGrantAuthFlow::builder(
+    &caps,
+    AuthFlowKind::signin(),
+    ClientId::new("suite")?,
+)
+.parent_grant()
+.client(pubky.client().clone())
+.start()?;
+println!("Scan to approve: {}", flow.authorization_url());
+let parent = flow.await_parent_credential().await?;
+
+// For the "chat" catalog entry, check the ID, callback and allowed capabilities.
+let request = ChildGrantRequest::parse(&app_request, "chat", "https://chat.example/auth/callback")?;
+if request.capabilities() != &"/pub/chat/:rw".parse::<Capabilities>()? {
+    return Ok(request.declined_url(RedirectDenial::AccessDenied));
+}
+Ok(parent.issue_child(&request, None).await?)
+# }
+```
+
+If the request exceeds the parent, such as keys the user declined to share,
+`issue_child` returns `AuthError::RedirectDeclined`. Redirect to
+`request.declined_url(reason)` so the app can tell the user. Redirect only to
+callbacks in your catalog, and show an error for an unknown one.
+
+To keep a parent across restarts, start the flow with your own `client_keypair`,
+store that key and `parent.signed_approval()` securely, and restore with
+`ParentGrantCredential::from_signed_approval`.
+
+- Before Ring approves a parent, check
+  `pubky.grant_delegation_support(&user)`. `Unsupported` means the homeserver
+  needs an upgrade, and `Unknown` means the check can be retried.
+- After the user confirms, `parent.reconnect_app(&client, &client_id)` lets an
+  app they removed sign in again.
+- `parent.signout(&client)` revokes the parent and all its children. Delivered
+  keys stay usable. To retry after a restart, keep `parent.parent_grant()` and
+  the key, and call `ParentGrantCredential::revoke_with_keypair`.
+
+#### Sign in through a parent app
+
+Pass the registered client ID, exact HTTPS callback and parent app's authorization URL
+to `pubky.start_redirect_auth_flow(&caps, client_id, callback, parent_app_url)`.
+Save the flow before navigating, then accept and exchange the callback.
+See [redirect sign-in](../docs/delegated-grants.md#sign-in-an-app) for persistence,
+retries, and sign-out.
+
 ## Features
 
 - `json`: enable `Storage` helpers (`.get_json()` / `.put_json()`) and serde on certain types.
@@ -521,6 +606,17 @@ panics on grant sessions.
 > its encryption keys. Anyone holding it can authenticate within the granted
 > capabilities until the grant expires or is revoked. The encryption keys stay
 > usable after that. Store it securely and never log it.
+
+## Request errors
+
+[`errors::RequestError::kind`] classifies a failure as an HTTP status, timeout,
+connection, body, decoding, invalid-request or oversized-response error, or
+`Other` when the transport gives no more detail (browser Fetch exposes less
+than native). `Oversized` means a response body or event exceeded a client-side
+byte limit, not that the homeserver rejected the session. The
+category carries no URL, body or credentials; the original error keeps the
+diagnostics. A category describes what was observed, not whether a retry is
+safe: a timeout does not prove a write was not committed.
 
 ## Example code
 

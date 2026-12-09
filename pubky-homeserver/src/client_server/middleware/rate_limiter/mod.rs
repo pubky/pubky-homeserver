@@ -17,6 +17,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
+    use crate::ClientIdentityToml;
     use axum::body::Body;
     use axum::http::{Method, StatusCode};
     use axum::middleware;
@@ -29,6 +30,7 @@ mod tests {
     use tokio::time::Instant;
     use tower_cookies::CookieManagerLayer;
 
+    use crate::client_server::client_identity::ClientIdentityAcceptor;
     use crate::client_server::middleware::request_tenant::RequestTenant;
     use crate::persistence::sql::SqlDb;
     use crate::services::user_service::UserService;
@@ -80,7 +82,10 @@ mod tests {
 
         tokio::spawn(async move {
             server
-                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .acceptor(
+                    ClientIdentityAcceptor::from_config(&ClientIdentityToml::Direct {}).unwrap(),
+                )
+                .serve(app.into_make_service())
                 .await
                 .unwrap();
         });

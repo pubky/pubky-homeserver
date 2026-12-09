@@ -80,6 +80,12 @@ icann_domain = "YOUR_DOMAIN"
 # Pubky TLS is not used with this setup.
 ```
 
+By default, visitors share the tunnel's IP-based limits. To use individual
+client IPs, configure
+[HTTP header mode](../DEPLOY.md#client-addresses-and-rate-limits) with
+`CF-Connecting-IP` and trust only the connector's source address.
+User-based limits remain separate.
+
 Restart the homeserver after editing `config.toml`. See [Run](../INSTALL.md#run) in the install guide.
 
 > For the full list of settings, see [`pubky-homeserver/config.sample.toml`](../../pubky-homeserver/config.sample.toml).

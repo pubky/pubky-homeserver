@@ -182,6 +182,11 @@ const userPk = session.info.publicKey.toString(); // -> pubky<z32> identifier
 const caps = session.info.capabilities; // -> string[] permissions and paths
 
 const storage = session.storage; // -> This User's storage API (absolute paths)
+
+// With a grant session that has read permission on `/` (`/:r`, `/:rw`, ...):
+// storage used and the quota that applies.
+const account = await session.grant.account();
+console.log(account.usedBytes, account.quota.effective.storageQuotaMb);
 ```
 
 **Persist a grant session**
@@ -299,8 +304,7 @@ renderQr(flow.authorizationUrl); // show to user
 const session = await flow.awaitApproval();
 ```
 
-The same callback object can be passed as the fourth argument to legacy cookie
-auth: `startCookieAuthFlow(caps, kind, relay, xCallback)`. The SDK emits
+The SDK emits
 `x-source`, `x-success`, `x-error`, and `x-cancel` using the encoding expected
 by Pubky Ring. Parsed deep-link objects expose them through `xCallback`; the
 legacy `callback` parameter is accepted as an `xSuccess` fallback.
@@ -310,6 +314,9 @@ legacy `callback` parameter is accepted as an `xSuccess` fallback.
 Save pending grant auth state before a refresh, then restore it afterwards.
 The browser example below uses a delegated signing key stored in IndexedDB.
 It requires a secure context with WebCrypto Ed25519 support and IndexedDB.
+All browser operations that use delegated signing keys have a 10-second timeout
+when opening the key store. If another tab blocks an upgrade, close or reload
+that tab and retry from the same page.
 
 For signed approvals, saved flow state includes a temporary HPKE private key
 that decrypts the signer's response. The authorization URL carries the matching
@@ -342,10 +349,40 @@ if (saved) {
 For local signing keys, use `GrantAuthFlow.start()`, `flow.saveLocal()`, and
 `pubky.resumeGrantAuthFlow(saved)`.
 
-Legacy cookie auth flows can be resumed with
-`pubky.resumeCookieAuthFlow(authorizationUrl)`. Store pending auth state in
-`sessionStorage`, not `localStorage`, and delete it once the flow completes or
-is abandoned.
+Grant sign-up and sign-in require homeserver v0.10.0 or later. If your app
+uses cookie requests for QR or deep-link login, confirm that the signing apps
+your users rely on support grant links before upgrading the requesting app.
+
+After upgrading, restart a pending cookie request with `startGrantAuthFlow`.
+Use `AuthFlowKind.signin()` for an existing account, including a pending
+sign-up where the signer already registered the user and redeemed their invite.
+Use `AuthFlowKind.signup(homeserver, signupToken)` if the signer has yet to
+register the account.
+
+You can restore a completed cookie session with `restoreSession` and use it
+until signout or expiry. Signers can still approve requests from older apps.
+
+#### Require the signed-in identity
+
+When the app already knows who is signed in, for example to re-authorize or to
+request more capabilities, pass that user's public key as `expectedSigner`.
+The link gains `spk=<z32>`, an expected-identity constraint: a signer such as
+Pubky Ring opens that key or refuses the request, and `awaitApproval()`
+rejects an approval issued by any other key. Switching accounts takes a fresh
+sign-in without `expectedSigner`. Leave it out for a first sign-in. Sign-up
+flows reject it.
+
+```js
+const flow = await pubky.startGrantAuthFlow(caps, AuthFlowKind.signin(), {
+  clientId: "my-cool-app.example",
+  expectedSigner: session.info.publicKey.z32(),
+});
+```
+
+Signers that predate `spk` ignore it and show their usual key picker; an
+approval from another key picked there is rejected. Any app can name any
+public key, so signers should show prominently that the app chose the
+identity; see [AUTH.md](../../../../docs/AUTH.md) for the accepted tradeoffs.
 
 #### Request encryption keys
 
@@ -429,6 +466,60 @@ specific grant. Callers that previously received keys directly must now read
 For a browser record, use
 `await pubky.browserSessionStore.restoreEncryptionKeys(storedId)`. It checks
 the account and grant against the record ID and returns the keys directly.
+
+#### Issue child grants through a parent grant
+
+With one Ring approval, a parent app such as Pubky Suite can sign in multiple
+first-party apps. It issues each app a child grant with keys for only that app's
+`e` scopes. The parent app can decrypt everything under its approved scopes,
+so read
+[parent and child grants](../../../../docs/delegated-grants.md) first.
+
+```js
+// Get the parent grant from Ring. This opens no session.
+const flow = await pubky.startGrantAuthFlow("/pub/:rwe,/priv/:rwe", AuthFlowKind.signin(), {
+  clientId: "suite",
+  parentGrant: true,
+});
+renderQr(flow.authorizationUrl);
+const { id } = await pubky.parentGrantStore.save(await flow.awaitParentGrant());
+
+// Look up the app by cid. Keep unknown apps and invalid requests on this page.
+const app = catalog.get(new URL(location.href).searchParams.get("cid"));
+if (!app) throw new Error("Unknown app");
+const request = ChildGrantRequest.parse(location.href, app.clientId, app.callbackUrl);
+if (app.allows(request.capabilities)) {
+  const parent = await pubky.parentGrantStore.restore(id);
+  location.replace(await parent.issueChild(request));
+} else {
+  location.replace(request.declinedUrl("access_denied"));
+}
+```
+
+`save()` encrypts the approval in IndexedDB. A copied parent record alone won't
+reveal its scoped keys. Scripts on the parent app's origin can still decrypt it.
+
+`issueChild()` rejects requests that exceed the parent, such as keys the user
+declined to share. The error has `data.denial === "insufficient_permissions"`:
+send the user to `request.declinedUrl(error.data.denial)`. Redirect only to
+callbacks in your catalog, and show an error for an unknown one.
+
+- Before Ring approves a parent, check
+  `await pubky.grantDelegationSupport(user)`. It returns `supported`,
+  `unsupported` (the homeserver needs an upgrade) or `unknown` (retry the check).
+- After the user confirms, `pubky.parentGrantStore.reconnectApp(id, clientId)`
+  lets an app they removed sign in again.
+- `pubky.parentGrantStore.signOut(id)` revokes the parent and all its children.
+  Delivered keys stay usable. `browserSessionStore.clearAll()` leaves saved
+  parents in place.
+
+#### Sign in through a parent app
+
+Call `startRedirectAuthFlow(caps, { clientId, parentAppUrl, callbackUrl })`,
+then navigate to its `authorizationUrl`. On the callback page, call `completeRedirectAuthFlow()`
+before routing or analytics. The SDK saves the session and deletes its stored
+keys on sign-out.
+See [redirect sign-in](../../../../docs/delegated-grants.md#sign-in-an-app).
 
 #### Validate and normalize capabilities
 
@@ -560,6 +651,8 @@ Path rules:
 
 - Session storage uses **absolute** paths under `/pub/` or `/priv/`.
 - Public storage uses **addressed** form `pubky<user>/pub/app/file.txt` (preferred) or `pubky://<user>/...`.
+- A path is the file's plain name, such as `/pub/app/My File.txt`; the SDK percent-encodes it when it builds the HTTP URL.
+- `list()` entries and `event.resource.path` carry the same plain name, which is also the form a `list()` cursor takes.
 
 **Convention:** put your app’s public data under a domain-like folder in `/pub`, e.g. `/pub/my-new-app/`.
 
@@ -631,7 +724,11 @@ Both `pubky<pk>/…` (preferred) and `pubky://<pk>/…` resolve to the same HTTP
 
 ## WASM memory (`free()` helpers)
 
-`wasm-bindgen` generates `free()` methods on exported classes (for example `Pubky`, `AuthFlow` `PublicKey`). JavaScript's GC eventually releases the underlying Rust structs on its own, but calling `free()` lets you drop them **immediately** if you are creating many short-lived instances (e.g. in a long-running worker). It is safe to skip manual frees in typical browser or Node apps.
+`wasm-bindgen` generates `free()` methods on exported classes such as `Pubky`,
+`GrantAuthFlow`, and `PublicKey`. JavaScript's garbage collector eventually
+releases the underlying Rust structs. Call `free()` to release them immediately
+when creating many short-lived instances, for example in a long-running worker.
+Typical browser and Node apps can rely on garbage collection.
 
 ---
 
@@ -649,15 +746,35 @@ interface PubkyError extends Error {
     | "PkarrError"
     | "InternalError";
   message: string;
-  data?: unknown; // structured context when available (e.g. { statusCode: number })
+  data?: unknown; // structured context when available; RequestErrorData for RequestError
+}
+```
+
+`RequestError` carries a `RequestErrorData`: `reason` (`Http`, `Timeout`,
+`Connection`, `TlsVerification`, `Body`, `Decode`, `InvalidRequest`, `Oversized`
+or `Other`) and, for HTTP failures, `statusCode`. Browser Fetch may only report
+`Other`. `Oversized` means a response body or event exceeded a client-side byte
+limit; it does not mean the homeserver rejected the session.
+`TlsVerification` means the server certificate was rejected; after a legitimate
+key rotation a stale pkarr cache looks the same, so it does not prove
+interception on its own. A reason describes the failure, not whether retrying a
+write is safe.
+
+```ts
+import type { PubkyError, RequestErrorData } from "@synonymdev/pubky";
+
+if (error.name === "RequestError") {
+  const { reason, statusCode } = error.data as RequestErrorData;
 }
 ```
 
 `CredentialRefreshError` represents secret-safe refresh request failures. It
-includes `data: { statusCode: number }` when the refresh endpoint responded, while
-transport failures omit `data`. Local authentication, resolution, parsing, and
-build failures keep their normal error names. This distinguishes unavailable
-grant refresh from a failure returned by the requested storage operation.
+includes `data: { statusCode: number }` when the refresh endpoint responded and
+`data: { reason: "Oversized" }` when its response exceeded the client's byte
+limit, while transport failures omit `data`. Local authentication, resolution,
+parsing, and build failures keep their normal error names. This distinguishes
+unavailable grant refresh from a failure returned by the requested storage
+operation.
 
 Example:
 

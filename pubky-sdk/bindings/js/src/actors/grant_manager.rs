@@ -22,7 +22,9 @@ impl GrantManager {
     /// List all active grants for this user.
     ///
     /// Requires a root-capability session. Non-root sessions surface the
-    /// homeserver `403` as the standard request error.
+    /// homeserver `403` as the standard request error. Each entry's `kind` and
+    /// `parentId` group child grants under their parent grant. The SDK reads up
+    /// to 1 MiB per response and 16 MiB in total. Use HTTP pagination for larger lists.
     ///
     /// @returns {Promise<GrantInfo[]>}
     #[wasm_bindgen]
@@ -31,6 +33,14 @@ impl GrantManager {
     }
 
     /// Revoke a specific grant by id.
+    ///
+    /// Revoking a parent grant also revokes its children. Revoking a child
+    /// also blocks that app under its parent until the parent app reconnects it.
+    ///
+    /// An ID the homeserver hasn't seen yet, such as a parent that has never
+    /// signed in an app, is recorded as revoked and refused on first use. Only
+    /// that ID is affected: an unseen child's app isn't blocked. A mistyped ID
+    /// also succeeds.
     ///
     /// Requires a root-capability session. Malformed ids throw
     /// `InvalidInput`.

@@ -56,6 +56,17 @@ Signed V1 approvals derive and deliver keys only for the approved `e` scopes;
 declining `e` still returns a signed approval with an empty key bundle. The
 request's client identity, relay channel, and approval format stay the same.
 
+## Receive keys through a parent grant
+
+First-party apps can get keys without a separate Ring approval. The user approves
+`e` once for a parent app such as Pubky Suite. The parent app then gives
+each app keys for exactly the app's `e` scopes, along with its child grant.
+
+These keys are the same ones the signer would derive for those scopes. An app
+can't derive keys for a sibling or parent scope, but the holder can derive every
+key under its approved scopes, including for existing data. For the flow, see
+[parent and child grants](delegated-grants.md#sign-in-apps).
+
 ## Choose scopes and actions
 
 The `e` action is separate from storage access:
@@ -90,11 +101,14 @@ independently.
 | Approval format | `af` link parameter; `GrantApprovalFormat` in Rust; `approvalFormat` in JS | Bare grant (default): no parameter, `BareGrant`, `bareGrant`. Signed approval: `af=v1`, `SignedApprovalV1`, `signedApprovalV1`. |
 | Approval encryption | `epk` link parameter | 32-byte X25519 public key, base64url without padding. Required for `af=v1`; `base64url(BLAKE3("pubky-grant-relay-channel-v1" || 0x00 || epk))` identifies the HTTP relay channel. |
 | Key derivation | `version` field of the key bundle | `v1` |
-| Exported secret token | Token prefix | `pubky-grant-credential-v1` for bare grants; `pubky-grant-credential-v2` for signed approvals |
-| Browser session record | `version` field in IndexedDB | `pubky-session-v1` for bare grants; `pubky-session-v2` for signed approvals |
+| Exported secret token | Token prefix | `pubky-grant-credential-v1` for bare grants; `pubky-grant-credential-v2` for signed approvals; `pubky-grant-credential-v3` for child grants |
+| Browser session record | `version` field in IndexedDB | `pubky-session-v1` for bare grants; `pubky-session-v2` for signed approvals; `pubky-session-v3` for child grants |
 
-A signed approval always uses the `v2` token and record formats, even if the
+A direct signed approval uses the `v2` token and record formats, even if the
 signer declined `e` and the key bundle is empty.
+
+[Parent and child approvals](delegated-grants.md#approval-formats) have no version
+number of their own. They use their own link type and JWS types instead of `af`.
 
 ## Compatibility and deployment
 
@@ -189,6 +203,12 @@ How each storage option keeps the signed approval:
   signed approval don't. IndexedDB is the trust boundary: any script on the same
   origin, or anyone with a copy of the browser profile, can read the saved keys.
   Don't log or export browser records.
+- **Parent grant store:** `parentGrantStore.save()` encrypts the approval. A
+  copy of the parent record alone won't reveal its scoped keys. Scripts on the
+  holder's origin can still use the separately stored key to decrypt it.
+- **Child sessions:** a redirect sign-in stores the app's child approval in the
+  browser session store, with keys for only the app's scopes. Signing out deletes
+  it before the revocation request, so local recovery is no longer possible afterwards.
 
 Offline recovery returns the keys from saved restore material without network
 access. It verifies the approval signature, its binding to the grant, and the
@@ -203,6 +223,8 @@ key scopes, but it doesn't require a valid grant and creates no session:
   are. In Rust, `restore_encryption_keys()` and
   `restore_encryption_keys_from_approval()` return the authenticated grant claims;
   compare `iss` and `jti` with the user and grant you expect.
+- For a child grant, use `restore_child_encryption_keys(child_grant, approval)`
+  in Rust. `restore_encryption_keys(token)` also reads `v3` tokens.
 - In JS, `EncryptionKeys.fromLocalSecret(token)` returns
   `{ publicKey, grantId, keys }`. Check `publicKey` (z-base-32) and `grantId`
   against the expected account and grant before using `keys`. Call
@@ -311,10 +333,11 @@ keys. Keys stay with the app across credential cloning and bearer refresh.
 Rust and JS/WASM clients accept relay response bodies up to **1 MiB (1,048,576
 bytes)**, including encryption overhead, for both inbox and link transports.
 This fixed client limit is independent of the relay's upload limit and the
-HTTP client's error-body limit. Larger responses fail with an authentication
-validation error before decryption or approval parsing, without retry or
-downgrade. Clients check declared lengths and enforce the limit while reading
-the body, cancelling the unread remainder on rejection.
+HTTP client's error-body limit. Larger responses fail with an oversized
+request error (`RequestError::Oversized`, JS reason `Oversized`) before
+decryption or approval parsing, without retry or downgrade. Clients check
+declared lengths and enforce the limit while reading the body, cancelling the
+unread remainder on rejection.
 
 `http-relay` 0.7 and `pubky-testnet` limit each body to **2 KiB (2,048
 bytes)** by default. The limit includes encoding, signatures, and encryption

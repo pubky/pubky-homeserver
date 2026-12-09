@@ -1,8 +1,9 @@
+use crate::tests::signup_and_signin;
 use pubky_testnet::pubky::{
     errors::RequestError, ClientId, Error, Keypair, Method, PubkyHttpClient, StatusCode,
 };
 use pubky_testnet::{
-    pubky_homeserver::{ConfigToml, Domain, MockDataDir},
+    pubky_homeserver::{ConfigToml, Domain},
     Testnet,
 };
 use serde::Deserialize;
@@ -48,11 +49,9 @@ async fn admin_info_includes_metadata() {
     );
     let admin_password = config.admin.admin_password.clone();
 
-    let mock_dir = MockDataDir::new(config, Some(Keypair::random())).unwrap();
-
     let mut testnet = Testnet::new().await.unwrap();
     let homeserver = testnet
-        .create_homeserver_app_with_mock(mock_dir)
+        .create_homeserver_with(config, Keypair::random())
         .await
         .unwrap();
 
@@ -89,9 +88,8 @@ async fn per_user_quota_via_admin_api() {
 
     let mut testnet = Testnet::new().await.unwrap();
     let pubky = testnet.sdk().unwrap();
-    let mock_dir = MockDataDir::new(config, Some(Keypair::random())).unwrap();
     let server = testnet
-        .create_homeserver_app_with_mock(mock_dir)
+        .create_homeserver_with(config, Keypair::random())
         .await
         .unwrap();
 
@@ -102,17 +100,11 @@ async fn per_user_quota_via_admin_api() {
 
     // Create two users
     let signer_a = pubky.signer(Keypair::random());
-    let session_a = signer_a
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session_a = signup_and_signin(&signer_a, &server.public_key()).await;
     let pubkey_a = signer_a.public_key().z32();
 
     let signer_b = pubky.signer(Keypair::random());
-    let session_b = signer_b
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session_b = signup_and_signin(&signer_b, &server.public_key()).await;
 
     // Set a 1 MB quota on user A via admin API
     let admin_client = PubkyHttpClient::new().unwrap();
@@ -182,9 +174,8 @@ async fn per_user_speed_override_throttles_via_admin_api() {
 
     let mut testnet = Testnet::new().await.unwrap();
     let pubky = testnet.sdk().unwrap();
-    let mock_dir = MockDataDir::new(config, Some(Keypair::random())).unwrap();
     let server = testnet
-        .create_homeserver_app_with_mock(mock_dir)
+        .create_homeserver_with(config, Keypair::random())
         .await
         .unwrap();
 
@@ -195,17 +186,11 @@ async fn per_user_speed_override_throttles_via_admin_api() {
 
     // Create two users
     let signer_a = pubky.signer(Keypair::random());
-    let session_a = signer_a
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session_a = signup_and_signin(&signer_a, &server.public_key()).await;
     let pubkey_a_z32 = signer_a.public_key().z32();
 
     let signer_b = pubky.signer(Keypair::random());
-    let session_b = signer_b
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session_b = signup_and_signin(&signer_b, &server.public_key()).await;
 
     // Override user A to 1kb/s write speed via admin API
     let admin_client = PubkyHttpClient::new().unwrap();
@@ -272,9 +257,8 @@ async fn per_user_read_speed_override_throttles_via_admin_api() {
 
     let mut testnet = Testnet::new().await.unwrap();
     let pubky = testnet.sdk().unwrap();
-    let mock_dir = MockDataDir::new(config, Some(Keypair::random())).unwrap();
     let server = testnet
-        .create_homeserver_app_with_mock(mock_dir)
+        .create_homeserver_with(config, Keypair::random())
         .await
         .unwrap();
 
@@ -285,17 +269,11 @@ async fn per_user_read_speed_override_throttles_via_admin_api() {
 
     // Create two users
     let signer_a = pubky.signer(Keypair::random());
-    let session_a = signer_a
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session_a = signup_and_signin(&signer_a, &server.public_key()).await;
     let pubkey_a_z32 = signer_a.public_key().z32();
 
     let signer_b = pubky.signer(Keypair::random());
-    let session_b = signer_b
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session_b = signup_and_signin(&signer_b, &server.public_key()).await;
 
     // Both users upload a 3 KB file (fast, using default 1mb/s)
     let body = vec![0u8; 3 * 1024];
@@ -360,9 +338,8 @@ async fn allowed_write_paths_enforced_via_http() {
 
     let mut testnet = Testnet::new().await.unwrap();
     let pubky = testnet.sdk().unwrap();
-    let mock_dir = MockDataDir::new(config, Some(Keypair::random())).unwrap();
     let server = testnet
-        .create_homeserver_app_with_mock(mock_dir)
+        .create_homeserver_with(config, Keypair::random())
         .await
         .unwrap();
 
@@ -500,9 +477,8 @@ async fn admin_event_stream_exposes_private_events() {
 
     let mut testnet = Testnet::new().await.unwrap();
     let pubky = testnet.sdk().unwrap();
-    let mock_dir = MockDataDir::new(config, Some(Keypair::random())).unwrap();
     let server = testnet
-        .create_homeserver_app_with_mock(mock_dir)
+        .create_homeserver_with(config, Keypair::random())
         .await
         .unwrap();
 
@@ -514,10 +490,7 @@ async fn admin_event_stream_exposes_private_events() {
 
     // Create a user/session and write one public and one private file.
     let signer = pubky.signer(Keypair::random());
-    let session = signer
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session = signup_and_signin(&signer, &server.public_key()).await;
     session
         .storage()
         .put("/pub/note.txt", vec![1, 2, 3])
@@ -616,4 +589,76 @@ async fn admin_event_stream_exposes_private_events() {
         !public_body.contains("/priv/"),
         "public feed must not leak private paths: {public_body}"
     );
+}
+
+/// A live admin stream with `limit=N` closes right after the Nth event, without waiting for
+/// another event to arrive first.
+#[tokio::test]
+#[pubky_testnet::test]
+async fn admin_event_stream_live_limit_closes_after_last_event() {
+    use eventsource_stream::Eventsource;
+    use futures::StreamExt;
+    use tokio::time::{timeout, Duration};
+
+    let config = ConfigToml::default_test_config();
+    let admin_password = config.admin.admin_password.clone();
+
+    let mut testnet = Testnet::new().await.unwrap();
+    let pubky = testnet.sdk().unwrap();
+    let server = testnet
+        .create_homeserver_with(config, Keypair::random())
+        .await
+        .unwrap();
+    let admin_socket = server
+        .admin_server()
+        .expect("admin server should be enabled")
+        .listen_socket();
+
+    let session = signup_and_signin(&pubky.signer(Keypair::random()), &server.public_key()).await;
+    for path in ["/pub/a.txt", "/pub/b.txt"] {
+        session.storage().put(path, vec![1]).await.unwrap();
+    }
+
+    // Two historical events plus one live event reach the limit of three.
+    let response = PubkyHttpClient::new()
+        .unwrap()
+        .request(
+            Method::GET,
+            &format!("http://{admin_socket}/events-stream?live=true&limit=3"),
+        )
+        .header("X-Admin-Password", &admin_password)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.bytes_stream().eventsource();
+    assert!(next_event_data(&mut stream).await.contains("/pub/a.txt"));
+    assert!(next_event_data(&mut stream).await.contains("/pub/b.txt"));
+
+    // Only the third event arrives through the live tail.
+    session.storage().put("/pub/c.txt", vec![1]).await.unwrap();
+    assert!(next_event_data(&mut stream).await.contains("/pub/c.txt"));
+
+    let next = timeout(Duration::from_millis(500), stream.next()).await;
+    assert!(
+        matches!(next, Ok(None)),
+        "stream should close right after the third event"
+    );
+}
+
+/// The `data` of the next SSE event, failing if the stream closes or stalls first.
+async fn next_event_data<S, E>(stream: &mut S) -> String
+where
+    S: futures::Stream<Item = Result<eventsource_stream::Event, E>> + Unpin,
+    E: std::fmt::Debug,
+{
+    use futures::StreamExt;
+    use tokio::time::{timeout, Duration};
+
+    timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("event within timeout")
+        .expect("stream open until the limit")
+        .expect("valid SSE event")
+        .data
 }

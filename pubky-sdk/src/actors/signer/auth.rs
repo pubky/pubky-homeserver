@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 use pubky_common::{
     auth::{
         AuthToken,
-        grant::GrantClaims,
+        grant::{GrantClaims, caps_within},
         jws::{ClientId, GRANT_JWS_TYP, GrantId},
     },
     crypto::{PublicKey, encrypt},
@@ -14,9 +14,14 @@ use pubky_common::{
 use crate::{
     Capabilities,
     actors::auth::{
-        deep_links::{DeepLink, DeepLinkParseError, GrantApprovalFormat, GrantRelayChannel},
+        deep_links::{
+            DeepLink, DeepLinkParseError, GrantApprovalFormat, GrantRelayChannel, ParentGrantParams,
+        },
         grant::approval_encryption,
-        grant::{approval_envelope::GrantApprovalEnvelope, constants::DEFAULT_GRANT_LIFETIME_SECS},
+        grant::{
+            approval_envelope::{GrantApprovalEnvelope, ParentApprovalEnvelope},
+            constants::DEFAULT_GRANT_LIFETIME_SECS,
+        },
     },
     cross_log,
     errors::{AuthError, Result},
@@ -28,6 +33,9 @@ impl PubkySigner {
     /// Approve all requested capabilities from another app (wallet / signer side).
     ///
     /// Use [`Self::approve_auth_with_capabilities`] to approve fewer capabilities.
+    ///
+    /// Parent grant links receive a signed approval with the parent grant and
+    /// keys for the approved `e` scopes.
     ///
     /// Signed approval links use a domain-separated hash of `epk` as the relay
     /// channel ID and encrypt the approval directly with HPKE. Legacy links
@@ -53,7 +61,7 @@ impl PubkySigner {
     /// - Propagates transport failures when posting to the relay or if the
     ///   relay responds with a non-success status.
     pub async fn approve_auth(&self, pubkyauth_url: impl AsRef<str>) -> Result<()> {
-        self.approve_auth_deeplink(Self::parse_deeplink(pubkyauth_url)?, None)
+        self.approve_auth_deeplink(self.parse_deeplink(pubkyauth_url)?, None)
             .await
     }
 
@@ -88,7 +96,7 @@ impl PubkySigner {
         approved_capabilities: &Capabilities,
     ) -> Result<()> {
         self.approve_auth_deeplink(
-            Self::parse_deeplink(pubkyauth_url)?,
+            self.parse_deeplink(pubkyauth_url)?,
             Some(approved_capabilities),
         )
         .await
@@ -105,7 +113,7 @@ impl PubkySigner {
     ///   or the signer does not handle its intent.
     /// - Propagates signup or authentication-delivery failures for the handled intent.
     pub async fn handle_deeplink(&self, pubkyauth_url: impl AsRef<str>) -> Result<()> {
-        match Self::parse_deeplink(pubkyauth_url)? {
+        match self.parse_deeplink(pubkyauth_url)? {
             DeepLink::DirectSignup(d) => {
                 let params = d.params();
                 self.signup(&params.homeserver, params.signup_token.as_deref())
@@ -119,15 +127,34 @@ impl PubkySigner {
         }
     }
 
-    fn parse_deeplink(pubkyauth_url: impl AsRef<str>) -> Result<DeepLink> {
-        pubkyauth_url
+    /// Parse a link for this signer, refusing a grant sign-in that names
+    /// another key (`spk`) before anything is signed.
+    fn parse_deeplink(&self, pubkyauth_url: impl AsRef<str>) -> Result<DeepLink> {
+        let deep_link = pubkyauth_url
             .as_ref()
             .parse()
             .map_err(|e: DeepLinkParseError| {
-                AuthError::Validation(format!("invalid pubkyauth URL: {e}")).into()
-            })
+                AuthError::Validation(format!("invalid pubkyauth URL: {e}"))
+            })?;
+        if let DeepLink::SigninGrant(link) = &deep_link
+            && link
+                .params()
+                .expected_signer
+                .as_ref()
+                .is_some_and(|expected| expected != &self.keypair.public_key())
+        {
+            return Err(AuthError::Validation(
+                "this sign-in request is for a different key".into(),
+            )
+            .into());
+        }
+        Ok(deep_link)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "A flat match with one arm per link type"
+    )]
     async fn approve_auth_deeplink(
         &self,
         deep_link: DeepLink,
@@ -208,6 +235,19 @@ impl PubkySigner {
                     )?;
                     (params.relay.clone(), params.relay_channel, payload)
                 }
+                DeepLink::ParentGrant(d) => {
+                    let params = d.params();
+                    let caps = select_capabilities(&params.capabilities, approved)?;
+                    cross_log!(
+                        info,
+                        "Approving parent grant via relay {} (client_id={}, caps={:?})",
+                        params.relay,
+                        params.client_id,
+                        caps
+                    );
+                    let payload = self.build_encrypted_parent_approval(caps, params)?;
+                    (params.relay.clone(), params.relay_channel(), payload)
+                }
                 DeepLink::SeedExport(_) => {
                     return Err(AuthError::Validation(
                         "approve_auth does not handle seed_export deep links".into(),
@@ -245,18 +285,7 @@ impl PubkySigner {
         relay_channel: GrantRelayChannel,
     ) -> Result<Vec<u8>> {
         format.validate_capabilities(capabilities)?;
-        let now = web_time::SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let claims = GrantClaims {
-            iss: self.keypair.public_key(),
-            client_id,
-            caps: capabilities.as_slice().to_vec(),
-            cnf: client_pk,
-            jti: GrantId::generate(),
-            iat: now,
-            exp: now + DEFAULT_GRANT_LIFETIME_SECS,
-        };
+        let claims = self.approved_claims(capabilities, client_id, client_pk);
         let payload =
             match format {
                 GrantApprovalFormat::BareGrant => Zeroizing::new(
@@ -271,6 +300,44 @@ impl PubkySigner {
             GrantRelayChannel::Hpke {
                 ephemeral_public_key,
             } => approval_encryption::seal(&ephemeral_public_key, payload.as_bytes()),
+        }
+    }
+
+    /// The holder can decrypt existing and future data under the approved `e`
+    /// scopes and share narrower keys, so ask the user to consent to `e` separately.
+    fn build_encrypted_parent_approval(
+        &self,
+        capabilities: &Capabilities,
+        params: &ParentGrantParams,
+    ) -> Result<Vec<u8>> {
+        let claims = self.approved_claims(
+            capabilities,
+            params.client_id.clone(),
+            params.client_pk.clone(),
+        );
+        let payload =
+            ParentApprovalEnvelope::sign(&self.keypair, &claims, &params.ephemeral_public_key);
+        approval_encryption::seal(&params.ephemeral_public_key, payload.as_bytes())
+    }
+
+    /// Claims for a new grant of the approved capabilities and default lifetime.
+    fn approved_claims(
+        &self,
+        capabilities: &Capabilities,
+        client_id: ClientId,
+        client_pk: PublicKey,
+    ) -> GrantClaims {
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        GrantClaims {
+            iss: self.keypair.public_key(),
+            client_id,
+            caps: capabilities.as_slice().to_vec(),
+            cnf: client_pk,
+            jti: GrantId::generate(),
+            iat: now,
+            exp: now + DEFAULT_GRANT_LIFETIME_SECS,
         }
     }
 
@@ -302,19 +369,12 @@ fn select_capabilities<'a>(
     let Some(approved) = approved else {
         return Ok(requested);
     };
-    // Check actions separately so split read/write requests can cover one approval.
-    for capability in approved.iter() {
-        for action in capability.actions() {
-            if !requested.iter().any(|requested| {
-                requested.scope_covers_path(capability.scope())
-                    && requested.actions().contains(action)
-            }) {
-                return Err(AuthError::Validation(
-                    "approved capabilities exceed the pending request".into(),
-                )
-                .into());
-            }
-        }
+    // Checked per action, so split read/write requests can cover one approval.
+    if !caps_within(requested, approved.as_slice()) {
+        return Err(AuthError::Validation(
+            "approved capabilities exceed the pending request".into(),
+        )
+        .into());
     }
     Ok(approved)
 }
@@ -409,6 +469,7 @@ mod tests {
                                     client_id: ClientId::new("test.app").unwrap(),
                                     client_pk: client_pk.clone(),
                                     approval_format,
+                                    expected_signer: Some(signer.public_key()),
                                 },
                             )
                             .to_string()
@@ -521,6 +582,42 @@ mod tests {
             delivery.assert_calls_async(1).await;
             delivery.delete_async().await;
         }
+    }
+
+    #[tokio::test]
+    async fn grant_signin_for_another_key_is_refused_before_delivery() {
+        let server = MockServer::start_async().await;
+        let signer = Pubky::with_client(PubkyHttpClient::new().unwrap()).signer(Keypair::random());
+        let delivery = server
+            .mock_async(|when, then| {
+                when.method(POST);
+                then.status(200);
+            })
+            .await;
+        let mut params = SigninGrantParams::new(
+            "/pub/app/:rw".parse().unwrap(),
+            Url::parse(&server.url("/inbox/")).unwrap(),
+            [42; 32],
+            ClientId::new("test.app").unwrap(),
+            Keypair::random().public_key(),
+        );
+        params.expected_signer = Some(Keypair::random().public_key());
+        let link = SigninGrantDeepLink::new(DeepLinkScheme::PubkyAuth, params).to_string();
+
+        for result in [
+            signer.approve_auth(&link).await,
+            signer
+                .approve_auth_with_capabilities(&link, &"/pub/app/:r".parse().unwrap())
+                .await,
+            signer.handle_deeplink(&link).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::Authentication(AuthError::Validation(message)))
+                    if message == "this sign-in request is for a different key"
+            ));
+        }
+        delivery.assert_calls_async(0).await;
     }
 
     #[tokio::test]

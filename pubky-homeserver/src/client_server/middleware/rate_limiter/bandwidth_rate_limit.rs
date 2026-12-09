@@ -22,6 +22,7 @@ use crate::shared::quota::LimitKey;
 use crate::shared::HttpError;
 use crate::DefaultQuotasToml;
 
+use super::extract_ip::MissingClientAddress;
 use super::limiter_pool::{KeyedRateLimiter, LimiterPool};
 use super::request_info::{is_write_method, RequestInfo};
 use super::throttle::{throttle_request, throttle_response};
@@ -125,13 +126,12 @@ impl BandwidthState {
     ///
     /// Returns at most one throttler: either a per-user limiter (authenticated)
     /// or an IP-keyed limiter (unauthenticated / unknown user).
-    #[allow(clippy::result_large_err)]
     async fn resolve_bandwidth_throttler(
         &self,
         info: &RequestInfo,
-    ) -> Result<Option<(LimitKey, Arc<KeyedRateLimiter>)>, Response> {
+    ) -> Result<Option<(LimitKey, Arc<KeyedRateLimiter>)>, HttpError> {
         let Some(pubkey) = info.user_pubkey.as_ref() else {
-            return Ok(self.ip_throttler(&info.client_ip));
+            return self.ip_throttler(&info.client_ip);
         };
 
         // Resolve per-user quota from cache/DB.
@@ -141,12 +141,11 @@ impl BandwidthState {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to resolve user limits",
             )
-            .into_response()
         })?;
 
         // Unknown user (e.g. spoofed cookie) → fall back to IP throttle.
         let Some(quota) = quota else {
-            return Ok(self.ip_throttler(&info.client_ip));
+            return self.ip_throttler(&info.client_ip);
         };
 
         // Pick read vs write fields based on HTTP method.
@@ -179,19 +178,23 @@ impl BandwidthState {
         Ok(Some((LimitKey::User(pubkey.clone()), limiter)))
     }
 
-    /// Try to resolve the unauthenticated IP throttler for the client IP.
+    /// Resolve the configured unauthenticated IP throttler.
+    /// Require a client address only when throttling is enabled.
     fn ip_throttler(
         &self,
-        client_ip: &Result<std::net::IpAddr, anyhow::Error>,
-    ) -> Option<(LimitKey, Arc<KeyedRateLimiter>)> {
-        let limiter = self.unauthenticated_read_limiter.as_ref()?;
-        match client_ip {
-            Ok(ip) => Some((LimitKey::Ip(*ip), limiter.clone())),
-            Err(e) => {
-                tracing::warn!("Failed to extract IP for unauthenticated rate limiting: {e}");
-                None
-            }
-        }
+        client_ip: &Result<std::net::IpAddr, MissingClientAddress>,
+    ) -> Result<Option<(LimitKey, Arc<KeyedRateLimiter>)>, HttpError> {
+        let Some(limiter) = self.unauthenticated_read_limiter.as_ref() else {
+            return Ok(None);
+        };
+        let ip = client_ip.as_ref().map_err(|error| {
+            tracing::error!(%error, "Missing client address for unauthenticated rate limiting");
+            HttpError::new_with_message(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Missing client address for rate limiting",
+            )
+        })?;
+        Ok(Some((LimitKey::Ip(*ip), limiter.clone())))
     }
 }
 
@@ -215,20 +218,23 @@ where
     }
 
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
-        let mut inner = self.inner.clone();
-
         if !self.state.should_limit(&req) {
-            return Box::pin(async move { inner.call(req).await });
+            return Box::pin(self.inner.call(req));
         }
 
         let state = self.state.clone();
+        let replacement = self.inner.clone();
+        // Use the original service for this request: poll_ready checked it,
+        // but its clone may not be ready. Leave the clone in self.inner so
+        // Tower checks its readiness before the next request.
+        let mut inner = std::mem::replace(&mut self.inner, replacement);
 
         Box::pin(async move {
             // Resolve bandwidth throttler based on auth status.
             let info = RequestInfo::from_request(&req);
             let throttler = match state.resolve_bandwidth_throttler(&info).await {
                 Ok(t) => t,
-                Err(resp) => return Ok(resp),
+                Err(error) => return Ok(error.into_response()),
             };
 
             if let Some((ref key, ref limiter)) = throttler {
@@ -251,6 +257,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
+    use crate::ClientIdentityToml;
     use axum::middleware::{from_fn, Next};
     use axum::routing::{get, post};
     use axum::{body::Body, Router};
@@ -266,12 +273,16 @@ mod tests {
 
     use crate::client_server::auth::grant::session::GrantSession;
     use crate::client_server::auth::AuthSession;
+    use crate::client_server::client_identity::ClientIdentityAcceptor;
     use crate::client_server::middleware::request_tenant::RequestTenant;
     use crate::persistence::sql::SqlDb;
     use crate::services::user_service::UserService;
     use crate::shared::quota::user_quota::QuotaOverride;
     use crate::shared::quota::{BandwidthQuota, UserQuota};
     use crate::shared::HttpResult;
+
+    use crate::shared::test_service::ReadinessRequiredService;
+    use tower::ServiceExt;
 
     use super::*;
     use axum::http::StatusCode;
@@ -324,7 +335,10 @@ mod tests {
 
         tokio::spawn(async move {
             server
-                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .acceptor(
+                    ClientIdentityAcceptor::from_config(&ClientIdentityToml::Direct {}).unwrap(),
+                )
+                .serve(app.into_make_service())
                 .await
                 .unwrap();
         });
@@ -337,7 +351,7 @@ mod tests {
             public_key,
             Capabilities::builder().cap(Capability::root()).finish(),
             GrantId::generate(),
-            chrono::Utc::now().timestamp() as u64 + 3600,
+            time::Timestamp::now().as_seconds() as u64 + 3600,
         ))
     }
 
@@ -507,5 +521,26 @@ mod tests {
             "Unauthenticated download at 1kb/s should take >2s for 3kb, took: {:?}",
             unauthenticated_time
         );
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn calls_the_service_instance_that_was_polled_ready() {
+        let user_service = UserService::new(SqlDb::test().await);
+        let mut service = BandwidthQuotaLimitLayer::new(user_service, Default::default())
+            .layer(ReadinessRequiredService::default());
+        for with_tenant in [false, true, false, true] {
+            let mut request = Request::new(Body::empty());
+            if with_tenant {
+                // Exercise async quota resolution as well as the bypass path.
+                let public_key = Keypair::random().public_key();
+                request
+                    .extensions_mut()
+                    .insert(RequestTenant::legacy(public_key.clone()));
+                request.extensions_mut().insert(auth_session(public_key));
+            }
+            let response = service.ready().await.unwrap().call(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
     }
 }

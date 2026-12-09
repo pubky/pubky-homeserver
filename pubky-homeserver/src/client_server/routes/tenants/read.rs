@@ -1,4 +1,5 @@
-use crate::persistence::sql::entry::{EntryEntity, EntryRepository};
+use crate::persistence::files::FileIoError;
+use crate::persistence::sql::entry::EntryEntity;
 use crate::shared::{HttpError, HttpResult};
 use crate::{
     client_server::{
@@ -16,9 +17,9 @@ use axum::{
     response::IntoResponse,
 };
 use httpdate::HttpDate;
-use sqlx::types::chrono::{DateTime, Utc};
 use std::str::FromStr;
 use std::time::SystemTime;
+use time::PlainDateTime;
 
 pub async fn legacy_head(
     state: State<AppState>,
@@ -51,11 +52,7 @@ pub async fn head(
         .get_or_http_error(entry_path.pubkey(), false)
         .await?;
 
-    let entry = state
-        .context
-        .file_service
-        .get_info(&entry_path, &mut state.context.sql_db.pool().into())
-        .await?;
+    let entry = state.context.file_service.get_info(&entry_path).await?;
     let blob_length = state.context.file_service.blob_length(&entry_path).await?;
     let response = entry.to_response_headers(blob_length).into_response();
     Ok(response)
@@ -96,11 +93,7 @@ pub async fn get(
         return list(state, &entry_path, params).await;
     }
 
-    let entry = state
-        .context
-        .file_service
-        .get_info(&entry_path, &mut state.context.sql_db.pool().into())
-        .await?;
+    let entry = state.context.file_service.get_info(&entry_path).await?;
 
     if is_not_modified(&headers, &entry) {
         return not_modified_response(&entry);
@@ -121,16 +114,6 @@ async fn list(
     entry_path: &EntryPath,
     params: ListQueryParams,
 ) -> HttpResult<Response<Body>> {
-    let contains_dir =
-        EntryRepository::contains_directory(entry_path, &mut state.context.sql_db.pool().into())
-            .await?;
-    if !contains_dir {
-        return Err(HttpError::new_with_message(
-            StatusCode::NOT_FOUND,
-            "Directory Not Found",
-        ));
-    }
-
     let parsed_cursor = match parse_cursor(params.cursor) {
         Ok(cursor) => cursor,
         Err(_) => {
@@ -141,25 +124,23 @@ async fn list(
         }
     };
 
-    let entries = if params.shallow {
-        EntryRepository::list_shallow(
+    let entries = state
+        .context
+        .file_service
+        .list(
             entry_path,
             params.limit,
             parsed_cursor,
             params.reverse,
-            &mut state.context.sql_db.pool().into(),
+            params.shallow,
         )
-        .await?
-    } else {
-        EntryRepository::list_deep(
-            entry_path,
-            params.limit,
-            parsed_cursor,
-            params.reverse,
-            &mut state.context.sql_db.pool().into(),
-        )
-        .await?
-    };
+        .await
+        .map_err(|e| match e {
+            FileIoError::NotFound => {
+                HttpError::new_with_message(StatusCode::NOT_FOUND, "Directory Not Found")
+            }
+            e => e.into(),
+        })?;
     let pubky_urls = entries
         .iter()
         .map(|entry| format!("pubky://{}", entry))
@@ -234,9 +215,9 @@ pub(crate) fn not_modified_response(entry: &EntryEntity) -> HttpResult<Response<
         .body(Body::empty())?)
 }
 
-/// Convert a `NaiveDateTime` to a `HttpDate`.
-fn to_http_date(date: &sqlx::types::chrono::NaiveDateTime) -> HttpDate {
-    let sys_datetime = SystemTime::from(DateTime::<Utc>::from_naive_utc_and_offset(*date, Utc));
+/// Convert a UTC `PlainDateTime` to a `HttpDate`.
+fn to_http_date(date: &PlainDateTime) -> HttpDate {
+    let sys_datetime = SystemTime::from(date.assume_utc());
     httpdate::HttpDate::from(sys_datetime)
 }
 
@@ -292,6 +273,7 @@ mod tests {
     };
 
     use crate::app_context::AppContext;
+    use crate::client_server::test_utils::signup_cookie;
     use crate::client_server::ClientServer;
 
     async fn create_user_with_capabilities(
@@ -299,23 +281,7 @@ mod tests {
         keypair: &Keypair,
         capabilities: Vec<Capability>,
     ) -> anyhow::Result<String> {
-        let auth_token = AuthToken::sign(keypair, capabilities);
-        let body_bytes: axum::body::Bytes = auth_token.serialize().into();
-        let response = server
-            .post("/signup")
-            .add_header("host", keypair.public_key().to_z32())
-            .bytes(body_bytes)
-            .expect_success()
-            .await;
-
-        let header_value = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .and_then(|h| h.to_str().ok())
-            .expect("should return a set-cookie header")
-            .to_string();
-
-        Ok(header_value)
+        Ok(signup_cookie(server, keypair, capabilities).await)
     }
 
     pub async fn create_root_user(
@@ -382,11 +348,23 @@ mod tests {
         );
     }
 
-    fn assert_private_cache_policy(headers: &HeaderMap) {
+    fn assert_private_no_store(headers: &HeaderMap) {
         assert_eq!(
             header_value(headers, header::CACHE_CONTROL),
             Some("no-store")
         );
+        assert_private_vary(headers);
+    }
+
+    fn assert_private_revalidatable(headers: &HeaderMap) {
+        assert_eq!(
+            header_value(headers, header::CACHE_CONTROL),
+            Some("private, no-cache")
+        );
+        assert_private_vary(headers);
+    }
+
+    fn assert_private_vary(headers: &HeaderMap) {
         assert_eq!(
             header_value(headers, header::VARY),
             Some("pubky-host, Authorization, Cookie")
@@ -815,7 +793,7 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn priv_responses_use_no_store_and_auth_vary() {
+    async fn priv_file_reads_revalidate_and_other_priv_responses_use_no_store() {
         let (_, _, server, keypair, cookie) = create_environment_with_keypair().await.unwrap();
         let public_key = keypair.public_key();
 
@@ -840,7 +818,7 @@ mod tests {
             .add_header(header::COOKIE, cookie.clone())
             .expect_success()
             .await;
-        assert_private_cache_policy(ok.headers());
+        assert_private_revalidatable(ok.headers());
         assert_validators_present(ok.headers());
 
         let not_modified = server
@@ -853,7 +831,7 @@ mod tests {
             )
             .await;
         not_modified.assert_status(StatusCode::NOT_MODIFIED);
-        assert_private_cache_policy(not_modified.headers());
+        assert_private_revalidatable(not_modified.headers());
         assert_validators_present(not_modified.headers());
 
         let head = server
@@ -862,7 +840,7 @@ mod tests {
             .add_header(header::COOKIE, cookie.clone())
             .await;
         head.assert_status(StatusCode::OK);
-        assert_private_cache_policy(head.headers());
+        assert_private_revalidatable(head.headers());
         assert_validators_present(head.headers());
 
         let listing = server
@@ -871,14 +849,14 @@ mod tests {
             .add_header(header::COOKIE, cookie.clone())
             .expect_success()
             .await;
-        assert_private_cache_policy(listing.headers());
+        assert_private_no_store(listing.headers());
 
         let unauthorized = server
             .get("/priv/secret.txt")
             .add_header("host", public_key.z32())
             .await;
         unauthorized.assert_status(StatusCode::UNAUTHORIZED);
-        assert_private_cache_policy(unauthorized.headers());
+        assert_private_no_store(unauthorized.headers());
         assert_no_validators(unauthorized.headers());
 
         let write_only_cookie = sign_in_with_capabilities(
@@ -894,7 +872,7 @@ mod tests {
             .add_header(header::COOKIE, write_only_cookie)
             .await;
         forbidden.assert_status(StatusCode::FORBIDDEN);
-        assert_private_cache_policy(forbidden.headers());
+        assert_private_no_store(forbidden.headers());
         assert_no_validators(forbidden.headers());
 
         let missing = server
@@ -903,7 +881,7 @@ mod tests {
             .add_header(header::COOKIE, cookie)
             .await;
         missing.assert_status(StatusCode::NOT_FOUND);
-        assert_private_cache_policy(missing.headers());
+        assert_private_no_store(missing.headers());
         assert_no_validators(missing.headers());
     }
 
@@ -1041,6 +1019,19 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
+    async fn listing_a_missing_directory_is_a_directory_not_found() {
+        let (_, _, server, public_key, _) = create_environment().await.unwrap();
+
+        let response = server
+            .get(&format!("/storage/{}/pub/missing/", public_key.z32()))
+            .expect_failure()
+            .await;
+        assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(response.text(), "Directory Not Found");
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
     async fn path_addressed_private_reads_use_path_owner_cookie_and_cache_policy() {
         let (_, _, server, public_key, cookie) = create_environment().await.unwrap();
 
@@ -1060,16 +1051,34 @@ mod tests {
 
         let response = server
             .get(&url)
-            .add_header(header::COOKIE, cookie)
+            .add_header(header::COOKIE, cookie.clone())
             .expect_success()
             .await;
         assert_eq!(response.text(), "private");
         assert_eq!(
             header_value(response.headers(), header::CACHE_CONTROL),
-            Some("no-store")
+            Some("private, no-cache")
         );
         assert_eq!(
             header_value(response.headers(), header::VARY),
+            Some("Authorization, Cookie")
+        );
+
+        let not_modified = server
+            .get(&url)
+            .add_header(header::COOKIE, cookie)
+            .add_header(
+                header::IF_NONE_MATCH,
+                response.headers().get(header::ETAG).unwrap(),
+            )
+            .await;
+        not_modified.assert_status(StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            header_value(not_modified.headers(), header::CACHE_CONTROL),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            header_value(not_modified.headers(), header::VARY),
             Some("Authorization, Cookie")
         );
     }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::client_server::auth::AuthSession;
 use crate::persistence::sql::UnifiedExecutor;
 
-use super::PG_AUTH_REVOCATION_CHANNEL;
+use super::{PG_AUTH_REVOCATION_CHANNEL, PG_UNSEEN_GRANT_CHANNEL};
 
 /// A committed authentication revocation forwarded to active private streams.
 ///
@@ -19,6 +19,13 @@ pub(crate) enum AuthRevocation {
     CookieSession(i32),
     /// A grant and all of its bearer sessions were revoked.
     Grant(GrantId),
+    /// A user revoked an ID while its first exchange could still be in flight.
+    UnseenGrant {
+        user_id: i32,
+        grant_id: GrantId,
+        /// A child's proof is scoped to its signed parent. A root revocation covers descendants.
+        parent_id: Option<GrantId>,
+    },
 }
 
 impl AuthRevocation {
@@ -27,6 +34,19 @@ impl AuthRevocation {
         match (self, session) {
             (Self::CookieSession(id), AuthSession::Cookie(cookie)) => id == &cookie.id,
             (Self::Grant(id), AuthSession::Grant(grant)) => id == &grant.grant_id,
+            (
+                Self::UnseenGrant {
+                    user_id,
+                    grant_id,
+                    parent_id,
+                },
+                AuthSession::Grant(grant),
+            ) if *user_id == grant.user_id => match parent_id {
+                Some(parent) => {
+                    grant_id == &grant.grant_id && grant.parent_id.as_ref() == Some(parent)
+                }
+                None => grant_id == &grant.grant_id || grant.parent_id.as_ref() == Some(grant_id),
+            },
             _ => false,
         }
     }
@@ -56,7 +76,7 @@ impl AuthRevocation {
     /// Postgres only delivers a `NOTIFY` at commit. Keeping this alongside the
     /// database mutation means a revocation cannot commit without its shutdown
     /// signal, and a rolled-back mutation never closes streams.
-    async fn notify_in_transaction<'a>(
+    pub(crate) async fn notify_in_transaction<'a>(
         &self,
         executor: &mut UnifiedExecutor<'a>,
     ) -> Result<(), sqlx::Error> {
@@ -64,7 +84,10 @@ impl AuthRevocation {
             serde_json::to_string(self).expect("auth revocation payload is always serializable");
         let con = executor.get_con().await?;
         sqlx::query("SELECT pg_notify($1, $2)")
-            .bind(PG_AUTH_REVOCATION_CHANNEL)
+            .bind(match self {
+                Self::UnseenGrant { .. } => PG_UNSEEN_GRANT_CHANNEL,
+                Self::CookieSession(_) | Self::Grant(_) => PG_AUTH_REVOCATION_CHANNEL,
+            })
             .bind(payload)
             .execute(con)
             .await?;
@@ -88,7 +111,7 @@ mod tests {
             user_id: 1,
             user_pubkey: Keypair::random().public_key(),
             capabilities: Capabilities::default(),
-            created_at: chrono::Utc::now().naive_utc(),
+            created_at: crate::shared::timestamp::now_naive_utc(),
         })
     }
 
@@ -108,6 +131,35 @@ mod tests {
         assert!(!AuthRevocation::CookieSession(8).matches(&cookie_session(7)));
         assert!(AuthRevocation::Grant(grant_id.clone()).matches(&grant_session(grant_id)));
         assert!(!AuthRevocation::CookieSession(7).matches(&grant_session(GrantId::generate())));
+    }
+
+    #[test]
+    fn unseen_revocation_matches_the_users_grant_and_its_children() {
+        let user = Keypair::random().public_key();
+        let id = GrantId::generate();
+        let revocation = AuthRevocation::UnseenGrant {
+            user_id: 1,
+            grant_id: id.clone(),
+            parent_id: None,
+        };
+        let mut session = GrantSession::test(user, Capabilities::default(), id.clone(), u64::MAX);
+        assert!(revocation.matches(&AuthSession::Grant(session.clone())));
+        session.grant_id = GrantId::generate();
+        assert!(!revocation.matches(&AuthSession::Grant(session.clone())));
+        session.parent_id = Some(id);
+        assert!(revocation.matches(&AuthSession::Grant(session.clone())));
+        let child_signout = AuthRevocation::UnseenGrant {
+            user_id: session.user_id,
+            grant_id: session.grant_id.clone(),
+            parent_id: session.parent_id.clone(),
+        };
+        assert!(child_signout.matches(&AuthSession::Grant(session.clone())));
+        session.user_id = 2;
+        assert!(!revocation.matches(&AuthSession::Grant(session.clone())));
+        assert!(!child_signout.matches(&AuthSession::Grant(session.clone())));
+        session.user_id = 1;
+        session.parent_id = Some(GrantId::generate());
+        assert!(!child_signout.matches(&AuthSession::Grant(session)));
     }
 
     #[test]

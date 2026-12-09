@@ -6,16 +6,17 @@ use std::time::Duration;
 use super::routes::{
     admin_events, dav_handler, delete_entry,
     disable_users::{disable_user, enable_user},
-    generate_signup_token, info, root, signup_tokens, user_quota,
+    generate_signup_token, info, root, signup_tokens, user_quota, users,
 };
 use super::trace::with_trace_layer;
 use super::{app_state::AppState, auth_middleware::AdminAuthLayer};
 use crate::AppContext;
-#[cfg(any(test, feature = "testing"))]
-use crate::MockDataDir;
-use crate::{AppContextConversionError, PersistentDataDir};
+use crate::{
+    shared::{drain_listener, reject_allow},
+    AppContextBuildError,
+};
 use axum::routing::{any, delete, post};
-use axum::{routing::get, Router};
+use axum::{http::Method, routing::get, Router};
 use axum_server::Handle;
 use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
@@ -26,12 +27,21 @@ fn create_protected_router(password: &str) -> Router<AppState> {
         .route(
             "/generate_signup_token",
             get(generate_signup_token::generate_signup_token)
-                .post(generate_signup_token::generate_signup_token_with_limits),
+                .post(generate_signup_token::generate_signup_token_with_limits)
+                .head(reject_allow([Method::GET, Method::POST]))
+                .fallback(reject_allow([Method::GET, Method::POST])),
         )
         .route("/info", get(info::info))
-        .route("/events-stream", get(admin_events::feed_stream))
+        .route(
+            "/events-stream",
+            get(admin_events::feed_stream)
+                .head(reject_allow([Method::GET]))
+                .fallback(reject_allow([Method::GET])),
+        )
         .route("/signup_tokens", get(signup_tokens::list_signup_tokens))
         .route("/webdav/{*entry_path}", delete(delete_entry::delete_entry))
+        .route("/users", get(users::list_users))
+        .route("/users/{pubkey}", get(users::get_user))
         .route("/users/{pubkey}/disable", post(disable_user))
         .route("/users/{pubkey}/enable", post(enable_user))
         .route(
@@ -68,9 +78,9 @@ pub enum AdminServerBuildError {
     #[error("Failed to create admin server: {0}")]
     Server(anyhow::Error),
 
-    /// Failed to boostrap from the data directory.
-    #[error("Failed to boostrap from the data directory: {0}")]
-    DataDir(AppContextConversionError),
+    /// Failed to build the AppContext.
+    #[error("Failed to build AppContext: {0}")]
+    AppContext(AppContextBuildError),
 }
 
 /// Admin server
@@ -86,26 +96,11 @@ pub struct AdminServer {
 }
 
 impl AdminServer {
-    /// Create a new admin server from a data directory.
-    pub async fn from_data_dir(data_dir: PersistentDataDir) -> Result<Self, AdminServerBuildError> {
-        let context = AppContext::read_from(data_dir)
-            .await
-            .map_err(AdminServerBuildError::DataDir)?;
-        Self::start(Arc::new(context)).await
-    }
-
     /// Create a new admin server from a data directory path.
     pub async fn from_data_dir_path(data_dir_path: PathBuf) -> Result<Self, AdminServerBuildError> {
-        let data_dir = PersistentDataDir::new(data_dir_path);
-        Self::from_data_dir(data_dir).await
-    }
-
-    /// Create a new admin server from a mock data directory.
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn from_mock_dir(mock_dir: MockDataDir) -> Result<Self, AdminServerBuildError> {
-        let context = AppContext::read_from(mock_dir)
+        let context = AppContext::from_persistent_dir(data_dir_path)
             .await
-            .map_err(AdminServerBuildError::DataDir)?;
+            .map_err(AdminServerBuildError::AppContext)?;
         Self::start(Arc::new(context)).await
     }
 
@@ -115,9 +110,6 @@ impl AdminServer {
         let socket = context.config_toml.admin.listen_socket;
         let app = create_app(state);
         let listener = std::net::TcpListener::bind(socket)
-            .map_err(|e| AdminServerBuildError::Server(e.into()))?;
-        listener
-            .set_nonblocking(true)
             .map_err(|e| AdminServerBuildError::Server(e.into()))?;
         let socket = listener
             .local_addr()
@@ -159,6 +151,12 @@ impl AdminServer {
         let body = response.text().await?;
         Ok(body)
     }
+
+    /// Stop accepting connections and wait until the requests in flight have
+    /// finished, for at most `grace`.
+    pub(crate) async fn drain(mut self, grace: Duration) {
+        drain_listener(&self.http_handle, &mut self.join_handle, grace).await;
+    }
 }
 
 impl Drop for AdminServer {
@@ -173,13 +171,13 @@ impl Drop for AdminServer {
 mod tests {
     use std::str::FromStr;
 
-    use axum::http::Method;
+    use axum::http::{header::ALLOW, Method, StatusCode};
     use axum_test::TestServer;
     use base64::Engine;
     use pubky_common::crypto::Keypair;
 
     use crate::admin_server::AdminAuthExt;
-    use crate::persistence::sql::signup_code::{SignupCode, SignupCodeRepository};
+    use crate::persistence::sql::signup_code::SignupCode;
     use crate::shared::quota::{BandwidthQuota, UserQuota};
 
     use super::*;
@@ -198,7 +196,7 @@ mod tests {
         context: &AppContext,
         paths: &[&str],
     ) -> pubky_common::crypto::PublicKey {
-        use crate::persistence::files::events::EventType;
+        use crate::persistence::sql::events::EventType;
         use crate::shared::webdav::{EntryPath, StoragePath};
         use pubky_common::crypto::{Hash, Keypair};
 
@@ -287,6 +285,46 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
+    async fn test_event_stream_reject_unsupported_methods() {
+        let context = AppContext::test().await;
+        let server = create_test_server(&context);
+
+        for method in [Method::HEAD, Method::DELETE] {
+            server
+                .method(method.clone(), "/events-stream")
+                .await
+                .assert_status_unauthorized();
+
+            let response = server.method(method, "/events-stream").admin_auth().await;
+            response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[ALLOW], "GET");
+            assert!(response.as_bytes().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_generate_signup_token_reject_unsupported_methods() {
+        let context = AppContext::test().await;
+        let server = create_test_server(&context);
+
+        for method in [Method::HEAD, Method::DELETE] {
+            let response = server
+                .method(method, "/generate_signup_token")
+                .admin_auth()
+                .await;
+            response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[ALLOW], "GET, POST");
+        }
+
+        let response = server.get("/signup_tokens").admin_auth().await;
+        response.assert_status_ok();
+        let body: serde_json::Value = response.json();
+        assert!(body["items"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
     async fn test_create_and_list_signup_token_success() {
         let context = AppContext::test().await;
         let server = create_test_server(&context);
@@ -327,17 +365,17 @@ mod tests {
         let token4 = SignupCode::new("0000-0000-0004".to_string()).unwrap();
 
         for token in [&token1, &token2, &token3, &token4] {
-            SignupCodeRepository::create(
-                token,
-                &UserQuota::default(),
-                &mut context.sql_db.pool().into(),
-            )
-            .await
-            .unwrap();
+            context
+                .signup_service
+                .create_token_with_id(token, &UserQuota::default())
+                .await
+                .unwrap();
         }
 
         let used_by = Keypair::random().public_key();
-        SignupCodeRepository::mark_as_used(&token1, &used_by, &mut context.sql_db.pool().into())
+        context
+            .signup_service
+            .mark_token_used(&token1, &used_by)
             .await
             .unwrap();
 
@@ -541,7 +579,6 @@ mod tests {
     #[tokio::test]
     #[pubky_test_utils::test]
     async fn test_generate_signup_token_with_limits() {
-        use crate::persistence::sql::signup_code::{SignupCode, SignupCodeRepository};
         use crate::shared::quota::user_quota::QuotaOverride;
 
         let context = AppContext::test().await;
@@ -564,9 +601,7 @@ mod tests {
         // Verify the code was created with custom limits
         let token_str = response.text();
         let code_id = SignupCode::new(token_str).unwrap();
-        let code = SignupCodeRepository::get(&code_id, &mut context.sql_db.pool().into())
-            .await
-            .unwrap();
+        let code = context.signup_service.get_token(&code_id).await.unwrap();
         let limits = code.quota();
         assert_eq!(limits.storage_quota_mb, QuotaOverride::Value(1024));
         assert_eq!(limits.rate_read, QuotaOverride::Value(bw("200mb/m")));

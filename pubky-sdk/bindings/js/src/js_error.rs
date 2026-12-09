@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::{fmt::Display, time::Duration};
 
 use js_sys::{Error as JsError, Reflect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -10,7 +10,7 @@ use wasm_bindgen::describe::WasmDescribe;
 use wasm_bindgen::prelude::*;
 
 use pkarr::errors::PublicKeyError;
-use pubky::errors::{BuildError, RequestError};
+use pubky::errors::{BuildError, RequestErrorKind};
 use pubky_common::auth::Error as AuthTokenError;
 use pubky_common::capabilities::{CapabilitiesParseError, CapabilityParseError};
 use pubky_common::recovery_file::Error as RecoveryFileError;
@@ -48,7 +48,7 @@ where
 #[derive(Tsify, Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub enum PubkyErrorName {
-    /// A network or server request failed. Check the network connection or retry.
+    /// A request failed. Inspect its reason and status; retry safety is operation-specific.
     RequestError,
     /// A grant credential refresh request failed while preparing or retrying a request.
     CredentialRefreshError,
@@ -89,7 +89,7 @@ impl Display for PubkyErrorName {
 ///
 /// @property name - A machine-readable error code from {@link PubkyErrorName}. Use this for programmatic error handling.
 /// @property message - A human-readable, descriptive error message suitable for logging.
-/// @property data - An optional payload containing structured context for an error. For a `RequestError`, this may contain an object with the HTTP status code, e.g., `{ statusCode: 404 }`.
+/// @property data - Optional structured context. For a `RequestError` it is a {@link RequestErrorData}, e.g. `{ reason: "Http", statusCode: 404 }`.
 ///
 /// @example
 /// ```typescript
@@ -97,14 +97,13 @@ impl Display for PubkyErrorName {
 ///   await client.signup(...);
 /// } catch (e) {
 ///   const error = e as PubkyError;
-///   if (
-///     error.name === 'RequestError' &&
-///     typeof error.data === 'object' &&
-///     error.data !== null &&
-///     'statusCode' in error.data &&
-///     (error.data as { statusCode?: number }).statusCode === 404
-///   ) {
-///     // Handle not found...
+///   if (error.name === 'RequestError') {
+///     const data = error.data as RequestErrorData;
+///     if (data.statusCode === 404) {
+///       // Handle not found...
+///     } else if (data.retryAfter !== undefined) {
+///       // Wait data.retryAfter seconds before retrying...
+///     }
 ///   }
 /// }
 /// ```
@@ -122,6 +121,26 @@ pub struct PubkyError {
 
 // --- Constructors for Ergonomics ---
 impl PubkyError {
+    pub(crate) fn request(message: impl Display, kind: RequestErrorKind) -> Self {
+        let (reason, status) = match kind {
+            RequestErrorKind::Http { status } => ("Http", Some(status)),
+            RequestErrorKind::Timeout => ("Timeout", None),
+            RequestErrorKind::Connection => ("Connection", None),
+            RequestErrorKind::TlsVerification => ("TlsVerification", None),
+            RequestErrorKind::Body => ("Body", None),
+            RequestErrorKind::Decode => ("Decode", None),
+            RequestErrorKind::InvalidRequest => ("InvalidRequest", None),
+            RequestErrorKind::Oversized => ("Oversized", None),
+            _ => ("Other", None),
+        };
+        let error =
+            Self::new(PubkyErrorName::RequestError, message).with_data(json!({ "reason": reason }));
+        match status {
+            Some(status) => error.with_status(status),
+            None => error,
+        }
+    }
+
     /// Creates a new error with a name and message.
     pub fn new<T: Display>(name: PubkyErrorName, message: T) -> Self {
         Self {
@@ -158,6 +177,17 @@ impl PubkyError {
         };
         self
     }
+
+    /// Add the server's requested wait, in whole seconds, to request error data.
+    fn with_retry_after(mut self, wait: Option<Duration>) -> Self {
+        if let (Some(wait), Some(Value::Object(map))) = (wait, &mut self.data) {
+            // The serializer drops the whole payload for integers a JS number
+            // can't hold exactly, so saturate instead.
+            let seconds = wait.as_secs().min(js_sys::Number::MAX_SAFE_INTEGER as u64);
+            map.insert("retryAfter".to_string(), json!(seconds));
+        }
+        self
+    }
 }
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -167,7 +197,7 @@ const TS_PUBKY_ERROR: &str = r#"/**
  *
  * @property name - A machine-readable error code from {@link PubkyErrorName}. Use this for programmatic error handling.
  * @property message - A human-readable, descriptive error message suitable for logging.
- * @property data - An optional payload containing structured context for an error. For a `RequestError`, this may contain an object with the HTTP status code, e.g., `{ statusCode: 404 }`.
+ * @property data - Optional structured context. For a `RequestError` it is a {@link RequestErrorData}, e.g. `{ reason: "Http", statusCode: 404 }`.
  *
  * @example
  * ```typescript
@@ -175,14 +205,13 @@ const TS_PUBKY_ERROR: &str = r#"/**
  *   await client.signup(...);
  * } catch (e) {
  *   const error = e as PubkyError;
- *   if (
- *     error.name === "RequestError" &&
- *     typeof error.data === "object" &&
- *     error.data !== null &&
- *     "statusCode" in error.data &&
- *     (error.data as { statusCode?: number }).statusCode === 404
- *   ) {
- *     // Handle not found...
+ *   if (error.name === "RequestError") {
+ *     const data = error.data as RequestErrorData;
+ *     if (data.statusCode === 404) {
+ *       // Handle not found...
+ *     } else if (data.retryAfter !== undefined) {
+ *       // Wait data.retryAfter seconds before retrying...
+ *     }
  *   }
  * }
  * ```
@@ -191,6 +220,32 @@ export interface PubkyError extends Error {
   name: PubkyErrorName;
   message: string;
   data?: unknown;
+}
+
+/** The classified cause of a `RequestError`, carried in `PubkyError.data.reason`. */
+export type RequestErrorReason =
+  | "Http"
+  | "Timeout"
+  | "Connection"
+  | "TlsVerification"
+  | "Body"
+  | "Decode"
+  | "InvalidRequest"
+  | "Oversized"
+  | "Other";
+
+/**
+ * `PubkyError.data` for a `RequestError`.
+ *
+ * `statusCode` is present when `reason` is `"Http"`. `retryAfter` is the wait
+ * in seconds that the server asked for in a `Retry-After` header, usually on a
+ * 429 or 503. It is absent when the header is missing or isn't a whole number
+ * of seconds. A reason describes the failure, not whether retrying is safe.
+ */
+export interface RequestErrorData {
+  reason: RequestErrorReason;
+  statusCode?: number;
+  retryAfter?: number;
 }"#;
 
 // --- Rust-to-JavaScript pubky::Error Conversion Pipeline ---
@@ -199,7 +254,9 @@ export interface PubkyError extends Error {
 impl From<pubky::Error> for PubkyError {
     fn from(err: pubky::Error) -> Self {
         let name = match &err {
-            pubky::Error::Request(_) => PubkyErrorName::RequestError,
+            pubky::Error::Request(request) => {
+                return Self::request(&err, request.kind()).with_retry_after(request.retry_after());
+            }
             pubky::Error::CredentialRefresh(_) => PubkyErrorName::CredentialRefreshError,
             pubky::Error::Parse(_) => PubkyErrorName::InvalidInput,
             pubky::Error::Authentication(_) => PubkyErrorName::AuthenticationError,
@@ -207,17 +264,20 @@ impl From<pubky::Error> for PubkyError {
             pubky::Error::Build(_) => PubkyErrorName::InternalError,
         };
 
-        // Only errors that carry an HTTP status populate `data.statusCode`.
-        let status = match &err {
-            pubky::Error::Request(RequestError::Server { status, .. })
-            | pubky::Error::CredentialRefresh(pubky::CredentialRefreshError::Request {
+        match &err {
+            // A declined redirect carries its denial code, so callers needn't read the message.
+            pubky::Error::Authentication(pubky::errors::AuthError::RedirectDeclined(denial)) => {
+                let data = json!({ "reason": "RedirectDeclined", "denial": denial.as_str() });
+                Self::new(name, &err).with_data(data)
+            }
+            // Only errors that carry an HTTP status populate `data.statusCode`.
+            pubky::Error::CredentialRefresh(pubky::CredentialRefreshError::Request {
                 status: Some(status),
-            }) => Some(status.as_u16()),
-            _ => None,
-        };
-        match status {
-            Some(status) => Self::new_with_status(name, &err, status),
-            None => Self::new(name, err),
+            }) => Self::new_with_status(name, &err, status.as_u16()),
+            pubky::Error::CredentialRefresh(pubky::CredentialRefreshError::Oversized {
+                ..
+            }) => Self::new(name, &err).with_data(json!({ "reason": "Oversized" })),
+            _ => Self::new(name, err),
         }
     }
 }
@@ -322,16 +382,7 @@ impl From<serde_wasm_bindgen::Error> for PubkyError {
 /// Converts a `reqwest::Error` into a `PubkyError`.
 impl From<reqwest::Error> for PubkyError {
     fn from(err: reqwest::Error) -> Self {
-        // Try to propagate status when present
-        if let Some(status) = err.status() {
-            PubkyError::new_with_status(
-                PubkyErrorName::RequestError,
-                err.to_string(),
-                status.as_u16(),
-            )
-        } else {
-            PubkyError::new(PubkyErrorName::RequestError, err.to_string())
-        }
+        Self::request(&err, RequestErrorKind::from_transport(&err))
     }
 }
 
@@ -384,7 +435,111 @@ impl WasmDescribe for PubkyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "wasm32")]
+    use futures_util::StreamExt;
     use pubky::custom_pop::CustomPopError;
+    use pubky::errors::{AuthError, RedirectDenial, RequestError};
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn request_metadata_covers_all_categories() {
+        for (kind, reason) in [
+            (RequestErrorKind::Timeout, "Timeout"),
+            (RequestErrorKind::Connection, "Connection"),
+            (RequestErrorKind::TlsVerification, "TlsVerification"),
+            (RequestErrorKind::Body, "Body"),
+            (RequestErrorKind::Decode, "Decode"),
+            (RequestErrorKind::InvalidRequest, "InvalidRequest"),
+            (RequestErrorKind::Oversized, "Oversized"),
+            (RequestErrorKind::Other, "Other"),
+        ] {
+            let error = PubkyError::request("request failed", kind);
+            assert_eq!(error.name.as_str(), "RequestError");
+            assert_eq!(error.message, "request failed");
+            assert_eq!(error.data, Some(json!({ "reason": reason })));
+        }
+        let source = reqwest::Client::new().get("not a URL").build().unwrap_err();
+        let message = source.to_string();
+        let error = PubkyError::from(source);
+        assert_eq!(error.name.as_str(), "RequestError");
+        assert_eq!(error.message, message);
+        assert_eq!(error.data, Some(json!({ "reason": "InvalidRequest" })));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn request_errors_preserve_names_status_and_categories() {
+        for (error, expected) in [
+            (
+                RequestError::Server {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    message: "unavailable".into(),
+                    retry_after: None,
+                },
+                json!({ "reason": "Http", "statusCode": 503 }),
+            ),
+            (
+                RequestError::Server {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    message: "rate limited".into(),
+                    retry_after: Some(Duration::from_secs(7)),
+                },
+                json!({ "reason": "Http", "statusCode": 429, "retryAfter": 7 }),
+            ),
+            (
+                // Larger waits than a JS number holds exactly are saturated.
+                RequestError::Server {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    message: "rate limited".into(),
+                    retry_after: Some(Duration::from_secs(u64::MAX)),
+                },
+                json!({
+                    "reason": "Http",
+                    "statusCode": 429,
+                    "retryAfter": js_sys::Number::MAX_SAFE_INTEGER as u64,
+                }),
+            ),
+            (
+                RequestError::Validation {
+                    message: "invalid path".into(),
+                },
+                json!({ "reason": "InvalidRequest" }),
+            ),
+            (
+                RequestError::DecodeJson {
+                    message: "invalid response".into(),
+                },
+                json!({ "reason": "Decode" }),
+            ),
+            (
+                RequestError::Oversized {
+                    limit: 16,
+                    label: "Session response".into(),
+                },
+                json!({ "reason": "Oversized" }),
+            ),
+            (
+                RequestError::Transport(
+                    reqwest::Client::new().get("not a URL").build().unwrap_err(),
+                ),
+                json!({ "reason": "InvalidRequest" }),
+            ),
+        ] {
+            let source = pubky::Error::Request(error);
+            let message = source.to_string();
+            let actual = PubkyError::from(source);
+            assert_eq!(actual.name.as_str(), "RequestError");
+            assert_eq!(actual.message, message);
+            assert_eq!(actual.data, Some(expected.clone()));
+            #[cfg(target_arch = "wasm32")]
+            {
+                let value = JsValue::from(actual);
+                let data = Reflect::get(&value, &JsValue::from_str("data")).unwrap();
+                let data: Value = serde_wasm_bindgen::from_value(data).unwrap();
+                assert_eq!(data, expected);
+            }
+        }
+    }
 
     #[test]
     fn custom_proof_errors_preserve_javascript_names_and_reasons() {
@@ -449,5 +604,76 @@ mod tests {
         ));
         assert_eq!(transport.name.as_str(), "CredentialRefreshError");
         assert_eq!(transport.data, None);
+
+        let oversized = PubkyError::from(pubky::Error::CredentialRefresh(
+            pubky::CredentialRefreshError::Oversized { limit: 65536 },
+        ));
+        assert_eq!(oversized.name.as_str(), "CredentialRefreshError");
+        assert_eq!(oversized.data, Some(json!({ "reason": "Oversized" })));
+    }
+
+    /// Replaces `fetch` with one whose response body never yields and fails
+    /// with the request's abort reason, as a browser body does once the fetch
+    /// is aborted. Returns the original `fetch`.
+    #[cfg(target_arch = "wasm32")]
+    fn stall_fetch_bodies() -> JsValue {
+        let global = js_sys::global();
+        let original = Reflect::get(&global, &"fetch".into()).unwrap();
+        let stalled = js_sys::Function::new_with_args(
+            "request",
+            "const body = new ReadableStream({ start(controller) {
+               request.signal.addEventListener('abort',
+                 () => controller.error(request.signal.reason));
+             } });
+             const response = new Response(body);
+             Object.defineProperty(response, 'url', { value: request.url });
+             return Promise.resolve(response);",
+        );
+        Reflect::set(&global, &"fetch".into(), &stalled).unwrap();
+        original
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test(async)]
+    async fn body_read_past_the_deadline_is_a_timeout() {
+        let original = stall_fetch_bodies();
+        let response = reqwest::Client::new()
+            .get("https://example.com/")
+            .timeout(std::time::Duration::from_millis(50))
+            .send()
+            .await;
+        Reflect::set(&js_sys::global(), &"fetch".into(), &original).unwrap();
+
+        // The deadline must expire during the body read, not while awaiting
+        // the headers, which reqwest already reports as a typed timeout.
+        let response = response.expect("headers must arrive before the deadline");
+        let error = response
+            .bytes_stream()
+            .next()
+            .await
+            .expect("the stalled body must fail")
+            .expect_err("the stalled body must not yield");
+        assert_eq!(
+            RequestErrorKind::from_transport(&error),
+            RequestErrorKind::Timeout
+        );
+        let error = PubkyError::from(error);
+        assert_eq!(error.data, Some(json!({ "reason": "Timeout" })));
+    }
+
+    #[test]
+    fn declined_redirects_carry_their_denial_code() {
+        for denial in [
+            RedirectDenial::AccessDenied,
+            RedirectDenial::Cancelled,
+            RedirectDenial::InsufficientPermissions,
+        ] {
+            let actual = PubkyError::from(pubky::Error::from(AuthError::RedirectDeclined(denial)));
+            assert_eq!(actual.name.as_str(), "AuthenticationError");
+            assert_eq!(
+                actual.data,
+                Some(json!({ "reason": "RedirectDeclined", "denial": denial.as_str() }))
+            );
+        }
     }
 }

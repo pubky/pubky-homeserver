@@ -2,28 +2,33 @@
 //! The application context shared between all components.
 //! Think of it as a simple Dependency Injection container.
 //!
-//! Create with a `DataDir` instance: `AppContext::try_from(data_dir)`
+//! Build it with [`AppContext::from_persistent_dir`] or [`AppContext::new`],
+//! or in tests with `AppContext::new_ephemeral`.
 //!
 
+use crate::services::lock_service::LockService;
+use crate::services::signup_service::SignupService;
 use crate::services::user_service::UserService;
 #[cfg(any(test, feature = "testing"))]
-use crate::MockDataDir;
+use crate::ConnectionString;
 use crate::{
     client_server::auth::RevocationListener,
     observability::{Metrics, MetricsInitError},
     persistence::{
-        files::{events::EventsService, FileIoError, FileService},
-        sql::{Migrator, PgEventListener, SqlDb},
+        files::{FileIoError, FileService},
+        sql::{DatabaseMode, Migrator, PgEventListener, SqlDb},
     },
-    ConfigToml, DataDir,
+    services::events_service::EventsService,
+    ConfigToml, PersistentDataDir,
 };
 use pubky_common::crypto::Keypair;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Errors that can occur when converting a `DataDir` to an `AppContext`.
+/// Errors that can occur when building an `AppContext`.
 #[derive(Debug, thiserror::Error)]
-pub enum AppContextConversionError {
+pub enum AppContextBuildError {
     /// Failed to ensure data directory exists and is writable.
     #[error("Failed to ensure data directory exists and is writable: {0}")]
     DataDir(anyhow::Error),
@@ -36,7 +41,7 @@ pub enum AppContextConversionError {
     /// Failed to open SQL DB.
     #[error("Failed to open SQL DB: {0}")]
     SqlDb(sqlx::Error),
-    /// Failed to resolve the database mode (e.g. missing URL or invalid TEST_PUBKY_CONNECTION_STRING).
+    /// Failed to resolve the database mode (e.g. missing URL or an invalid environment variable).
     #[error("Failed to resolve database mode: {0}")]
     DatabaseResolution(anyhow::Error),
     /// Failed to run migrations.
@@ -48,6 +53,9 @@ pub enum AppContextConversionError {
     /// Failed to build pkarr client.
     #[error("Failed to build pkarr client: {0}")]
     Pkarr(pkarr::errors::BuildError),
+    /// A `pkdns.dht_relay_nodes` entry in the config is not a valid relay URL.
+    #[error("Invalid relay URL in config key `pkdns.dht_relay_nodes`: {0}")]
+    RelayNodes(pkarr::errors::InvalidRelayUrl),
     /// Failed to start the Postgres event listener.
     #[error("Failed to start Postgres event listener: {0}")]
     PgEventListener(sqlx::Error),
@@ -62,7 +70,7 @@ pub enum AppContextConversionError {
 /// The application context shared between all components.
 /// Think of it as a simple Dependency Injection container.
 ///
-/// Create with a `DataDir` instance: `AppContext::read_from(data_dir)`
+/// Build with [`AppContext::from_persistent_dir`] or [`AppContext::new`].
 ///
 /// Implements `Clone` but prefer wrapping in `Arc<AppContext>` for
 /// hot paths like axum state (avoids deep-copying config strings).
@@ -73,8 +81,12 @@ pub struct AppContext {
     /// The storage operator to store files.
     pub(crate) file_service: FileService,
     pub(crate) config_toml: ConfigToml,
-    /// Keep data_dir alive. The mock dir will cleanup on drop.
-    pub(crate) data_dir: Arc<dyn DataDir>,
+    /// The directory on-disk state such as file storage lives in.
+    pub(crate) data_path: PathBuf,
+    /// Keeps an ephemeral context's temporary data directory alive.
+    /// The directory is removed when the last clone is dropped.
+    #[cfg(any(test, feature = "testing"))]
+    _temp_dir: Option<Arc<tempfile::TempDir>>,
     pub(crate) keypair: Keypair,
     /// Main pkarr instance. This will automatically turn into a DHT server after 15 minutes after startup.
     /// We need to keep this alive.
@@ -95,6 +107,10 @@ pub struct AppContext {
     pub(crate) revocation_listener: RevocationListener,
     /// User service for quota resolution and user creation with defaults.
     pub(crate) user_service: UserService,
+    /// Signup service for the signup policy, signup tokens and user creation on signup.
+    pub(crate) signup_service: SignupService,
+    /// Lock service for the write locks on storage paths.
+    pub(crate) lock_service: LockService,
 }
 
 impl AppContext {
@@ -118,13 +134,15 @@ impl AppContext {
     }
 
     /// Create a new AppContext for testing, wrapped in Arc for use in AppState.
+    ///
+    /// Uses [`ConfigToml::default_test_config()`] and a fixed keypair.
     #[cfg(any(test, feature = "testing"))]
     pub async fn test() -> Arc<Self> {
-        let data_dir = MockDataDir::test();
+        let keypair = Keypair::from_secret(&[0; 32]);
         Arc::new(
-            Self::read_from(data_dir)
+            Self::new_ephemeral(ConfigToml::default_test_config(), keypair, None)
                 .await
-                .expect("failed to build AppContext from DataDirMock"),
+                .expect("failed to build ephemeral AppContext"),
         )
     }
 
@@ -133,94 +151,146 @@ impl AppContext {
     pub async fn test_with_config(f: impl FnOnce(&mut ConfigToml)) -> Arc<Self> {
         let mut config = ConfigToml::default_test_config();
         f(&mut config);
-        let data_dir = MockDataDir::new(config, None).expect("failed to create MockDataDir");
         Arc::new(
-            Self::read_from(data_dir)
+            Self::new_ephemeral(config, Keypair::random(), None)
                 .await
-                .expect("failed to build AppContext from DataDirMock"),
+                .expect("failed to build ephemeral AppContext"),
         )
     }
 
-    /// Create a new AppContext from a data directory.
-    pub async fn read_from<D: DataDir + 'static>(
-        dir: D,
-    ) -> Result<Self, AppContextConversionError> {
+    /// Build an AppContext from a data directory on disk, as the homeserver binary does.
+    ///
+    /// Creates the directory, a sample `config.toml` and a keypair if they are
+    /// missing, and connects to the configured `database_url`.
+    pub async fn from_persistent_dir(path: PathBuf) -> Result<Self, AppContextBuildError> {
+        let dir = PersistentDataDir::new(path);
         dir.ensure_data_dir_exists_and_is_writable()
-            .map_err(AppContextConversionError::DataDir)?;
-        let conf = dir
+            .map_err(AppContextBuildError::DataDir)?;
+        let config = dir
             .read_or_create_config_file()
-            .map_err(AppContextConversionError::Config)?;
+            .map_err(AppContextBuildError::Config)?;
         let keypair = dir
             .read_or_create_keypair()
-            .map_err(AppContextConversionError::Keypair)?;
+            .map_err(AppContextBuildError::Keypair)?;
+        let db_mode =
+            DatabaseMode::from_config(&config).map_err(AppContextBuildError::DatabaseResolution)?;
+        Self::new(dir.path().to_path_buf(), config, keypair, db_mode).await
+    }
 
-        let db_mode = dir
-            .resolve_database_mode(&conf)
-            .map_err(AppContextConversionError::DatabaseResolution)?;
+    /// Build an AppContext with a temporary data directory and a throwaway
+    /// database, both removed after use.
+    ///
+    /// `db_server` is the Postgres server to create the database on; see
+    /// [`DatabaseMode::ephemeral`] for the fallbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppContextBuildError::DatabaseResolution`] if
+    /// `config.general.database_url` is set to anything other than the
+    /// built-in default, because ephemeral mode does not read it.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn new_ephemeral(
+        config: ConfigToml,
+        keypair: Keypair,
+        db_server: Option<ConnectionString>,
+    ) -> Result<Self, AppContextBuildError> {
+        // Every config built from `config.default.toml` carries the default URL,
+        // so only a different value shows the caller expected it to be used.
+        if let Some(url) = &config.general.database_url {
+            if Some(url) != ConfigToml::default().general.database_url.as_ref() {
+                return Err(AppContextBuildError::DatabaseResolution(anyhow::anyhow!(
+                    "ephemeral mode does not read `general.database_url`; pass the Postgres server as `db_server` or set {}",
+                    DatabaseMode::EPHEMERAL_SERVER_ENV
+                )));
+            }
+        }
+        let temp_dir =
+            tempfile::TempDir::new().map_err(|e| AppContextBuildError::DataDir(e.into()))?;
+        let db_mode =
+            DatabaseMode::ephemeral(db_server).map_err(AppContextBuildError::DatabaseResolution)?;
+        let mut context =
+            Self::new(temp_dir.path().to_path_buf(), config, keypair, db_mode).await?;
+        context._temp_dir = Some(Arc::new(temp_dir));
+        Ok(context)
+    }
+
+    /// Build an AppContext from explicit parts.
+    ///
+    /// `data_path` holds on-disk state such as file storage. The pkarr network
+    /// is decided by `[pkdns]` in `config`.
+    pub async fn new(
+        data_path: PathBuf,
+        config: ConfigToml,
+        keypair: Keypair,
+        db_mode: DatabaseMode,
+    ) -> Result<Self, AppContextBuildError> {
         let sql_db = SqlDb::connect(db_mode)
             .await
-            .map_err(AppContextConversionError::SqlDb)?;
+            .map_err(AppContextBuildError::SqlDb)?;
         Migrator::new(&sql_db)
             .run()
             .await
-            .map_err(AppContextConversionError::Migrations)?;
+            .map_err(AppContextBuildError::Migrations)?;
 
-        let events_service = EventsService::new(sql_db.clone(), 1000);
+        let metrics = Metrics::new().map_err(AppContextBuildError::Metrics)?;
+        let events_service = EventsService::new(sql_db.clone(), metrics.clone(), 1000);
 
         let pg_event_listener = PgEventListener::start(sql_db.pool(), events_service.clone())
             .await
-            .map_err(AppContextConversionError::PgEventListener)?;
+            .map_err(AppContextBuildError::PgEventListener)?;
         let revocation_listener = RevocationListener::start(sql_db.pool())
             .await
-            .map_err(AppContextConversionError::RevocationListener)?;
+            .map_err(AppContextBuildError::RevocationListener)?;
 
         let user_service = UserService::new(sql_db.clone());
+        let lock_service = LockService::new(sql_db.clone());
+        let signup_service = SignupService::new(
+            sql_db.clone(),
+            config.general.signup_mode.clone(),
+            user_service.clone(),
+            metrics.clone(),
+        );
 
         let file_service = FileService::new_from_config(
-            &conf,
-            dir.path(),
+            &config,
+            &data_path,
             sql_db.clone(),
             events_service.clone(),
             user_service.clone(),
         )
-        .map_err(AppContextConversionError::Storage)?;
-        let pkarr_builder = Self::build_pkarr_builder_from_config(&conf);
+        .map_err(AppContextBuildError::Storage)?;
+        let pkarr_builder = Self::build_pkarr_builder_from_config(&config)?;
 
         Ok(Self {
             sql_db,
             pkarr_client: pkarr_builder
                 .clone()
                 .build()
-                .map_err(AppContextConversionError::Pkarr)?,
+                .map_err(AppContextBuildError::Pkarr)?,
             file_service,
             pkarr_builder,
-            config_toml: conf,
+            config_toml: config,
+            data_path,
+            #[cfg(any(test, feature = "testing"))]
+            _temp_dir: None,
             keypair,
-            data_dir: Arc::new(dir),
             events_service,
-            metrics: Metrics::new().map_err(AppContextConversionError::Metrics)?,
+            metrics,
             _pg_event_listener: Arc::new(pg_event_listener),
             revocation_listener,
             user_service,
+            signup_service,
+            lock_service,
         })
     }
 }
 
 impl AppContext {
     /// Build the pkarr client builder based on the config.
-    fn build_pkarr_builder_from_config(config_toml: &ConfigToml) -> pkarr::ClientBuilder {
+    fn build_pkarr_builder_from_config(
+        config_toml: &ConfigToml,
+    ) -> Result<pkarr::ClientBuilder, AppContextBuildError> {
         let mut builder = pkarr::ClientBuilder::default();
-        #[cfg(any(test, feature = "testing"))]
-        // In test builds, no explicit database_url means we're in a test environment
-        // where we must avoid contacting the public DHT.
-        if config_toml.general.database_url.is_none() {
-            builder
-                .no_default_network()
-                // Keep the client buildable without contacting the public DHT.
-                // Explicit testnet bootstrap nodes below replace this sentinel.
-                .bootstrap(&["127.0.0.1:9"])
-                .dht_report_policy(pkarr::dht::ReportPolicy::testnet());
-        }
         if let Some(bootstrap_nodes) = &config_toml.pkdns.dht_bootstrap_nodes {
             let nodes = bootstrap_nodes
                 .iter()
@@ -237,7 +307,7 @@ impl AppContext {
         if let Some(relays) = &config_toml.pkdns.dht_relay_nodes {
             builder
                 .relays(relays)
-                .expect("parameters are already urls and therefore valid.");
+                .map_err(AppContextBuildError::RelayNodes)?;
         }
         if let Some(timeout_ms) = config_toml.pkdns.dht_request_timeout_ms {
             builder.dht_request_timeout(Duration::from_millis(timeout_ms.get()));
@@ -245,7 +315,7 @@ impl AppContext {
         if let Some(timeout_ms) = config_toml.pkdns.relay_request_timeout_ms {
             builder.relay_request_timeout(Duration::from_millis(timeout_ms.get()));
         }
-        builder
+        Ok(builder)
     }
 }
 
@@ -281,7 +351,8 @@ mod tests {
         for (overrides, dht_timeout, relay_timeout) in cases {
             let config = ConfigToml::from_str_with_defaults(&format!("[pkdns]\n{overrides}"))
                 .expect("timeout configuration should parse");
-            let builder = AppContext::build_pkarr_builder_from_config(&config);
+            let builder = AppContext::build_pkarr_builder_from_config(&config)
+                .expect("pkarr builder should build from a valid config");
             let builder_debug = format!("{builder:?}");
 
             assert!(
@@ -295,22 +366,39 @@ mod tests {
         }
     }
 
-    /// Verifies that the test pkarr builder doesn't contact the public DHT
-    /// when database_url is None (the default test config).
     #[test]
-    fn pkarr_builder_does_not_use_default_network() {
-        let config = ConfigToml::default_test_config();
-        assert!(
-            config.general.database_url.is_none(),
-            "default_test_config should have database_url = None"
-        );
-        let builder = AppContext::build_pkarr_builder_from_config(&config);
-        let builder_debug = format!("{builder:?}");
+    fn invalid_relay_node_is_an_error() {
+        let config = ConfigToml::from_str_with_defaults(
+            "[pkdns]\ndht_relay_nodes = [\"ftp://relay.example.com\"]",
+        )
+        .expect("a non-http URL is still a valid URL for the config parser");
+
+        let result = AppContext::build_pkarr_builder_from_config(&config);
 
         assert!(
-            builder_debug.contains("127.0.0.1:9"),
-            "expected sentinel bootstrap node in builder: {builder_debug}"
+            matches!(result, Err(AppContextBuildError::RelayNodes(_))),
+            "expected RelayNodes error, got {result:?}"
         );
+    }
+
+    /// The default test config must keep the pkarr client off the public network.
+    #[test]
+    fn default_test_config_does_not_use_default_network() {
+        let config = ConfigToml::default_test_config();
+        let builder = AppContext::build_pkarr_builder_from_config(&config)
+            .expect("pkarr builder should build from a valid config");
+        let builder_debug = format!("{builder:?}");
+
+        let bootstrap_nodes = config
+            .pkdns
+            .dht_bootstrap_nodes
+            .expect("default_test_config should set bootstrap nodes");
+        for node in bootstrap_nodes {
+            assert!(
+                builder_debug.contains(&node.to_string()),
+                "expected bootstrap node {node} in builder: {builder_debug}"
+            );
+        }
         for relay in pkarr::DEFAULT_RELAYS {
             assert!(
                 !builder_debug.contains(relay),
@@ -318,5 +406,61 @@ mod tests {
             );
         }
         builder.build().expect("isolated pkarr client should build");
+    }
+
+    /// An ephemeral context's data directory must outlive `new_ephemeral` and
+    /// every clone of the context, and be removed once the last one is dropped.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn ephemeral_data_dir_lives_as_long_as_the_context() {
+        let context =
+            AppContext::new_ephemeral(ConfigToml::minimal_test_config(), Keypair::random(), None)
+                .await
+                .expect("ephemeral context should build");
+        let data_path = context.data_path.clone();
+        let clone = context.clone();
+
+        drop(context);
+        assert!(data_path.exists(), "a live clone should keep the data dir");
+
+        drop(clone);
+        assert!(
+            !data_path.exists(),
+            "the data dir should be removed with the last clone"
+        );
+    }
+
+    /// A custom `database_url` would be ignored, so it is rejected before any
+    /// connection is made. The error must not echo the URL's password.
+    #[tokio::test]
+    async fn new_ephemeral_rejects_a_custom_database_url() {
+        let mut config = ConfigToml::minimal_test_config();
+        config.general.database_url = Some(
+            ConnectionString::new("postgres://user:secret-password@127.0.0.1:1/postgres").unwrap(),
+        );
+
+        let error = AppContext::new_ephemeral(config, Keypair::random(), None)
+            .await
+            .err()
+            .expect("a custom database_url should be rejected");
+
+        assert!(matches!(error, AppContextBuildError::DatabaseResolution(_)));
+        let message = error.to_string();
+        assert!(message.contains("db_server"), "{message}");
+        assert!(!message.contains("secret-password"), "{message}");
+    }
+
+    /// Configs built from the embedded defaults carry the default
+    /// `database_url`, so it must not be rejected.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn new_ephemeral_accepts_the_default_database_url() {
+        let mut config = ConfigToml::minimal_test_config();
+        config.general.database_url = ConfigToml::default().general.database_url;
+        assert!(config.general.database_url.is_some());
+
+        AppContext::new_ephemeral(config, Keypair::random(), None)
+            .await
+            .expect("the default database_url should be accepted");
     }
 }

@@ -62,23 +62,27 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tokio::signal::ctrl_c().await?;
+    // Let the requests in flight finish before the process exits.
+    app.shutdown().await;
     Ok(())
 }
 ```
 
-For testing, use `MockDataDir` to create a temporary directory that is cleaned up on drop. Enable the `testing` feature:
+For testing, use `AppContext::new_ephemeral` to run on a temporary data directory and a throwaway database, both cleaned up after use. The database is created on the Postgres server given as the third argument, else the one in `TEST_PUBKY_CONNECTION_STRING`, else `localhost:5432`. Enable the `testing` feature:
 
 ```toml
 [dev-dependencies]
 pubky-homeserver = { version = "0.x", features = ["testing"] }
+pubky-common = "0.x"
 ```
 
 ```rust,ignore
-use pubky_homeserver::{HomeserverApp, MockDataDir, ConfigToml};
+use pubky_homeserver::{AppContext, ConfigToml, HomeserverApp};
+use pubky_common::crypto::Keypair;
 
 let config = ConfigToml::default_test_config();
-let mock_dir = MockDataDir::new(config, None).unwrap();
-let app = HomeserverApp::start_with_mock_data_dir(mock_dir).await.unwrap();
+let context = AppContext::new_ephemeral(config, Keypair::random(), None).await.unwrap();
+let app = HomeserverApp::start(context).await.unwrap();
 ```
 
 ### Binary
@@ -97,8 +101,11 @@ Files can be locked for read-modify-write cycles with WebDAV `LOCK`/`UNLOCK`.
 
 ## Caching and Proxies
 
-Private responses are sent with `Cache-Control: no-store` so shared caches
-never store them:
+Private file reads (`GET`/`HEAD` with a `200` or `304`) are sent with
+`Cache-Control: private, no-cache`: the caller's own browser may keep the file
+but must revalidate it with the `ETag` before reusing it, so an unchanged file
+is not downloaded again. Every other private response (errors, directory
+listings, `/events-stream`) is `no-store`. Shared caches never store either:
 
 - `/storage/{user_z32}/priv/...` responses vary on `Authorization` and
   `Cookie`. The owner is part of the URL, so `pubky-host` is not part of the
@@ -108,6 +115,18 @@ never store them:
 
 Public files remain cacheable. `/storage/{user_z32}/pub/...` responses do not
 vary on `pubky-host`; deprecated `/pub/...` responses still do.
+
+This is a deliberate tradeoff. `no-cache` keeps private file bodies on the
+browser's disk, where `no-store` never put them, and nothing clears them at
+sign-out: the homeserver does not send `Clear-Site-Data`, because it would
+evict the browser's whole cache for the homeserver origin, public files of
+every user included. The retained copy is only useful within the session that
+fetched it. The response varies on `Cookie`, so a later session cannot select
+the entry and downloads the file again, and the revalidation itself fails
+without a session. After sign-out the copy is pure exposure on a shared
+machine until the browser evicts it. Clients that care can clear the browser
+cache themselves, or read private files with `cache: 'no-store'` and forgo
+the saving.
 
 Note: CORS preflight `OPTIONS` is handled upstream by the CORS layer or the
 reverse proxy (see [CORS](../docs/CORS.md)) and carries no private body.

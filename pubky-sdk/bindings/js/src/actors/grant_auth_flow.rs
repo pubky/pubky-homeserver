@@ -11,11 +11,12 @@ use wasm_bindgen_futures::JsFuture;
 
 use super::{
     auth_flow::AuthFlowKind, browser_grant_key_store::BrowserGrantKeyStore,
-    deep_links::XCallbackParams, in_flight::InFlightGuard, session::Session,
+    deep_links::XCallbackParams, in_flight::InFlightGuard, parent_grant::ParentGrant,
+    session::Session,
 };
 use crate::{
     js_error::{JsResult, PubkyError, PubkyErrorName, deserialize_ts},
-    wrappers::capabilities::parse_capabilities,
+    wrappers::{capabilities::parse_capabilities, keys::PublicKey},
 };
 
 /// Options for starting a grant-backed pubkyauth flow.
@@ -37,6 +38,19 @@ pub struct GrantAuthFlowOptions {
     /// `signedApprovalV1` sets `af=v1` in the authorization link.
     #[tsify(optional)]
     pub(crate) approval_format: Option<GrantApprovalFormat>,
+    /// Optional expected identity: public key of the signed-in user that must
+    /// approve, as raw z32 or `pubky<z32>`. Set it only when the app already
+    /// knows the user, e.g. to re-authorize or request more capabilities. It
+    /// adds `spk` to the link; signers approve with that key or refuse, and the
+    /// flow rejects approvals from any other key. Switching accounts takes a
+    /// flow without it. Sign-up flows reject it.
+    #[tsify(optional, type = "string | null")]
+    pub(crate) expected_signer: Option<String>,
+    /// Request a parent grant, and finish with `awaitParentGrant()`. A parent
+    /// issues child grants but opens no session. Its `clientId` identifies the
+    /// holder. Parent grants ignore `approvalFormat`.
+    #[tsify(optional)]
+    pub(crate) parent_grant: Option<bool>,
 }
 
 /// Relay payload format understood by the requesting app.
@@ -94,7 +108,7 @@ impl GrantAuthFlow {
     /// The kind of authentication flow to perform.
     ///
     /// @param {GrantAuthFlowOptions} options
-    /// Options for the grant flow: `{ clientId, relay?, xCallback? }`.
+    /// Options for the grant flow: `{ clientId, relay?, xCallback?, approvalFormat?, expectedSigner?, parentGrant? }`.
     ///
     /// @returns {GrantAuthFlow}
     /// A running grant auth flow. Call `authorizationUrl()` to show the deep link,
@@ -122,10 +136,20 @@ impl GrantAuthFlow {
             relay,
             x_callback,
             approval_format,
+            expected_signer,
+            parent_grant,
         } = options;
         let client_id = ClientId::new(&client_id).map_err(|e| {
             pubky::Error::Authentication(pubky::errors::AuthError::Validation(e.to_string()))
         })?;
+
+        // A parent's key has to stay in the browser, where it can be saved.
+        if parent_grant == Some(true) {
+            return Err(PubkyError::new(
+                PubkyErrorName::ClientStateError,
+                "Parent grants need a browser-held key. Use `startDelegated` instead.",
+            ));
+        }
 
         let mut builder = PubkyGrantAuthFlow::builder(&caps, kind.0, client_id);
         if let Some(format) = approval_format {
@@ -141,6 +165,11 @@ impl GrantAuthFlow {
 
         if let Some(x_callback) = x_callback {
             builder = builder.x_callback(x_callback.into());
+        }
+
+        if let Some(expected_signer) = expected_signer {
+            builder =
+                builder.expected_signer(PublicKey::try_from(expected_signer)?.as_inner().clone());
         }
 
         let flow = builder.start()?;
@@ -177,17 +206,18 @@ impl GrantAuthFlow {
             relay,
             x_callback,
             approval_format,
+            expected_signer,
+            parent_grant,
         } = options;
         let client_id = ClientId::new(&client_id).map_err(|e| {
             pubky::Error::Authentication(pubky::errors::AuthError::Validation(e.to_string()))
         })?;
-        let (key_id, public_key) = BrowserGrantKeyStore::ensure_key(None).await?;
-        let sign = BrowserGrantKeyStore::signer(key_id.clone());
-
-        let mut builder = PubkyGrantAuthFlow::builder(&caps, kind.0, client_id)
-            .delegated_client_signer(key_id, public_key, sign);
+        let mut builder = PubkyGrantAuthFlow::builder(&caps, kind.0, client_id);
         if let Some(format) = approval_format {
             builder = builder.approval_format(format.into());
+        }
+        if parent_grant == Some(true) {
+            builder = builder.parent_grant();
         }
         if let Some(c) = client {
             builder = builder.client(c);
@@ -201,8 +231,24 @@ impl GrantAuthFlow {
             builder = builder.x_callback(x_callback.into());
         }
 
-        let flow = builder.start()?;
-        Ok(flow.into())
+        if let Some(expected_signer) = expected_signer {
+            builder =
+                builder.expected_signer(PublicKey::try_from(expected_signer)?.as_inner().clone());
+        }
+
+        // Create the key last, and drop it if the flow can't start: nothing uses it yet.
+        let (key_id, public_key) = BrowserGrantKeyStore::ensure_key(None).await?;
+        let sign = BrowserGrantKeyStore::signer(key_id.clone());
+        match builder
+            .delegated_client_signer(key_id.clone(), public_key, sign)
+            .start()
+        {
+            Ok(flow) => Ok(flow.into()),
+            Err(error) => {
+                let _ = BrowserGrantKeyStore::delete_key(key_id).await;
+                Err(error.into())
+            }
+        }
     }
 
     /// Resume a previously saved pending grant auth flow (standalone).
@@ -334,6 +380,24 @@ impl GrantAuthFlow {
             Err(flow) => {
                 self.restore_inner(flow);
                 Err(self.in_use_error("awaitApproval"))
+            }
+        }
+    }
+
+    /// Block until the user approves a parent grant requested with `parentGrant: true`.
+    ///
+    /// The result covers only what the user approved, which may exclude `e`.
+    /// It creates no session. Save it with `pubky.parentGrantStore.save(parent)`.
+    #[wasm_bindgen(js_name = "awaitParentGrant")]
+    pub async fn await_parent_grant(&self) -> JsResult<ParentGrant> {
+        let _guard = self.begin_call("awaitParentGrant")?;
+        let flow = self.take_inner("awaitParentGrant")?;
+
+        match Rc::try_unwrap(flow) {
+            Ok(flow) => Ok(ParentGrant(flow.await_parent_credential().await?)),
+            Err(flow) => {
+                self.restore_inner(flow);
+                Err(self.in_use_error("awaitParentGrant"))
             }
         }
     }

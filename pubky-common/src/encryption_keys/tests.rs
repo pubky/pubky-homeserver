@@ -66,6 +66,62 @@ fn v1_keys_match_shared_vectors() {
 }
 
 #[test]
+fn narrowing_yields_the_keys_the_signer_would_derive() {
+    let scopes = [
+        path("/pub/chat/v1/"),
+        path("/pub/chat/"),
+        path("/priv/chat/settings.json"),
+        path("/priv/ñandú/日本語/"),
+    ];
+    let direct = issue(&scopes);
+    let narrowed = issue(&[path("/pub/"), path("/priv/")])
+        .narrow(&scopes)
+        .unwrap();
+    assert!(narrowed.scopes().eq(scopes.iter()));
+    for scope in &scopes {
+        assert_eq!(
+            *narrowed.derive_scoped_path(scope).unwrap(),
+            *direct.derive_scoped_path(scope).unwrap(),
+            "{scope}"
+        );
+    }
+
+    // Narrowing again, or to the same exact file, keeps the same keys.
+    let file = path("/priv/chat/settings.json");
+    let again = narrowed.narrow(std::slice::from_ref(&file)).unwrap();
+    assert_eq!(
+        *again.derive_for_path(&file).unwrap(),
+        *direct.derive_for_path(&file).unwrap()
+    );
+}
+
+#[test]
+fn narrowing_rejects_scopes_outside_the_bundle() {
+    let bundle = issue(&[path("/pub/app/"), path("/priv/notes")]);
+    for outside in [
+        "/",
+        "/pub/",
+        "/pub/other/",
+        "/pub/app",
+        "/pub/application/",
+        "/priv/notes/",
+        "/priv/notes2",
+    ] {
+        let requested = path(outside);
+        assert_eq!(
+            bundle.narrow(std::slice::from_ref(&requested)).unwrap_err(),
+            KeyDerivationError::OutsideScope { requested },
+        );
+    }
+}
+
+#[test]
+fn narrowing_to_nothing_or_from_nothing_stays_empty() {
+    assert_eq!(root().narrow(&[]).unwrap().scopes().len(), 0);
+    assert!(issue(&[]).narrow(&[path("/pub/")]).is_err());
+}
+
+#[test]
 fn public_api_rejects_directory_seeds_even_with_covering_scopes() {
     for bundle in [root(), issue(&[path("/pub/app/")]), issue(&[])] {
         for directory in ["/", "/pub/app/", "/pub/app/sub/"] {
@@ -87,7 +143,7 @@ fn public_api_rejects_directory_seeds_even_with_covering_scopes() {
 fn delegated_app_derives_the_same_keys_as_the_signer() {
     let root = root();
     let issued = issue(&[path("/pub/app/")]);
-    let payload = postcard::to_allocvec(&issued).unwrap();
+    let payload = postcard::to_extend(&issued, Vec::new()).unwrap();
     let app: ScopedEncryptionKeyBundle = postcard::from_bytes(&payload).unwrap();
 
     for target in ["/pub/app/file", "/pub/app/sub/file"] {
@@ -253,7 +309,7 @@ fn multiple_scopes_round_trip_in_json_and_postcard() {
     assert_eq!(json["version"], DERIVATION_VERSION);
     assert_eq!(json["keys"].as_array().unwrap().len(), scopes.len());
 
-    let binary = postcard::to_allocvec(&bundle).unwrap();
+    let binary = postcard::to_extend(&bundle, Vec::new()).unwrap();
     let decoded_bundles = [
         serde_json::from_value::<ScopedEncryptionKeyBundle>(json).unwrap(),
         postcard::from_bytes::<ScopedEncryptionKeyBundle>(&binary).unwrap(),
@@ -287,7 +343,7 @@ fn imported_secrets_stay_in_place_when_the_entry_vector_moves() {
         .collect::<Vec<_>>();
     let issued = issue(&scopes);
     let json = Zeroizing::new(serde_json::to_string(&issued).unwrap());
-    let binary = Zeroizing::new(postcard::to_allocvec(&issued).unwrap());
+    let binary = Zeroizing::new(postcard::to_extend(&issued, Vec::new()).unwrap());
     for mut decoded in [
         serde_json::from_str::<ScopedEncryptionKeyBundle>(&json).unwrap(),
         postcard::from_bytes::<ScopedEncryptionKeyBundle>(&binary).unwrap(),
@@ -348,7 +404,7 @@ fn empty_bundle_round_trips() {
         0
     );
 
-    let binary = postcard::to_allocvec(&bundle).unwrap();
+    let binary = postcard::to_extend(&bundle, Vec::new()).unwrap();
     assert_eq!(
         postcard::from_bytes::<ScopedEncryptionKeyBundle>(&binary)
             .unwrap()
@@ -368,7 +424,7 @@ fn postcard_wire_format_is_unchanged() {
     let mut expected = vec![0, 1, 9];
     expected.extend_from_slice(b"/pub/app/");
     expected.extend_from_slice(&[171; 32]);
-    assert_eq!(postcard::to_allocvec(&bundle).unwrap(), expected);
+    assert_eq!(postcard::to_extend(&bundle, Vec::new()).unwrap(), expected);
 }
 
 #[test]
@@ -467,7 +523,7 @@ fn repeated_and_overlapping_requests_preserve_order_and_round_trip() {
     ];
     let bundle = issue(&scopes);
     let json = serde_json::to_value(&bundle).unwrap();
-    let binary = postcard::to_allocvec(&bundle).unwrap();
+    let binary = postcard::to_extend(&bundle, Vec::new()).unwrap();
     for decoded in [
         serde_json::from_value::<ScopedEncryptionKeyBundle>(json).unwrap(),
         postcard::from_bytes::<ScopedEncryptionKeyBundle>(&binary).unwrap(),
@@ -522,7 +578,7 @@ fn inconsistent_overlaps_are_rejected_during_decoding() {
             assert_eq!(error.to_string(), expected_error);
 
             // A tuple has the same field encoding as the bundle in Postcard.
-            let binary = postcard::to_allocvec(&(DerivationVersion::V1, &keys)).unwrap();
+            let binary = postcard::to_extend(&(DerivationVersion::V1, &keys), Vec::new()).unwrap();
             assert!(postcard::from_bytes::<ScopedEncryptionKeyBundle>(&binary).is_err());
         }
     }

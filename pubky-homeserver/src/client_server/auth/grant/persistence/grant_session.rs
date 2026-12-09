@@ -3,12 +3,14 @@
 use pubky_common::auth::jws::GrantId;
 use sea_query::{Expr, ExprTrait, Iden, PostgresQueryBuilder, Query};
 use sea_query_sqlx::SqlxBinder;
-use sqlx::{postgres::PgRow, FromRow, Row};
+use sqlx::{postgres::PgRow, FromRow, Postgres, Row, Transaction};
 
 use crate::client_server::auth::grant::crypto::session_token::SessionTokenHash;
+#[cfg(test)]
+use crate::persistence::sql::SqlDb;
 use crate::persistence::sql::{
     migrations::m20260325_create_grant_sessions::{GrantSessionIden, GRANT_SESSIONS_TABLE},
-    SqlDb, UnifiedExecutor,
+    UnifiedExecutor,
 };
 
 /// Repository for grant-based session CRUD operations.
@@ -16,26 +18,44 @@ pub struct GrantSessionRepository;
 
 impl GrantSessionRepository {
     /// Serialize replacement with other exchanges and grant revocation.
+    #[cfg(test)]
     pub async fn replace_for_grant(
         session: &NewGrantSession,
         db: &SqlDb,
     ) -> Result<(), SessionIssueError> {
         let mut tx = db.pool().begin().await?;
+        Self::replace_in_tx(session, &mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Replace the bearer in the caller's transaction while holding the grant lock.
+    pub async fn replace_in_tx(
+        session: &NewGrantSession,
+        tx: &mut Transaction<'static, Postgres>,
+    ) -> Result<(), SessionIssueError> {
         let grant_id = session.grant_id.to_string();
-        let grant =
-            sqlx::query("SELECT revoked_at, expires_at FROM grants WHERE id = $1 FOR UPDATE")
-                .bind(&grant_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        // Also refuse a grant whose ID the user revoked before its first use.
+        let grant = sqlx::query(
+            r#"SELECT COALESCE(g.revoked_at, r.revoked_at, c.revoked_at) AS revoked_at, g.expires_at
+               FROM grants g
+               LEFT JOIN grant_revocations r ON r."user" = g."user" AND r.grant_id = g.id
+               LEFT JOIN child_grant_revocations c
+                 ON c."user" = g."user" AND c.parent_id = g.parent_id AND c.grant_id = g.id
+               WHERE g.id = $1 FOR UPDATE OF g"#,
+        )
+        .bind(&grant_id)
+        .fetch_one(&mut **tx)
+        .await?;
         if grant.try_get::<Option<i64>, _>("revoked_at")?.is_some() {
             return Err(SessionIssueError::Revoked);
         }
-        if grant.try_get::<i64, _>("expires_at")? <= chrono::Utc::now().timestamp() {
+        if grant.try_get::<i64, _>("expires_at")? <= time::Timestamp::now().as_seconds() {
             return Err(SessionIssueError::Expired);
         }
         sqlx::query("DELETE FROM grant_sessions WHERE grant_id = $1")
             .bind(&grant_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query(
             "INSERT INTO grant_sessions (token_hash, grant_id, expires_at) VALUES ($1, $2, $3)",
@@ -43,9 +63,8 @@ impl GrantSessionRepository {
         .bind(session.token_hash.as_ref())
         .bind(&grant_id)
         .bind(session.expires_at as i64)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -103,7 +122,7 @@ pub struct GrantSessionEntity {
     pub token_hash: SessionTokenHash,
     pub grant_id: GrantId,
     pub expires_at: i64,
-    pub created_at: sqlx::types::chrono::NaiveDateTime,
+    pub created_at: time::PlainDateTime,
 }
 
 impl FromRow<'_, PgRow> for GrantSessionEntity {
@@ -143,8 +162,11 @@ pub enum SessionIssueError {
 mod tests {
     use super::*;
     use pubky_common::{
-        auth::jws::{ClientId, GrantId},
-        capabilities::{Capabilities, Capability},
+        auth::{
+            grant::GrantClaims,
+            jws::{ClientId, GrantId},
+        },
+        capabilities::Capability,
         crypto::Keypair,
     };
 
@@ -156,17 +178,20 @@ mod tests {
     async fn setup_user_and_grant(db: &SqlDb) -> GrantId {
         let pubkey = Keypair::random().public_key();
         let user = UserService::new(db.clone()).create(&pubkey).await.unwrap();
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = time::Timestamp::now().as_seconds() as u64;
         let grant_id = GrantId::generate();
-        let new_grant = NewGrant {
-            id: grant_id.clone(),
-            user_id: user.id,
-            client_id: ClientId::new("test.app").unwrap(),
-            client_cnf_key: Keypair::random().public_key().z32(),
-            capabilities: Capabilities::builder().cap(Capability::root()).finish(),
-            issued_at: now,
-            expires_at: now + 3600,
-        };
+        let new_grant = NewGrant::direct(
+            &GrantClaims {
+                iss: pubkey,
+                client_id: ClientId::new("test.app").unwrap(),
+                cnf: Keypair::random().public_key(),
+                caps: vec![Capability::root()],
+                jti: grant_id.clone(),
+                iat: now,
+                exp: now + 3600,
+            },
+            user.id,
+        );
         GrantRepository::create(&new_grant, &mut db.pool().into())
             .await
             .unwrap();
@@ -174,7 +199,7 @@ mod tests {
     }
 
     fn make_new_session(grant_id: &GrantId) -> (NewGrantSession, SessionTokenHash) {
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = time::Timestamp::now().as_seconds() as u64;
         let hash = SessionBearer::generate().hash();
         (
             NewGrantSession {
@@ -254,18 +279,21 @@ mod tests {
 
         // Create a second grant for the same user
         let grant_b_id = GrantId::generate();
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = time::Timestamp::now().as_seconds() as u64;
         let pubkey = Keypair::random().public_key();
         let user = UserService::new(db.clone()).create(&pubkey).await.unwrap();
-        let new_grant_b = NewGrant {
-            id: grant_b_id.clone(),
-            user_id: user.id,
-            client_id: ClientId::new("other.app").unwrap(),
-            client_cnf_key: Keypair::random().public_key().z32(),
-            capabilities: Capabilities::builder().cap(Capability::root()).finish(),
-            issued_at: now,
-            expires_at: now + 3600,
-        };
+        let new_grant_b = NewGrant::direct(
+            &GrantClaims {
+                iss: pubkey,
+                client_id: ClientId::new("other.app").unwrap(),
+                cnf: Keypair::random().public_key(),
+                caps: vec![Capability::root()],
+                jti: grant_b_id.clone(),
+                iat: now,
+                exp: now + 3600,
+            },
+            user.id,
+        );
         GrantRepository::create(&new_grant_b, &mut db.pool().into())
             .await
             .unwrap();

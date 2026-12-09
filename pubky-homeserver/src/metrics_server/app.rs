@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::observability::Metrics;
+use crate::shared::drain_listener;
 use crate::AppContext;
-use crate::AppContextConversionError;
 use axum::routing::get;
 use axum::Router;
 use axum::{extract::State, http::StatusCode, response::IntoResponse};
@@ -23,10 +23,6 @@ pub enum MetricsServerBuildError {
     /// Failed to create metrics server.
     #[error("Failed to create metrics server: {0}")]
     Server(anyhow::Error),
-
-    /// Failed to bootstrap from the data directory.
-    #[error("Failed to bootstrap from the data directory: {0}")]
-    DataDir(AppContextConversionError),
 }
 
 /// Metrics server
@@ -48,9 +44,6 @@ impl MetricsServer {
         let socket = context.config_toml.metrics.listen_socket;
         let app = create_app(metrics);
         let listener = std::net::TcpListener::bind(socket)
-            .map_err(|e| MetricsServerBuildError::Server(e.into()))?;
-        listener
-            .set_nonblocking(true)
             .map_err(|e| MetricsServerBuildError::Server(e.into()))?;
         let socket = listener
             .local_addr()
@@ -76,6 +69,12 @@ impl MetricsServer {
     /// Get the socket address the metrics server is listening on.
     pub fn listen_socket(&self) -> SocketAddr {
         self.socket
+    }
+
+    /// Stop accepting connections and wait until the requests in flight have
+    /// finished, for at most `grace`.
+    pub(crate) async fn drain(mut self, grace: Duration) {
+        drain_listener(&self.http_handle, &mut self.join_handle, grace).await;
     }
 }
 

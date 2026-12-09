@@ -1,3 +1,6 @@
+use crate::tests::{legacy_cookie_session, signup_and_signin};
+use pubky_testnet::pubky_homeserver::ConfigToml;
+
 use super::*;
 
 #[tokio::test]
@@ -7,19 +10,17 @@ async fn put_quota_applied() {
     let mut testnet = Testnet::new().await.unwrap();
     let pubky = testnet.sdk().unwrap();
 
-    let mut mock_dir = MockDataDir::test();
-    mock_dir.config_toml.storage.default_quota_mb = Some(1); // 1 MB
+    let mut config = ConfigToml::default_test_config();
+    config.storage.default_quota_mb = Some(1); // 1 MB
     let server = testnet
-        .create_homeserver_app_with_mock(mock_dir)
+        .create_homeserver_with(config, Keypair::from_secret(&[0; 32]))
         .await
         .unwrap();
 
     // Create a user/session
     let signer = pubky.signer(Keypair::random());
-    let session = signer
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    signer.signup(&server.public_key(), None).await.unwrap();
+    let session = legacy_cookie_session(&pubky, &signer).await;
     let cookie_secret = session.as_cookie().unwrap().export_secret().unwrap();
     let (cookie_name, cookie_value) = cookie_secret.split_once(':').unwrap();
     let cookie = format!("{cookie_name}={cookie_value}");
@@ -94,20 +95,17 @@ async fn put_quota_applied_with_bandwidth_throttling() {
     let mut testnet = Testnet::new().await.unwrap();
     let pubky = testnet.sdk().unwrap();
 
-    let mut mock_dir = MockDataDir::test();
-    mock_dir.config_toml.storage.default_quota_mb = Some(1); // 1 MB
-                                                             // Enable bandwidth throttling so the BandwidthQuotaLimitLayer wraps the body.
-    mock_dir.config_toml.default_quotas.rate_write = Some("10mb/s".parse().unwrap());
+    let mut config = ConfigToml::default_test_config();
+    // Enable bandwidth throttling so the BandwidthQuotaLimitLayer wraps the body.
+    config.default_quotas.rate_write = Some("10mb/s".parse().unwrap());
+    config.storage.default_quota_mb = Some(1); // 1 MB
     let server = testnet
-        .create_homeserver_app_with_mock(mock_dir)
+        .create_homeserver_with(config, Keypair::from_secret(&[0; 32]))
         .await
         .unwrap();
 
     let signer = pubky.signer(Keypair::random());
-    let session = signer
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session = signup_and_signin(&signer, &server.public_key()).await;
 
     // First 600 KB → OK (201)
     let data_600k: Vec<u8> = vec![0; 600_000];

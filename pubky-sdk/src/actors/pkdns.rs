@@ -25,7 +25,7 @@ use crate::{
 /// and lookups may not be able to find the user's homeserver.
 ///
 /// You can override this per instance via [`crate::Pkdns::set_stale_after`] (mutable setter).
-pub const DEFAULT_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+pub const DEFAULT_STALE_AFTER: Duration = Duration::from_hours(1);
 
 /// PKDNS actor: resolve & publish `_pubky` PKARR records.
 ///
@@ -377,8 +377,8 @@ impl Pkdns {
             return false;
         };
 
-        let elapsed = Timestamp::now() - record.timestamp();
-        let age = Duration::from_micros(elapsed.as_u64());
+        let elapsed = Timestamp::now().as_u64() - record.timestamp().as_u64();
+        let age = Duration::from_micros(elapsed);
         if age <= self.stale_after {
             cross_log!(
                 info,

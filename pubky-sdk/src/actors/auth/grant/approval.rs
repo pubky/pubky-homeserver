@@ -1,13 +1,22 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use pubky_common::{
-    auth::grant::GrantClaims,
+    auth::{
+        grant::{
+            ChildGrantClaims, GrantClaims, MAX_PARENT_GRANT_LIFETIME_SECS, caps_within,
+            parent_grant_ceiling,
+        },
+        jws::{CHILD_GRANT_JWS_TYP, GRANT_JWS_TYP, PARENT_GRANT_JWS_TYP},
+    },
     crypto::{PublicKey, Signature},
     encryption_keys::ScopedEncryptionKeyBundle,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
-use super::approval_envelope::{APPROVAL_JWS_TYP, GrantApprovalEnvelope};
+use super::approval_envelope::{
+    APPROVAL_JWS_TYP, CHILD_APPROVAL_JWS_TYP, ChildApprovalEnvelope, GrantApprovalEnvelope,
+    PARENT_APPROVAL_JWS_TYP, ParentApprovalEnvelope,
+};
 use crate::actors::auth::{deep_links::GrantApprovalFormat, relay::AuthRelayMessage};
 use crate::errors::{AuthError, Result};
 
@@ -27,6 +36,139 @@ pub(crate) struct GrantApproval {
 pub(crate) struct VerifiedApproval {
     pub(crate) encryption_keys: ScopedEncryptionKeyBundle,
     pub(crate) signed_approval: SignedApproval,
+}
+
+/// Verified parent approval. Holds the keys for every approved `e` scope.
+#[derive(Debug)]
+pub(crate) struct ParentApproval {
+    pub(crate) parent_jws: String,
+    pub(crate) claims: GrantClaims,
+    pub(crate) recipient: String,
+    pub(crate) encryption_keys: ScopedEncryptionKeyBundle,
+    pub(crate) signed_approval: SignedApproval,
+}
+
+impl ParentApproval {
+    /// Verify the user's signatures, the parent's limits and its key scopes.
+    pub(crate) fn decode(text: &str) -> Result<Self> {
+        // Skip the key bundle until its signer has authenticated it.
+        #[derive(Deserialize)]
+        struct Unverified {
+            parent: String,
+        }
+
+        let unverified: Unverified = decode_payload(text)?;
+        let claims = verify_parent_grant(&unverified.parent)?;
+        verify_jws(text, &claims.iss, PARENT_APPROVAL_JWS_TYP)?;
+        let envelope: ParentApprovalEnvelope = decode_payload(text)?;
+        validate_key_scopes_match_grant(&envelope.encryption_keys, &claims)?;
+        Ok(Self {
+            parent_jws: envelope.parent,
+            claims,
+            recipient: envelope.recipient,
+            encryption_keys: envelope.encryption_keys,
+            signed_approval: SignedApproval::new(text),
+        })
+    }
+}
+
+/// Verified child approval: the public grant chain, the child's keys and the
+/// request bindings that the parent's `cnf` key signed.
+///
+/// The redirect flow still has to check the bindings against its pending request.
+#[derive(Clone, Debug)]
+pub(crate) struct ChildApproval {
+    pub(crate) parent_jws: String,
+    pub(crate) parent_claims: GrantClaims,
+    pub(crate) child_jws: String,
+    pub(crate) child_claims: ChildGrantClaims,
+    pub(crate) recipient: String,
+    pub(crate) state: String,
+    pub(crate) encryption_keys: ScopedEncryptionKeyBundle,
+    pub(crate) signed_approval: SignedApproval,
+}
+
+impl ChildApproval {
+    /// Verify every signature in the chain, the delegation rules and the key scopes.
+    ///
+    /// Leaves expiry to the homeserver, which checks it against its own clock.
+    pub(crate) fn decode(text: &str) -> Result<Self> {
+        // Skip the key bundle until its signer has authenticated it.
+        #[derive(Deserialize)]
+        struct Unverified {
+            parent: String,
+            child: String,
+        }
+
+        let unverified: Unverified = decode_payload(text)?;
+        let parent = verify_parent_grant(&unverified.parent)?;
+        verify_jws(&unverified.child, &parent.cnf, CHILD_GRANT_JWS_TYP)?;
+        let child: ChildGrantClaims = decode_payload(&unverified.child)?;
+        verify_jws(text, &parent.cnf, CHILD_APPROVAL_JWS_TYP)?;
+        let envelope: ChildApprovalEnvelope = decode_payload(text)?;
+        verify_child_chain(&parent, &child)?;
+        validate_key_scopes_match_grant(&envelope.encryption_keys, &child.grant)?;
+        Ok(Self {
+            parent_jws: envelope.parent,
+            parent_claims: parent,
+            child_jws: envelope.child,
+            child_claims: child,
+            recipient: envelope.recipient,
+            state: envelope.state,
+            encryption_keys: envelope.encryption_keys,
+            signed_approval: SignedApproval::new(text),
+        })
+    }
+}
+
+/// Apply the homeserver's delegation rules, except expiry, to a verified chain.
+fn verify_child_chain(parent: &GrantClaims, child: &ChildGrantClaims) -> Result<()> {
+    let grant = &child.grant;
+    let within_parent = parent.iat <= grant.iat && grant.iat < grant.exp && grant.exp <= parent.exp;
+    if grant.iss != parent.iss
+        || child.parent_jti != parent.jti
+        || !within_parent
+        || !caps_within(&parent.caps.clone().into(), &grant.caps)
+    {
+        return Err(invalid_approval("invalid child grant"));
+    }
+    Ok(())
+}
+
+/// Reject a grant JWS whose header names another grant type, without verifying it.
+///
+/// Restore paths for direct grants use this so a child grant can't pass as one.
+pub(crate) fn require_direct_grant(compact: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Header {
+        typ: String,
+    }
+
+    let (header, _, _) = jws_parts(compact)?;
+    let header: Header = URL_SAFE_NO_PAD
+        .decode(header)
+        .ok()
+        .and_then(|header| serde_json::from_slice(&header).ok())
+        .ok_or_else(|| invalid_approval("invalid JWS header"))?;
+    if header.typ != GRANT_JWS_TYP {
+        return Err(invalid_approval("expected a direct grant"));
+    }
+    Ok(())
+}
+
+/// Verify the user's signature on a parent grant and the limits on any parent.
+///
+/// Leaves expiry to the homeserver, which checks it against its own clock.
+fn verify_parent_grant(compact: &str) -> Result<GrantClaims> {
+    let claims: GrantClaims = decode_payload(compact)?;
+    verify_jws(compact, &claims.iss, PARENT_GRANT_JWS_TYP)?;
+    if claims.iat >= claims.exp
+        || claims.exp - claims.iat > MAX_PARENT_GRANT_LIFETIME_SECS
+        || !caps_within(&parent_grant_ceiling(), &claims.caps)
+    {
+        return Err(invalid_approval("invalid parent grant"));
+    }
+    Ok(claims)
 }
 
 /// Confidential signed approval retained for authenticated key restoration.
@@ -86,7 +228,7 @@ impl GrantApproval {
                 let unverified: ApprovalGrant = decode_payload(text)?;
                 // The outer signature binds the issuer, exact grant, and keys.
                 let claims: GrantClaims = decode_payload(&unverified.grant)?;
-                verify_approval_signature(text, &claims.iss)?;
+                verify_jws(text, &claims.iss, APPROVAL_JWS_TYP)?;
                 let envelope: GrantApprovalEnvelope = decode_payload(text)?;
                 validate_key_scopes_match_grant(&envelope.encryption_keys, &claims)?;
                 Ok(Self {
@@ -156,7 +298,8 @@ fn jws_parts(compact: &str) -> Result<(&str, &str, &str)> {
     Ok((header, payload, signature))
 }
 
-fn verify_approval_signature(compact: &str, issuer: &PublicKey) -> Result<()> {
+/// Verify a JWS has the expected type and was signed by `signer`.
+pub(super) fn verify_jws(compact: &str, signer: &PublicKey, typ: &str) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Header {
@@ -170,7 +313,7 @@ fn verify_approval_signature(compact: &str, issuer: &PublicKey) -> Result<()> {
         .map_err(|_err| invalid_approval("invalid JWS header encoding"))?;
     let header: Header = serde_json::from_slice(&header)
         .map_err(|_err| invalid_approval("invalid or unsupported JWS header"))?;
-    if header.alg != "EdDSA" || header.typ != APPROVAL_JWS_TYP {
+    if header.alg != "EdDSA" || header.typ != typ {
         return Err(invalid_approval("unexpected JWS algorithm or type"));
     }
     let signature: [u8; 64] = URL_SAFE_NO_PAD
@@ -180,7 +323,7 @@ fn verify_approval_signature(compact: &str, issuer: &PublicKey) -> Result<()> {
         .map_err(|_err| invalid_approval("invalid JWS signature length"))?;
     // Borrow the original signing input; an approval payload contains secrets.
     let (input, _) = compact.rsplit_once('.').expect("JWS was split above");
-    issuer
+    signer
         .verify(input.as_bytes(), &Signature::from_bytes(&signature))
         .map_err(|_err| invalid_approval("invalid JWS signature"))
 }
@@ -189,7 +332,7 @@ fn verify_approval_signature(compact: &str, issuer: &PublicKey) -> Result<()> {
 mod tests {
     use pubky_common::{
         StoragePath,
-        auth::jws::{ClientId, GRANT_JWS_TYP, GrantId, decode_jws_payload, sign_jws},
+        auth::jws::{ClientId, GrantId, decode_jws_payload, sign_jws},
         capabilities::Capability,
     };
 
@@ -530,5 +673,328 @@ mod tests {
         }
         let message = AuthRelayMessage::new(b"secret payload".to_vec());
         assert!(!format!("{message:?}").contains("secret payload"));
+    }
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    use pubky_common::{
+        StoragePath,
+        auth::jws::{ClientId, GrantId, sign_jws},
+        capabilities::Capability,
+        crypto::Keypair,
+    };
+
+    use super::super::approval_envelope::key_scopes;
+    use super::*;
+
+    struct Chain {
+        user: Keypair,
+        parent_key: Keypair,
+        parent: GrantClaims,
+        child: ChildGrantClaims,
+    }
+
+    fn chain() -> Chain {
+        let user = Keypair::random();
+        let parent_key = Keypair::random();
+        let parent = GrantClaims {
+            iss: user.public_key(),
+            client_id: ClientId::new("Pubky Suite").unwrap(),
+            caps: vec!["/pub/:rwe".parse().unwrap(), "/priv/:rwe".parse().unwrap()],
+            cnf: parent_key.public_key(),
+            jti: GrantId::generate(),
+            iat: 100,
+            exp: 200,
+        };
+        let child = ChildGrantClaims {
+            grant: GrantClaims {
+                iss: user.public_key(),
+                client_id: ClientId::new("chat").unwrap(),
+                caps: vec![
+                    "/pub/chat/:rw".parse().unwrap(),
+                    "/priv/chat/:rwe".parse().unwrap(),
+                ],
+                cnf: Keypair::random().public_key(),
+                jti: GrantId::generate(),
+                iat: 110,
+                exp: 190,
+            },
+            parent_jti: parent.jti.clone(),
+        };
+        Chain {
+            user,
+            parent_key,
+            parent,
+            child,
+        }
+    }
+
+    impl Chain {
+        fn keys(&self, scopes: &[StoragePath]) -> ScopedEncryptionKeyBundle {
+            ScopedEncryptionKeyBundle::from_identity_secret(&self.user.secret(), scopes)
+        }
+
+        fn parent_jws(&self) -> String {
+            sign_jws(&self.user, PARENT_GRANT_JWS_TYP, &self.parent)
+        }
+
+        fn parent_envelope(&self, scopes: &[StoragePath]) -> ParentApprovalEnvelope {
+            ParentApprovalEnvelope {
+                parent: self.parent_jws(),
+                recipient: "recipient".into(),
+                encryption_keys: self.keys(scopes),
+            }
+        }
+
+        fn child_envelope(&self, scopes: &[StoragePath]) -> ChildApprovalEnvelope {
+            ChildApprovalEnvelope {
+                parent: self.parent_jws(),
+                child: sign_jws(&self.parent_key, CHILD_GRANT_JWS_TYP, &self.child),
+                recipient: "recipient".into(),
+                state: "state".into(),
+                encryption_keys: self.keys(scopes),
+            }
+        }
+
+        fn child_approval(&self) -> String {
+            let scopes: Vec<_> = key_scopes(&self.child.grant.caps).cloned().collect();
+            sign_jws(
+                &self.parent_key,
+                CHILD_APPROVAL_JWS_TYP,
+                &self.child_envelope(&scopes),
+            )
+        }
+    }
+
+    #[test]
+    fn parent_approval_verifies_and_keeps_its_keys() {
+        let chain = chain();
+        let approval = ParentApprovalEnvelope::sign(&chain.user, &chain.parent, &[1; 32]);
+        let decoded = ParentApproval::decode(&approval).unwrap();
+        assert_eq!(decoded.claims, chain.parent);
+        assert_eq!(decoded.encryption_keys.scopes().len(), 2);
+    }
+
+    #[test]
+    fn parent_approval_rejects_wrong_signers_types_and_key_scopes() {
+        let chain = chain();
+        let scopes: Vec<_> = key_scopes(&chain.parent.caps).cloned().collect();
+        let valid = chain.parent_envelope(&scopes);
+        for approval in [
+            sign_jws(&Keypair::random(), PARENT_APPROVAL_JWS_TYP, &valid),
+            sign_jws(&chain.user, APPROVAL_JWS_TYP, &valid),
+            sign_jws(&chain.user, CHILD_APPROVAL_JWS_TYP, &valid),
+            // Missing and excess keys.
+            sign_jws(
+                &chain.user,
+                PARENT_APPROVAL_JWS_TYP,
+                &chain.parent_envelope(&scopes[..1]),
+            ),
+            sign_jws(
+                &chain.user,
+                PARENT_APPROVAL_JWS_TYP,
+                &chain.parent_envelope(&[
+                    scopes[0].clone(),
+                    scopes[1].clone(),
+                    StoragePath::new("/other/").unwrap(),
+                ]),
+            ),
+        ] {
+            ParentApproval::decode(&approval).unwrap_err();
+        }
+
+        // The inner grant has to be a parent, signed by the user.
+        let mut wrong_inner = chain.parent_envelope(&scopes);
+        wrong_inner.parent = sign_jws(&chain.user, GRANT_JWS_TYP, &chain.parent);
+        let approval = sign_jws(&chain.user, PARENT_APPROVAL_JWS_TYP, &wrong_inner);
+        ParentApproval::decode(&approval).unwrap_err();
+    }
+
+    #[test]
+    fn parent_approval_rejects_grants_a_parent_can_never_hold() {
+        let mutations: [fn(&mut GrantClaims); 3] = [
+            |parent| parent.caps = vec![Capability::root()],
+            |parent| parent.exp = parent.iat,
+            |parent| parent.exp = parent.iat + MAX_PARENT_GRANT_LIFETIME_SECS + 1,
+        ];
+        for mutate in mutations {
+            let mut chain = chain();
+            mutate(&mut chain.parent);
+            let approval = ParentApprovalEnvelope::sign(&chain.user, &chain.parent, &[1; 32]);
+            ParentApproval::decode(&approval).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn formats_never_stand_in_for_each_other() {
+        let chain = chain();
+        let child = chain.child_approval();
+        GrantApproval::decode_text(&child, GrantApprovalFormat::SignedApprovalV1).unwrap_err();
+        ParentApproval::decode(&child).unwrap_err();
+
+        let parent = ParentApprovalEnvelope::sign(&chain.user, &chain.parent, &[1; 32]);
+        GrantApproval::decode_text(&parent, GrantApprovalFormat::SignedApprovalV1).unwrap_err();
+
+        let direct = GrantApprovalEnvelope::sign(&chain.user, &chain.child.grant);
+        ParentApproval::decode(&direct).unwrap_err();
+
+        ChildApproval::decode(&child).unwrap();
+        ChildApproval::decode(&parent).unwrap_err();
+        ChildApproval::decode(&direct).unwrap_err();
+    }
+
+    #[test]
+    fn child_approval_verifies_the_chain_and_keeps_only_the_childs_keys() {
+        let chain = chain();
+        let approval = ChildApproval::decode(&chain.child_approval()).unwrap();
+        assert_eq!(approval.parent_claims, chain.parent);
+        assert_eq!(approval.child_claims, chain.child);
+        assert_eq!(approval.state, "state");
+        assert_eq!(approval.recipient, "recipient");
+        let scope = StoragePath::new("/priv/chat/").unwrap();
+        assert!(approval.encryption_keys.scopes().eq([&scope]));
+
+        // The child's key is the one the user's identity derives for that scope.
+        let file = StoragePath::new("/priv/chat/message").unwrap();
+        let direct = chain.keys(std::slice::from_ref(&scope));
+        assert_eq!(
+            *approval.encryption_keys.derive_for_path(&file).unwrap(),
+            *direct.derive_for_path(&file).unwrap()
+        );
+        assert!(!format!("{approval:?}").contains(approval.signed_approval.as_str()));
+    }
+
+    #[test]
+    fn child_approval_rejects_chains_the_homeserver_would_reject() {
+        let mutations: [fn(&mut Chain); 7] = [
+            |chain| chain.child.grant.iss = Keypair::random().public_key(),
+            |chain| chain.child.parent_jti = GrantId::generate(),
+            |chain| chain.child.grant.iat = chain.parent.iat - 1,
+            |chain| chain.child.grant.exp = chain.parent.exp + 1,
+            |chain| chain.child.grant.exp = chain.child.grant.iat,
+            |chain| chain.child.grant.caps = vec![Capability::root()],
+            |chain| chain.child.grant.caps = vec!["/pub/:rwe".parse().unwrap()],
+        ];
+        for (index, mutate) in mutations.into_iter().enumerate() {
+            let mut chain = chain();
+            chain.parent.caps = vec![
+                "/pub/chat/:rw".parse().unwrap(),
+                "/priv/:rwe".parse().unwrap(),
+            ];
+            mutate(&mut chain);
+            assert!(
+                ChildApproval::decode(&chain.child_approval()).is_err(),
+                "mutation {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_approval_rejects_wrong_signers_types_and_key_scopes() {
+        let chain = chain();
+        let scopes: Vec<_> = key_scopes(&chain.child.grant.caps).cloned().collect();
+        let mut wrong_child_signer = chain.child_envelope(&scopes);
+        wrong_child_signer.child = sign_jws(&chain.user, CHILD_GRANT_JWS_TYP, &chain.child);
+        let mut wrong_child_type = chain.child_envelope(&scopes);
+        wrong_child_type.child = sign_jws(&chain.parent_key, GRANT_JWS_TYP, &chain.child);
+        let mut wrong_parent_signer = chain.child_envelope(&scopes);
+        wrong_parent_signer.parent =
+            sign_jws(&chain.parent_key, PARENT_GRANT_JWS_TYP, &chain.parent);
+        let mut direct_parent = chain.child_envelope(&scopes);
+        direct_parent.parent = sign_jws(&chain.user, GRANT_JWS_TYP, &chain.parent);
+        let wider = [
+            scopes.clone(),
+            vec![StoragePath::new("/priv/shop/").unwrap()],
+        ]
+        .concat();
+        let ancestor = vec![StoragePath::new("/priv/").unwrap()];
+
+        for approval in [
+            sign_jws(
+                &chain.user,
+                CHILD_APPROVAL_JWS_TYP,
+                &chain.child_envelope(&scopes),
+            ),
+            sign_jws(
+                &chain.parent_key,
+                PARENT_APPROVAL_JWS_TYP,
+                &chain.child_envelope(&scopes),
+            ),
+            sign_jws(
+                &chain.parent_key,
+                APPROVAL_JWS_TYP,
+                &chain.child_envelope(&scopes),
+            ),
+            sign_jws(
+                &chain.parent_key,
+                CHILD_APPROVAL_JWS_TYP,
+                &wrong_child_signer,
+            ),
+            sign_jws(&chain.parent_key, CHILD_APPROVAL_JWS_TYP, &wrong_child_type),
+            sign_jws(
+                &chain.parent_key,
+                CHILD_APPROVAL_JWS_TYP,
+                &wrong_parent_signer,
+            ),
+            sign_jws(&chain.parent_key, CHILD_APPROVAL_JWS_TYP, &direct_parent),
+            // Missing, extra and ancestor keys.
+            sign_jws(
+                &chain.parent_key,
+                CHILD_APPROVAL_JWS_TYP,
+                &chain.child_envelope(&[]),
+            ),
+            sign_jws(
+                &chain.parent_key,
+                CHILD_APPROVAL_JWS_TYP,
+                &chain.child_envelope(&wider),
+            ),
+            sign_jws(
+                &chain.parent_key,
+                CHILD_APPROVAL_JWS_TYP,
+                &chain.child_envelope(&ancestor),
+            ),
+        ] {
+            ChildApproval::decode(&approval).unwrap_err();
+        }
+
+        // Tampering after signing breaks the outer signature.
+        let valid = chain.child_approval();
+        let parts: Vec<_> = valid.split('.').collect();
+        let mut payload: serde_json::Value =
+            pubky_common::auth::jws::decode_jws_payload(&valid).unwrap();
+        payload["state"] = serde_json::json!("other");
+        let tampered = format!(
+            "{}.{}.{}",
+            parts[0],
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap()),
+            parts[2]
+        );
+        let error = ChildApproval::decode(&tampered).unwrap_err().to_string();
+        assert!(error.contains("signature"), "{error}");
+    }
+
+    #[test]
+    fn child_approval_errors_hold_no_payload() {
+        let chain = chain();
+        let scopes: Vec<_> = key_scopes(&chain.child.grant.caps).cloned().collect();
+        let mut payload = serde_json::to_value(chain.child_envelope(&scopes)).unwrap();
+        payload["encryption_keys"]["keys"][0]["secret"] = serde_json::json!("sensitive-value");
+        let approval = sign_jws(&chain.parent_key, CHILD_APPROVAL_JWS_TYP, &payload);
+        let error = ChildApproval::decode(&approval).unwrap_err().to_string();
+        assert!(!error.contains("sensitive-value"), "{error}");
+    }
+
+    #[test]
+    fn only_direct_grants_pass_the_direct_restore_check() {
+        let chain = chain();
+        require_direct_grant(&sign_jws(&chain.user, GRANT_JWS_TYP, &chain.child.grant)).unwrap();
+        for grant in [
+            sign_jws(&chain.parent_key, CHILD_GRANT_JWS_TYP, &chain.child),
+            chain.parent_jws(),
+            "not-a-jws".into(),
+        ] {
+            require_direct_grant(&grant).unwrap_err();
+        }
     }
 }

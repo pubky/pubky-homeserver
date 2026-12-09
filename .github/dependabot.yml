@@ -14,10 +14,79 @@ updates:
     # Cover both direct and transitive deps
     allow:
       - dependency-type: "all"
+    ignore:
+      # sqlx 0.9 requires rustc 1.94 (workspace MSRV is 1.91) and rejects
+      # dynamic query strings unless wrapped in `AssertSqlSafe`, which needs a
+      # port of the persistence layer. Lift once MSRV and code are upgraded.
+      - dependency-name: "sqlx"
+        versions: [">= 0.9"]
+      - dependency-name: "sea-query-sqlx"
+        versions: [">= 0.9"]
     groups:
-      cargo-dependencies:
+      # Cargo treats 0.x to 0.(x+1) and 0.0.x patch updates as major.
+      cargo-minor-and-patch:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      cargo-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+
+  - package-ecosystem: "npm"
+    directories:
+      - "/pubky-sdk/bindings/js/pkg"
+      - "/examples/javascript"
+      - "/examples/javascript/2-auth-flow"
+      - "/examples/javascript/5-browser-session-persistence"
+    schedule:
+      interval: "weekly"
+      time: "08:00"
+      day: "tuesday"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "deps"
+    allow:
+      - dependency-type: "all"
+    groups:
+      npm-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      npm-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      time: "08:00"
+      day: "tuesday"
+    commit-message:
+      prefix: "deps"
+    cooldown:
+      default-days: 7
+    groups:
+      docker-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      docker-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -30,6 +99,14 @@ updates:
     cooldown:
       default-days: 7
     groups:
-      github-actions:
+      github-actions-minor-and-patch:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      github-actions-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"

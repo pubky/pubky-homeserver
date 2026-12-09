@@ -1,3 +1,4 @@
+pub mod account;
 pub mod auth_flow;
 pub(crate) mod browser_grant_key_store;
 mod browser_session;
@@ -9,7 +10,9 @@ pub mod grant_auth_flow;
 pub mod grant_manager;
 pub mod grant_session;
 mod in_flight;
+pub mod parent_grant;
 pub mod pkdns;
+pub mod redirect_auth_flow;
 pub mod session;
 pub mod session_store;
 pub mod signer;

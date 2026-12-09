@@ -16,15 +16,15 @@ use tower::{Layer, Service};
 use crate::shared::quota::PathLimit;
 use crate::shared::HttpError;
 
-use super::limiter_pool::LimitTuple;
+use super::limiter_pool::{limit_match_path, LimitKeyExtractionError, LimitTuple};
 
 /// A Tower Layer for request-count rate limiting.
 ///
 /// Matches requests by path and method against configured limits and
 /// returns 429 TOO MANY REQUESTS when a limit is exceeded.
 ///
-/// Returns 400 BAD REQUEST if the rate-limit key (IP or request tenant)
-/// cannot be extracted.
+/// Returns 400 BAD REQUEST if a required request tenant is missing, or 500
+/// INTERNAL SERVER ERROR if the verified client address is missing.
 #[derive(Debug, Clone)]
 pub struct RequestRateLimitLayer {
     limits: Vec<LimitTuple>,
@@ -70,7 +70,7 @@ pub struct RequestRateLimitMiddleware<S> {
 
 impl<S> Service<Request<Body>> for RequestRateLimitMiddleware<S>
 where
-    S: Service<Request<Body>, Response = Response, Error = Infallible> + Send + 'static + Clone,
+    S: Service<Request<Body>, Response = Response, Error = Infallible> + Send + 'static,
     S::Future: Send + 'static,
 {
     type Response = S::Response;
@@ -82,42 +82,47 @@ where
     }
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
-        let mut inner = self.inner.clone();
-
-        if !self.limits.iter().any(|l| l.is_match(&req)) {
-            return Box::pin(async move { inner.call(req).await });
+        if let Err(response) = check_request_count_limits(&self.limits, &req) {
+            return Box::pin(async move { Ok(response) });
         }
 
-        let limits = self.limits.clone();
-
-        Box::pin(async move {
-            if let Err(resp) = check_request_count_limits(&limits, &req) {
-                return Ok(resp);
-            }
-            inner.call(req).await
-        })
+        // Call the same service instance that poll_ready checked.
+        Box::pin(self.inner.call(req))
     }
 }
 
 /// Check request-count path limits. Returns an error response if any limit is exceeded.
 #[allow(clippy::result_large_err)]
 fn check_request_count_limits(limits: &[LimitTuple], req: &Request<Body>) -> Result<(), Response> {
+    let path = limit_match_path(req);
     for limit in limits {
-        if !limit.is_match(req) {
+        if !limit.is_match(req.method(), &path) {
             continue;
         }
         let key = match limit.extract_key(req) {
             Ok(key) => key,
-            Err(e) => {
+            Err(LimitKeyExtractionError::MissingClientAddress(error)) => {
+                tracing::error!(
+                    %error,
+                    path = %limit.limit.path.0,
+                    method = %limit.limit.method.0,
+                    "Missing client address for rate limiting"
+                );
+                return Err(HttpError::new_with_message(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Missing client address for rate limiting",
+                )
+                .into_response());
+            }
+            Err(LimitKeyExtractionError::MissingRequestTenant) => {
                 tracing::warn!(
-                    "{} {} Failed to extract key for rate limiting: {}",
-                    limit.limit.path.0,
-                    limit.limit.method.0,
-                    e
+                    path = %limit.limit.path.0,
+                    method = %limit.limit.method.0,
+                    "Missing request tenant for rate limiting"
                 );
                 return Err(HttpError::new_with_message(
                     StatusCode::BAD_REQUEST,
-                    "Failed to extract key for rate limiting",
+                    "Failed to extract user for rate limiting",
                 )
                 .into_response());
             }
@@ -149,6 +154,7 @@ mod tests {
         time::Duration,
     };
 
+    use axum::extract::{ConnectInfo, Path};
     use axum::http::{header::RETRY_AFTER, Method};
     use axum::response::IntoResponse;
     use axum::{
@@ -159,14 +165,37 @@ mod tests {
     use axum_server::Server;
     use pubky_common::crypto::{Keypair, PublicKey};
     use reqwest::{Client, Response};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::task::JoinHandle;
+    use tower::ServiceExt;
     use tower_cookies::CookieManagerLayer;
 
+    use crate::client_server::client_identity::{
+        with_http_header_identity, ClientIdentityAcceptor,
+    };
     use crate::client_server::middleware::request_tenant::RequestTenant;
-    use crate::shared::quota::{GlobPattern, HttpMethod, LimitKeyType};
+    use crate::client_server::routes::tenants::LEGACY_STORAGE_ROUTE;
+    use crate::shared::quota::{GlobPattern, HttpMethod, LimitKey, LimitKeyType};
+    use crate::shared::webdav::WebDavPathAxum;
     use crate::shared::HttpResult;
+    use crate::ClientIdentityToml;
+
+    use crate::shared::test_service::ReadinessRequiredService;
 
     use super::*;
+
+    #[tokio::test]
+    async fn calls_the_service_instance_that_was_polled_ready() {
+        let mut service = RequestRateLimitLayer::from_path_limits(vec![])
+            .unwrap()
+            .layer(ReadinessRequiredService::default());
+
+        for _ in 0..2 {
+            let request = Request::new(Body::empty());
+            let response = service.ready().await.unwrap().call(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
 
     async fn upload_handler() -> HttpResult<impl IntoResponse> {
         Ok((StatusCode::CREATED, ()))
@@ -176,11 +205,24 @@ mod tests {
         Ok((StatusCode::OK, ()))
     }
 
+    /// Returns the storage path a legacy storage handler would access.
+    async fn legacy_storage_handler(Path(path): Path<WebDavPathAxum>) -> String {
+        path.to_string()
+    }
+
     async fn start_server(config: Vec<PathLimit>) -> SocketAddr {
+        start_server_with_identity(config, ClientIdentityToml::Direct {}).await
+    }
+
+    async fn start_server_with_identity(
+        config: Vec<PathLimit>,
+        identity: ClientIdentityToml,
+    ) -> SocketAddr {
         let app = Router::new()
             .route("/upload", post(upload_handler))
             .route("/download", get(download_handler))
             .route("/storage/{user_z32}/{*path}", get(download_handler))
+            .route(LEGACY_STORAGE_ROUTE, get(legacy_storage_handler))
             .layer(
                 RequestRateLimitLayer::from_path_limits(config)
                     .expect("valid test request-count rate limit"),
@@ -188,6 +230,13 @@ mod tests {
             .layer(CookieManagerLayer::new())
             .layer(middleware::from_fn(RequestTenant::resolve));
 
+        let acceptor = ClientIdentityAcceptor::from_config(&identity).unwrap();
+        let app = match &identity {
+            ClientIdentityToml::HttpHeader { header, .. } => {
+                with_http_header_identity(app, header).unwrap()
+            }
+            ClientIdentityToml::Direct {} | ClientIdentityToml::ProxyProtocol { .. } => app,
+        };
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             0,
@@ -199,12 +248,227 @@ mod tests {
 
         tokio::spawn(async move {
             server
-                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .acceptor(acceptor)
+                .serve(app.into_make_service())
                 .await
                 .unwrap();
         });
 
         socket
+    }
+
+    fn ip_limit() -> PathLimit {
+        PathLimit {
+            path: GlobPattern::new("/upload"),
+            method: HttpMethod(Method::POST),
+            quota: "1r/m".parse().unwrap(),
+            key: LimitKeyType::Ip,
+            burst: None,
+            whitelist: Vec::new(),
+        }
+    }
+
+    fn header_config(trusted_peer: &str) -> ClientIdentityToml {
+        ClientIdentityToml::HttpHeader {
+            header: "X-Real-IP".into(),
+            trusted_proxies: vec![trusted_peer.parse().unwrap()],
+        }
+    }
+
+    #[tokio::test]
+    async fn http_header_resolves_each_request_on_the_same_connection() {
+        let socket =
+            start_server_with_identity(vec![ip_limit()], header_config("127.0.0.1/32")).await;
+        let mut stream = tokio::net::TcpStream::connect(socket).await.unwrap();
+        // Pipeline requests on one TCP connection, including a mapped IPv4 alias.
+        let mut requests = String::new();
+        for ip in ["198.51.100.1", "::ffff:198.51.100.1", "2001:db8::1"] {
+            requests.push_str(&format!(
+                "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nX-Real-IP: {ip}\r\n\r\n"
+            ));
+        }
+        requests.push_str("POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nX-Real-IP: 2001:db8::1\r\nConnection: close\r\n\r\n");
+        stream.write_all(requests.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let statuses: Vec<_> = response
+            .split("HTTP/1.1 ")
+            .skip(1)
+            .map(|line| {
+                line.split_whitespace()
+                    .next()
+                    .expect("response status code")
+            })
+            .collect();
+        assert_eq!(statuses, ["201", "429", "201", "429"], "{response}");
+    }
+
+    #[tokio::test]
+    async fn http_header_rejects_untrusted_connection_before_http() {
+        let socket = start_server_with_identity(vec![], header_config("192.0.2.0/24")).await;
+        let mut stream = tokio::net::TcpStream::connect(socket).await.unwrap();
+        // Send no HTTP bytes: the peer alone must be enough to reject it.
+        let mut byte = [0];
+        let result = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+            .await
+            .expect("untrusted connection must close without waiting for HTTP");
+        match result {
+            Ok(length) => assert_eq!(length, 0),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_header_rejects_invalid_values() {
+        for (peer, headers, expected) in [
+            ("127.0.0.1/32", vec![], StatusCode::BAD_REQUEST),
+            ("127.0.0.1/32", vec![""], StatusCode::BAD_REQUEST),
+            ("127.0.0.1/32", vec!["garbage"], StatusCode::BAD_REQUEST),
+            (
+                "127.0.0.1/32",
+                vec!["198.51.100.1:80"],
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "127.0.0.1/32",
+                vec!["198.51.100.1, 198.51.100.2"],
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "127.0.0.1/32",
+                vec!["198.51.100.1", "198.51.100.1"],
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let socket = start_server_with_identity(vec![], header_config(peer)).await;
+            let mut request = Client::new()
+                .post(format!("http://{socket}/upload"))
+                .header("x-forwarded-for", "198.51.100.1");
+            for value in headers {
+                request = request.header("x-real-ip", value);
+            }
+            assert_eq!(request.send().await.unwrap().status(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_connect_info_does_not_satisfy_ip_limit() {
+        let limit = LimitTuple::new(ip_limit()).unwrap();
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+
+        let response = check_request_count_limits(&[limit], &request).unwrap_err();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn missing_request_tenant_remains_bad_request() {
+        let mut path_limit = ip_limit();
+        path_limit.key = LimitKeyType::User;
+        let limit = LimitTuple::new(path_limit).unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = check_request_count_limits(&[limit], &request).unwrap_err();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    async fn proxy_request(socket: SocketAddr, source_ip: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(socket).await.unwrap();
+        let request = format!(
+            "PROXY TCP4 {source_ip} 127.0.0.1 12345 80\r\nPOST /upload HTTP/1.0\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn direct_client_cannot_change_rate_limit_key_with_forwarding_headers() {
+        let socket = start_server(vec![ip_limit()]).await;
+        let client = Client::new();
+        let url = format!("http://{socket}/upload");
+
+        for (header_ip, expected_status) in [
+            ("198.51.100.1", StatusCode::CREATED),
+            ("198.51.100.2", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let response = client
+                .post(&url)
+                .header("x-forwarded-for", header_ip)
+                .header("x-real-ip", header_ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_protocol_uses_claimed_client_ip_for_rate_limits() {
+        let mode = ClientIdentityToml::ProxyProtocol {
+            trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+        };
+        let socket = start_server_with_identity(vec![ip_limit()], mode).await;
+
+        let first = proxy_request(socket, "198.51.100.1").await;
+        let second = proxy_request(socket, "198.51.100.1").await;
+        let third = proxy_request(socket, "198.51.100.2").await;
+
+        assert!(first.starts_with("HTTP/1.0 201"), "{first}");
+        assert!(second.starts_with("HTTP/1.0 429"), "{second}");
+        assert!(third.starts_with("HTTP/1.0 201"), "{third}");
+    }
+
+    #[tokio::test]
+    async fn proxy_protocol_rejects_missing_preface_and_untrusted_peer() {
+        for (trusted_peer, preface) in [
+            ("127.0.0.1/32", ""), // Trusted peer, but no PROXY preface.
+            (
+                "192.0.2.0/24",
+                "PROXY TCP4 198.51.100.1 127.0.0.1 12345 80\r\n",
+            ),
+        ] {
+            let config = ClientIdentityToml::ProxyProtocol {
+                trusted_proxies: vec![trusted_peer.parse().unwrap()],
+            };
+            let socket = start_server_with_identity(vec![ip_limit()], config).await;
+            let mut stream = tokio::net::TcpStream::connect(socket).await.unwrap();
+            let request = format!("{preface}POST /upload HTTP/1.0\r\nHost: localhost\r\n\r\n");
+            if let Err(error) = stream.write_all(request.as_bytes()).await {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ));
+            }
+
+            let mut response = Vec::new();
+            match stream.read_to_end(&mut response).await {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                    ) => {}
+                Err(error) => panic!("unexpected read error: {error}"),
+            }
+            assert!(response.is_empty(), "{trusted_peer}: {response:?}");
+        }
     }
 
     #[tokio::test]
@@ -319,6 +583,143 @@ mod tests {
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
+    /// Sends `raw_path` unchanged, so no client can clean up the URL first.
+    /// Returns the status code and body.
+    async fn raw_request(
+        socket: SocketAddr,
+        method: &str,
+        raw_path: &str,
+        owner: &PublicKey,
+    ) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(socket).await.unwrap();
+        let request = format!(
+            "{method} {raw_path} HTTP/1.1\r\nHost: localhost\r\npubky-host: {}\r\nConnection: close\r\n\r\n",
+            owner.z32()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, body.to_string())
+    }
+
+    async fn raw_get(socket: SocketAddr, raw_path: &str, owner: &PublicKey) -> (u16, String) {
+        raw_request(socket, "GET", raw_path, owner).await
+    }
+
+    fn storage_get_limit(path: &str, key: LimitKeyType) -> PathLimit {
+        PathLimit {
+            path: GlobPattern::new(path),
+            method: HttpMethod(Method::GET),
+            quota: "1r/m".parse().unwrap(),
+            key,
+            burst: None,
+            whitelist: Vec::new(),
+        }
+    }
+
+    /// Encoded separators, repeated slashes, and dot segments share the quota
+    /// of the storage path they access, in either order.
+    #[tokio::test]
+    async fn encoded_legacy_paths_share_storage_path_quota() {
+        let socket = start_server(vec![storage_get_limit("/pub/*", LimitKeyType::User)]).await;
+        for alias in [
+            "/%70ub/file",
+            "/pub%2Ffile",
+            "/pub//file",
+            "//pub/file",
+            "/pub/./file",
+            "/pub/dir/../file",
+            "/dir/%2E%2E/pub/file",
+        ] {
+            for (first, second) in [("/pub/file", alias), (alias, "/pub/file")] {
+                // A new owner starts with a full user quota.
+                let owner = Keypair::random().public_key();
+                let response = raw_get(socket, first, &owner).await;
+                assert_eq!(response, (200, "/pub/file".into()), "{first}");
+                let status = raw_get(socket, second, &owner).await.0;
+                assert_eq!(status, 429, "{second} after {first}");
+            }
+        }
+    }
+
+    /// Paths are decoded once: a literal `%70` names a different file than `p`.
+    #[tokio::test]
+    async fn double_encoded_legacy_paths_decode_once() {
+        let socket = start_server(vec![storage_get_limit("/pub/p.txt", LimitKeyType::User)]).await;
+        let owner = Keypair::random().public_key();
+
+        let response = raw_get(socket, "/pub/%70.txt", &owner).await;
+        assert_eq!(response, (200, "/pub/p.txt".into()));
+        // `%2570` names the literal file `%70.txt`, which the rule does not cover.
+        let response = raw_get(socket, "/pub/%2570.txt", &owner).await;
+        assert_eq!(response, (200, "/pub/%70.txt".into()));
+        assert_eq!(raw_get(socket, "/pub/p.txt", &owner).await.0, 429);
+    }
+
+    /// Paths that fail to decode or normalize keep raw-path limiting, and the
+    /// handler's extractor rejects them before any storage access.
+    #[tokio::test]
+    async fn invalid_legacy_paths_keep_raw_limits_and_are_rejected() {
+        let socket = start_server(vec![storage_get_limit("/pub/*", LimitKeyType::User)]).await;
+        for invalid in [
+            "/pub/%FF",                 // Invalid UTF-8.
+            "/pub/%2E%2E%2F%2E%2E%2Fx", // Traversal above the root.
+            "/pub/a%5Cb",               // Backslash.
+            "/pub/a%0Ab",               // Control character.
+            "/pub/a%20",                // Trailing whitespace.
+        ] {
+            let owner = Keypair::random().public_key();
+            assert_eq!(raw_get(socket, invalid, &owner).await.0, 400, "{invalid}");
+            // The raw path matches `/pub/*`, so the rejected request used the quota.
+            assert_eq!(raw_get(socket, invalid, &owner).await.0, 429, "{invalid}");
+        }
+    }
+
+    /// Legacy and `/storage/{owner}/...` requests for one file share a quota.
+    #[tokio::test]
+    async fn legacy_and_storage_routes_share_limits() {
+        let socket = start_server(vec![storage_get_limit("/pub/*", LimitKeyType::User)]).await;
+        for storage_first in [false, true] {
+            let owner = Keypair::random().public_key();
+            let mut paths = [
+                "/%70ub/file".to_string(),
+                format!("/storage/{}/pub/file", owner.z32()),
+            ];
+            if storage_first {
+                paths.reverse();
+            }
+            let [first, second] = &paths;
+            assert_eq!(raw_get(socket, first, &owner).await.0, 200, "{first}");
+            let status = raw_get(socket, second, &owner).await.0;
+            assert_eq!(status, 429, "{second} after {first}");
+        }
+    }
+
+    /// Storage path matching keeps per-user keys, method filters, and whitelists.
+    #[tokio::test]
+    async fn encoded_legacy_paths_keep_key_method_and_whitelist_rules() {
+        let whitelisted = Keypair::random().public_key();
+        let mut limit = storage_get_limit("/pub/*", LimitKeyType::User);
+        limit.whitelist = vec![LimitKey::User(whitelisted.clone())];
+        let socket = start_server(vec![limit]).await;
+        let owner = Keypair::random().public_key();
+        let other = Keypair::random().public_key();
+
+        assert_eq!(raw_get(socket, "/%70ub/file", &owner).await.0, 200);
+        assert_eq!(raw_get(socket, "/%70ub/file", &owner).await.0, 429);
+        // A GET rule does not limit HEAD.
+        let status = raw_request(socket, "HEAD", "/%70ub/file", &owner).await.0;
+        assert_eq!(status, 200);
+        // Each user has a separate quota.
+        assert_eq!(raw_get(socket, "/%70ub/file", &other).await.0, 200);
+        // Whitelisted users are never limited.
+        for _ in 0..3 {
+            assert_eq!(raw_get(socket, "/%70ub/file", &whitelisted).await.0, 200);
+        }
+    }
+
     /// A `429 Too Many Requests` response must carry a `Retry-After: <seconds>` header whose value
     /// reflects the configured quota (here `1r/m`, so callers should wait ~60 seconds) and is at
     /// least one second.
@@ -389,6 +790,36 @@ mod tests {
 
         let third = client.post(&url).send().await.unwrap();
         assert_eq!(third.status(), StatusCode::CREATED);
+    }
+
+    #[test]
+    fn layer_rejects_mismatched_whitelist_keys() {
+        for key in [LimitKeyType::Ip, LimitKeyType::User] {
+            let mut limit = ip_limit();
+            limit.key = key;
+            limit.whitelist = vec![
+                LimitKey::Ip(Ipv4Addr::LOCALHOST.into()),
+                LimitKey::User(Keypair::random().public_key()),
+            ];
+
+            let error = RequestRateLimitLayer::from_path_limits(vec![limit]).unwrap_err();
+
+            assert!(error.contains("Whitelist key type mismatch"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn layer_accepts_matching_whitelist_keys() {
+        for whitelist_key in [
+            LimitKey::Ip(Ipv4Addr::LOCALHOST.into()),
+            LimitKey::User(Keypair::random().public_key()),
+        ] {
+            let mut limit = ip_limit();
+            limit.key = whitelist_key.get_type();
+            limit.whitelist = vec![whitelist_key];
+
+            RequestRateLimitLayer::from_path_limits(vec![limit]).unwrap();
+        }
     }
 
     #[test]

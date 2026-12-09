@@ -4,9 +4,8 @@ use super::super::app_state::AppState;
 use crate::{
     persistence::sql::signup_code::{
         SignupCode, SignupCodeEntity, SignupCodeListQuery, SignupCodeListState,
-        SignupCodeRepository,
     },
-    shared::HttpResult,
+    shared::{quota::UserQuota, timestamp, HttpResult},
 };
 use axum::{
     extract::{Query, State},
@@ -14,7 +13,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::types::chrono::NaiveDateTime;
+use time::PlainDateTime;
 
 #[derive(Deserialize)]
 pub(crate) struct SignupTokensQuery {
@@ -36,14 +35,21 @@ impl SignupTokensQuery {
 #[derive(Serialize)]
 pub(crate) struct SignupTokenItem {
     token: SignupCode,
-    created_at: NaiveDateTime,
-    used_at: Option<NaiveDateTime>,
+    #[serde(serialize_with = "timestamp::serialize_iso8601")]
+    created_at: PlainDateTime,
+    #[serde(serialize_with = "timestamp::serialize_option_iso8601")]
+    used_at: Option<PlainDateTime>,
     used_by: Option<String>,
+    /// Quota overrides stored on the token, in the same shape as the
+    /// `POST /generate_signup_token` body. Fields using the system default are omitted.
+    quota: UserQuota,
 }
 
 impl From<SignupCodeEntity> for SignupTokenItem {
     fn from(code: SignupCodeEntity) -> Self {
         Self {
+            // Evaluated first, before the fields below move out of `code`.
+            quota: code.quota(),
             token: code.id,
             created_at: code.created_at,
             used_at: code.used_at,
@@ -63,9 +69,11 @@ pub async fn list_signup_tokens(
     State(state): State<AppState>,
     Query(params): Query<SignupTokensQuery>,
 ) -> HttpResult<(StatusCode, Json<SignupTokensResponse>)> {
-    let page =
-        SignupCodeRepository::list(params.list_query(), &mut state.context.sql_db.pool().into())
-            .await?;
+    let page = state
+        .context
+        .signup_service
+        .list_tokens(params.list_query())
+        .await?;
     let items = page.items.into_iter().map(SignupTokenItem::from).collect();
 
     Ok((
@@ -85,11 +93,7 @@ mod tests {
 
     use super::*;
     use crate::admin_server::AdminAuthExt;
-    use crate::{
-        persistence::sql::signup_code::{SignupCode, SignupCodeRepository},
-        shared::quota::UserQuota,
-        AppContext,
-    };
+    use crate::{persistence::sql::signup_code::SignupCode, shared::quota::UserQuota, AppContext};
 
     fn create_test_server(context: &Arc<AppContext>) -> TestServer {
         AppState::test_server(context)
@@ -112,7 +116,9 @@ mod tests {
 
         let used_by = Keypair::random().public_key();
         let token_id = SignupCode::new(token.clone()).unwrap();
-        SignupCodeRepository::mark_as_used(&token_id, &used_by, &mut context.sql_db.pool().into())
+        context
+            .signup_service
+            .mark_token_used(&token_id, &used_by)
             .await
             .unwrap();
 
@@ -129,6 +135,58 @@ mod tests {
         assert_eq!(items[0]["token"], token);
         assert_eq!(items[0]["used_by"], used_by.z32());
         assert!(items[0]["used_at"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_list_signup_tokens_returns_quota() {
+        let context = AppContext::test().await;
+        let server = create_test_server(&context);
+
+        // Cover both "unlimited" and explicit values on integer and text columns.
+        let custom_quota = serde_json::json!({
+            "storage_quota_mb": "unlimited",
+            "rate_read": "200mb/m",
+            "rate_write": "100mb/m",
+            "rate_read_burst": 50,
+            "rate_write_burst": 10,
+            "allowed_write_paths": ["/pub/tokens/"]
+        });
+        let custom_token = server
+            .post("/generate_signup_token")
+            .admin_auth()
+            .content_type("application/json")
+            .bytes(serde_json::to_vec(&custom_quota).unwrap().into())
+            .expect_success()
+            .await
+            .text();
+        let default_token = server
+            .get("/generate_signup_token")
+            .admin_auth()
+            .expect_success()
+            .await
+            .text();
+
+        let response = server
+            .get("/signup_tokens")
+            .admin_auth()
+            .expect_success()
+            .await;
+        let body: serde_json::Value = response.json();
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+
+        let custom = items
+            .iter()
+            .find(|item| item["token"] == custom_token)
+            .unwrap();
+        assert_eq!(custom["quota"], custom_quota);
+
+        let default = items
+            .iter()
+            .find(|item| item["token"] == default_token)
+            .unwrap();
+        assert_eq!(default["quota"], serde_json::json!({}));
     }
 
     #[tokio::test]
@@ -154,13 +212,11 @@ mod tests {
 
         let used_by = Keypair::random().public_key();
         let used_token_id = SignupCode::new(used_token.clone()).unwrap();
-        SignupCodeRepository::mark_as_used(
-            &used_token_id,
-            &used_by,
-            &mut context.sql_db.pool().into(),
-        )
-        .await
-        .unwrap();
+        context
+            .signup_service
+            .mark_token_used(&used_token_id, &used_by)
+            .await
+            .unwrap();
 
         let response = server
             .get("/signup_tokens?state=used")
@@ -201,13 +257,11 @@ mod tests {
         let token3 = SignupCode::new("0000-0000-0003".to_string()).unwrap();
 
         for token in [&token1, &token2, &token3] {
-            SignupCodeRepository::create(
-                token,
-                &UserQuota::default(),
-                &mut context.sql_db.pool().into(),
-            )
-            .await
-            .unwrap();
+            context
+                .signup_service
+                .create_token_with_id(token, &UserQuota::default())
+                .await
+                .unwrap();
         }
 
         let response = server

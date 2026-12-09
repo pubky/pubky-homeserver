@@ -29,15 +29,13 @@ pub mod prelude;
 pub use pubky::Pubky;
 // Transport
 #[doc(inline)]
+pub use client::FeatureSupport;
 pub use client::core::{PubkyHttpClient, PubkyHttpClientBuilder};
 // High level actors
 #[doc(inline)]
 pub use actors::AuthFlowKind;
 #[doc(inline)]
 pub use actors::Pkdns;
-#[doc(inline)]
-#[allow(deprecated, reason = "Re-exporting deprecated public API")]
-pub use actors::PubkyCookieAuthFlow;
 #[doc(inline)]
 pub use actors::PubkySession;
 #[doc(inline)]
@@ -47,10 +45,15 @@ pub use actors::SessionInfo;
 #[doc(inline)]
 pub use actors::deep_links;
 #[doc(inline)]
+pub use actors::{
+    ChildGrantApproval, DEFAULT_REDIRECT_FLOW_LIFETIME, DelegatedRedirectAuthFlowState,
+    PubkyRedirectAuthFlow, RedirectAuthFlowBuilder, RedirectAuthFlowState, RedirectCallback,
+};
+#[doc(inline)]
 #[allow(deprecated, reason = "Re-exporting deprecated public API")]
 pub use actors::{
     CookieCredential, CookieSessionView, DelegatedGrantCredentialState, GrantCredential,
-    GrantManager, GrantSessionView,
+    GrantManager, GrantSessionView, ParentGrantCredential,
 };
 #[doc(inline)]
 pub use actors::{DelegatedGrantAuthFlowState, GrantAuthFlowState, PubkyGrantAuthFlow};
@@ -85,6 +88,8 @@ pub use actors::{DEFAULT_HTTP_RELAY_INBOX, EncryptedHttpRelayInboxChannel, HttpR
 pub use actors::{DelegatedSignFn, GrantSigningError, delegated_sign_callback};
 #[doc(inline)]
 pub use pkarr;
+#[doc(hidden)]
+pub use util::parse_retry_after;
 
 // Re-exports
 #[doc(inline)]
@@ -93,10 +98,11 @@ pub use pubky_common::session::CookieSessionRecord;
 #[doc(inline)]
 pub use pubky_common::{
     StoragePath, StoragePathError,
+    account::{AccountInfo, AccountQuota, QuotaLimit, QuotaLimits},
     auth::{
         AuthToken,
         grant::GrantClaims,
-        grant_session_responses::{GrantInfo, GrantSessionInfo, GrantSessionResponse},
+        grant_session_responses::{GrantInfo, GrantKind, GrantSessionInfo, GrantSessionResponse},
         jws::{ClientId, GRANT_JWS_TYP, GrantId, POP_JWS_TYP, PopNonce},
         pop::PopProofClaims,
     },

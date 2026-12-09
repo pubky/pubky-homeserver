@@ -5,6 +5,8 @@
 //! Errors from lower layers (`reqwest`, `pkarr`, `pubky_common`, URL parsing) are
 //! mapped into structured variants so callers can handle them precisely.
 
+use std::time::Duration;
+
 use thiserror::Error;
 
 // --- Client Configuration and Build Errors ---
@@ -34,6 +36,11 @@ pub enum BuildError {
     /// Failed to build the HTTP client (reqwest configuration).
     #[error("Failed to build the HTTP client: {0}")]
     Http(#[from] reqwest::Error),
+
+    /// The configured request timeout is longer than browser timers accept; see
+    /// [`PubkyHttpClientBuilder::MAX_REQUEST_TIMEOUT`](crate::PubkyHttpClientBuilder::MAX_REQUEST_TIMEOUT).
+    #[error("request_timeout {0:?} exceeds the maximum of {max:?}", max = crate::PubkyHttpClientBuilder::MAX_REQUEST_TIMEOUT)]
+    RequestTimeoutTooLong(Duration),
 }
 
 // --- The Main Operational Error Enum ---
@@ -80,7 +87,8 @@ pub enum Error {
 ///
 /// This deliberately omits request URLs, response bodies, grants, proofs, and
 /// bearer values from both [`std::fmt::Display`] and [`std::fmt::Debug`]. A
-/// request status is retained when the refresh server returned one.
+/// request status is retained when the refresh server returned one, except
+/// for [`Self::Oversized`], which reports the exceeded limit instead.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CredentialRefreshError {
@@ -89,6 +97,13 @@ pub enum CredentialRefreshError {
     Request {
         /// HTTP status returned by the refresh endpoint, when available.
         status: Option<reqwest::StatusCode>,
+    },
+
+    /// The refresh response body exceeded the client's limit.
+    #[error("Grant credential refresh response exceeds the {limit}-byte limit")]
+    Oversized {
+        /// The byte limit, inclusive, that the response exceeded.
+        limit: usize,
     },
 }
 
@@ -150,9 +165,180 @@ pub enum AuthError {
     /// The auth/relay request expired or was canceled before completion.
     #[error("The provided auth request has expired or was cancelled.")]
     RequestExpired,
+
+    /// A parent grant holder declined a redirect sign-in, so no grant was issued.
+    #[error("Redirect sign-in was declined: {}", .0.as_str())]
+    RedirectDeclined(RedirectDenial),
+}
+
+/// Why a parent grant holder declined a redirect sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectDenial {
+    /// The user or the holder refused the request.
+    AccessDenied,
+    /// The user abandoned the request.
+    Cancelled,
+    /// The request exceeds the parent grant, such as keys the user declined to share.
+    InsufficientPermissions,
+}
+
+impl RedirectDenial {
+    /// The code carried in the callback URL.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AccessDenied => "access_denied",
+            Self::Cancelled => "cancelled",
+            Self::InsufficientPermissions => "insufficient_permissions",
+        }
+    }
+}
+
+impl std::str::FromStr for RedirectDenial {
+    type Err = ();
+
+    fn from_str(code: &str) -> std::result::Result<Self, ()> {
+        match code {
+            "access_denied" => Ok(Self::AccessDenied),
+            "cancelled" => Ok(Self::Cancelled),
+            "insufficient_permissions" => Ok(Self::InsufficientPermissions),
+            _ => Err(()),
+        }
+    }
 }
 
 // --- Consolidated Request Error ---
+
+/// A request failure category without URLs, response bodies or credentials.
+///
+/// Categories describe the observed failure, not whether retrying is safe. A
+/// timeout or connection failure does not prove that a write was not committed.
+/// Browser transports may expose less detail and return [`Self::Other`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum RequestErrorKind {
+    /// The server answered with a status outside the 2xx range.
+    Http {
+        /// The received HTTP response status code, always within `100..=999`
+        /// (the range the HTTP status parser accepts; codes above 599 are
+        /// non-standard but possible).
+        status: u16,
+    },
+    /// A transport deadline expired, including during response-body consumption.
+    Timeout,
+    /// The native transport identified a connection failure, including a TLS
+    /// handshake that failed for a reason other than [`Self::TlsVerification`].
+    Connection,
+    /// The server certificate was rejected during the TLS handshake: by the
+    /// `PubkyTLS` verifier for pkarr hosts, or by the X.509 verifier for ICANN hosts.
+    ///
+    /// For a pkarr host, the presented key is not in the HTTPS or SVCB records
+    /// the client holds for that host. A stale cache after a legitimate key
+    /// rotation looks the same as interception, so this alone does not prove
+    /// tampering. Retrying without re-resolving the record is unlikely to help.
+    TlsVerification,
+    /// Sending or receiving an HTTP body failed; the transport does not say why.
+    /// Response reads report their failures as [`Self::Decode`], so in practice
+    /// this covers request-body (upload) failures.
+    Body,
+    /// Response decoding failed, including incomplete HTTP framing. This does
+    /// not establish that the stored application payload is corrupt.
+    Decode,
+    /// The request could not be constructed or its arguments were invalid.
+    InvalidRequest,
+    /// A response body or event exceeded a client-side byte limit. The server
+    /// answered, so this says nothing about the session or the stored data.
+    Oversized,
+    /// No more specific category is available from the transport.
+    Other,
+}
+
+impl RequestErrorKind {
+    /// Classifies a transport error without retaining its potentially sensitive context.
+    ///
+    /// Timeout takes precedence when the transport also identifies a connection
+    /// or body failure. reqwest's kind records where the failure was noticed,
+    /// while the timeout is the underlying cause in the error's source chain; a
+    /// response body that stalls past the deadline would otherwise be reported
+    /// as [`Self::Decode`]. A rejected server certificate is reported as
+    /// [`Self::TlsVerification`] even though reqwest files it as a connection
+    /// failure. Browser errors are not parsed to guess native causes, with one
+    /// exception: a browser response body cut short by the request deadline is
+    /// recognised by reqwest's own abort reason and reported as [`Self::Timeout`].
+    pub fn from_transport(error: &reqwest::Error) -> Self {
+        if error.is_timeout() {
+            return Self::Timeout;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if is_browser_body_timeout(error) {
+            return Self::Timeout;
+        }
+        if let Some(status) = error.status() {
+            return Self::Http {
+                status: status.as_u16(),
+            };
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_certificate_rejection(error) {
+            return Self::TlsVerification;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if error.is_connect() {
+            return Self::Connection;
+        }
+        if error.is_body() {
+            Self::Body
+        } else if error.is_decode() {
+            Self::Decode
+        } else if error.is_builder() {
+            Self::InvalidRequest
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Whether a browser response body read failed because the request deadline expired.
+///
+/// reqwest enforces the deadline by aborting the fetch with a fixed reason. It
+/// turns that reason into a typed timeout only while awaiting the response
+/// headers; a body read that is aborted later surfaces as a decode error whose
+/// source is the formatted reason, so `is_timeout` misses it.
+#[cfg(target_arch = "wasm32")]
+fn is_browser_body_timeout(error: &reqwest::Error) -> bool {
+    /// Debug form of the abort reason in reqwest's `wasm::AbortGuard::timeout`.
+    const TIMEOUT_ABORT_REASON: &str = "JsValue(\"reqwest::errors::TimedOut\")";
+
+    error.is_decode()
+        && std::error::Error::source(error)
+            .is_some_and(|source| source.to_string() == TIMEOUT_ABORT_REASON)
+}
+
+/// Whether the transport error was caused by the server certificate being rejected.
+///
+/// tokio-rustls and hyper-rustls each wrap the handshake error in an `io::Error`,
+/// and `io::Error::source` skips its own payload, so the walk descends through
+/// `io::Error::get_ref` as well as `source` to reach the rustls error.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_certificate_rejection(error: &reqwest::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        if matches!(
+            current.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::InvalidCertificate(_))
+        ) {
+            return true;
+        }
+        cause = match current
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+        {
+            Some(payload) => Some(payload),
+            None => current.source(),
+        };
+    }
+    false
+}
 
 /// Transport and server-side HTTP errors.
 #[derive(Debug, Error)]
@@ -170,6 +356,10 @@ pub enum RequestError {
         /// The client's error-body limit caps raw bytes; decoded text can be up to
         /// three times larger, plus a truncation marker when the body exceeds the limit.
         message: String,
+        /// How long the server asked the client to wait before retrying, from a
+        /// `Retry-After` header, usually on a 429 or 503. `None` when the header
+        /// is missing, uses the HTTP-date form, or isn't a whole number of seconds.
+        retry_after: Option<Duration>,
     },
 
     /// Caller supplied an invalid URL/path/argument for this API.
@@ -185,6 +375,39 @@ pub enum RequestError {
         /// Error message from the JSON deserializer (with context if available).
         message: String,
     },
+
+    /// A response body or event exceeded a client-side byte limit.
+    #[error("{label} exceeds the {limit}-byte limit")]
+    Oversized {
+        /// The byte limit, inclusive, that was exceeded.
+        limit: usize,
+        /// What was being read, for example `Session response`.
+        label: String,
+    },
+}
+
+impl RequestError {
+    /// Returns bounded failure metadata without inferring retry safety.
+    pub fn kind(&self) -> RequestErrorKind {
+        match self {
+            Self::Transport(error) => RequestErrorKind::from_transport(error),
+            Self::Server { status, .. } => RequestErrorKind::Http {
+                status: status.as_u16(),
+            },
+            Self::Validation { .. } => RequestErrorKind::InvalidRequest,
+            Self::DecodeJson { .. } => RequestErrorKind::Decode,
+            Self::Oversized { .. } => RequestErrorKind::Oversized,
+        }
+    }
+
+    /// The wait before retrying that a [`Self::Server`] error carries. The SDK
+    /// never retries on its own; the caller decides whether to wait.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Server { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
 }
 
 /// A specialized `Result` type for `pubky` operations.
@@ -215,3 +438,44 @@ impl_from_for_error!(pubky_common::crypto::DecryptError, Error::Authentication);
 
 // Request Errors
 impl_from_for_error!(reqwest::Error, Error::Request);
+
+#[cfg(test)]
+mod tests {
+    use super::{RequestError, RequestErrorKind};
+
+    #[test]
+    fn request_categories_do_not_contain_diagnostics() {
+        for (error, expected) in [
+            (
+                RequestError::Server {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    message: "private response".into(),
+                    retry_after: None,
+                },
+                RequestErrorKind::Http { status: 503 },
+            ),
+            (
+                RequestError::Validation {
+                    message: "private path".into(),
+                },
+                RequestErrorKind::InvalidRequest,
+            ),
+            (
+                RequestError::DecodeJson {
+                    message: "private payload".into(),
+                },
+                RequestErrorKind::Decode,
+            ),
+            (
+                RequestError::Oversized {
+                    limit: 16,
+                    label: "private label".into(),
+                },
+                RequestErrorKind::Oversized,
+            ),
+        ] {
+            assert_eq!(error.kind(), expected);
+            assert!(!format!("{:?}", error.kind()).contains("private"));
+        }
+    }
+}

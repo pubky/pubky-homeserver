@@ -1,7 +1,11 @@
 [workspace]
 members = [
   "homeservercli",
-  "pubky-*",
+  # List members explicitly so Dependabot can update their dependencies.
+  "pubky-common",
+  "pubky-homeserver",
+  "pubky-sdk",
+  "pubky-testnet",
   "pubky-sdk/bindings/js",
   "e2e",
   "examples/rust",
@@ -20,7 +24,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.16.2"
+version = "0.20.0"
 rust-version = "1.91"
 edition = "2021"
 authors = [
@@ -42,7 +46,7 @@ opt-level = 'z'
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
-axum-server = "0.8"
+axum-server = "0.9"
 base32 = "0.5"
 base64 = "0.23"
 bytes = "1"
@@ -51,26 +55,28 @@ dirs = "7"
 eventsource-stream = "0.2"
 futures-lite = { version = "2", default-features = false }
 futures-util = "0.3"
-hpke = { version = "0.14.1", default-features = false, features = ["alloc", "chacha", "getrandom", "x25519"] }
-http-relay = "0.7"
+hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "x25519"] }
+# Test relays use in-memory storage; keep SQLite persistence and the CLI disabled.
+http-relay = { version = "0.8", default-features = false }
 httpdate = "1"
+ipnet = { version = "2", features = ["serde"] }
 js-sys = "0.3"
 log = "0.4"
 mainline = "8"
-# Separate DHT and relay request timeout setters require Pkarr 8.1 or newer.
-pkarr = { version = "8.1", default-features = false }
-pkarr-relay = { version = "2", default-features = false }
+pkarr = { version = "9", default-features = false }
+pkarr-relay = { version = "3", default-features = false }
 percent-encoding = "2"
-pubky = { path = "pubky-sdk", version = "0.16", default-features = false }
-pubky-common = { path = "pubky-common", version = "0.16" }
-pubky-homeserver = { path = "pubky-homeserver", version = "0.16", default-features = false }
-pubky-testnet = { path = "pubky-testnet", version = "0.16" }
+pubky = { path = "pubky-sdk", version = "0.20", default-features = false }
+pubky-common = { path = "pubky-common", version = "0.20" }
+pubky-homeserver = { path = "pubky-homeserver", version = "0.20", default-features = false }
+pubky-testnet = { path = "pubky-testnet", version = "0.20" }
 pubky_test_utils = { path = "test_utils/pubky_test", version = "0.1" }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+tcp-client-addr = "0.1"
 thiserror = "2"
 toml = "1"
 # pubky-testnet's docker-postgres feature uses tokio::sync::OnceCell::const_new,

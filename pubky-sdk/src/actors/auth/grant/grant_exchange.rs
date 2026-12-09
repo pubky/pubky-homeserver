@@ -16,11 +16,34 @@ use pubky_common::{
 use reqwest::{Method, Response};
 
 use super::{
-    credential::{GrantCredential, sign_pop_for_grant},
+    credential::{GrantChain, GrantCredential, sign_pop_for_grant},
     pop_signer::GrantPopSigner,
 };
 use crate::PubkyHttpClient;
 use crate::errors::{CredentialRefreshError, Error, RequestError, Result};
+use crate::util::read_json_body;
+
+/// Maximum size, inclusive, of a `/auth/grant/session` response body: a
+/// session id, expiry and capabilities, the same shape as a cookie session
+/// record. A client-side bound; the server does not cap the response.
+pub(super) const MAX_GRANT_SESSION_BYTES: usize = 64 * 1024;
+
+/// Decode a refreshed grant session response, redacting every read or decode
+/// failure to its secret-safe refresh category.
+async fn decode_refreshed_grant_session(response: Response) -> Result<GrantSessionResponse> {
+    let status = response.status();
+    read_json_body(response, MAX_GRANT_SESSION_BYTES, "grant session response")
+        .await
+        .map_err(|error| match error {
+            Error::Request(RequestError::Oversized { limit, .. }) => {
+                CredentialRefreshError::Oversized { limit }.into()
+            }
+            _ => CredentialRefreshError::Request {
+                status: Some(status),
+            }
+            .into(),
+        })
+}
 
 /// Establish a grant-backed session by exchanging a user-signed grant for
 /// an opaque bearer at the user's homeserver.
@@ -28,32 +51,63 @@ use crate::errors::{CredentialRefreshError, Error, RequestError, Result};
 /// Used by [`PubkyGrantAuthFlow`](crate::PubkyGrantAuthFlow) once the signer (Ring)
 /// has delivered an encrypted grant via the relay channel.
 ///
+/// A child grant also sends its parent, and its session must describe exactly
+/// that child before the credential is returned.
+///
 /// # Errors
 /// - Propagates HTTP transport / server errors from `POST /auth/grant/session`.
 /// - Returns [`crate::errors::Error::Authentication`] if the response bearer
-///   cannot be decoded.
+///   cannot be decoded, or a child's session doesn't match the child.
 pub(crate) async fn credential_from_grant_exchange(
     client: &PubkyHttpClient,
     grant_jws: String,
     grant_claims: GrantClaims,
     client_signer: GrantPopSigner,
     homeserver_pubkey: PublicKey,
+    chain: GrantChain,
 ) -> Result<GrantCredential> {
     let response = post_grant_session(
         client,
         &grant_jws,
+        chain.parent_jws(),
         &grant_claims,
         &client_signer,
         &homeserver_pubkey,
     )
     .await?;
+    if matches!(chain, GrantChain::Child { .. }) {
+        check_session_matches_grant(&response, &grant_claims, &homeserver_pubkey)?;
+    }
     Ok(GrantCredential::from_response(
         response,
         grant_jws,
         grant_claims,
         client_signer,
         homeserver_pubkey,
+        chain,
     ))
+}
+
+/// Reject a session response that doesn't describe exactly this grant.
+pub(crate) fn check_session_matches_grant(
+    response: &GrantSessionResponse,
+    claims: &GrantClaims,
+    homeserver: &PublicKey,
+) -> Result<()> {
+    let session = &response.session;
+    if &session.homeserver != homeserver
+        || session.pubky != claims.iss
+        || session.grant_id != claims.jti
+        || session.client_id != claims.client_id
+        || session.capabilities != claims.caps
+        || session.grant_expires_at != claims.exp
+    {
+        return Err(crate::errors::AuthError::Validation(
+            "session does not match its grant".into(),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Create a user via `POST /auth/grant/signup` without minting a session.
@@ -91,6 +145,7 @@ pub(crate) async fn signup_account_from_grant(
 async fn post_grant_session(
     client: &PubkyHttpClient,
     grant_jws: &str,
+    parent_jws: Option<&str>,
     grant_claims: &GrantClaims,
     client_signer: &GrantPopSigner,
     homeserver_pk: &PublicKey,
@@ -98,17 +153,14 @@ async fn post_grant_session(
     let resp = post_grant_session_response(
         client,
         grant_jws,
+        parent_jws,
         grant_claims,
         client_signer,
         homeserver_pk,
     )
     .await?;
     let resp = client.check_http_status(resp).await?;
-    let response: GrantSessionResponse =
-        resp.json().await.map_err(|e| RequestError::DecodeJson {
-            message: format!("decoding grant session response: {e}"),
-        })?;
-    Ok(response)
+    read_json_body(resp, MAX_GRANT_SESSION_BYTES, "grant session response").await
 }
 
 /// Refresh a grant session while redacting HTTP request diagnostics.
@@ -118,6 +170,7 @@ async fn post_grant_session(
 pub(crate) async fn refresh_grant_session(
     client: &PubkyHttpClient,
     grant_jws: &str,
+    parent_jws: Option<&str>,
     grant_claims: &GrantClaims,
     client_signer: &GrantPopSigner,
     homeserver_pk: &PublicKey,
@@ -125,6 +178,7 @@ pub(crate) async fn refresh_grant_session(
     let response = post_grant_session_response(
         client,
         grant_jws,
+        parent_jws,
         grant_claims,
         client_signer,
         homeserver_pk,
@@ -141,13 +195,19 @@ pub(crate) async fn refresh_grant_session(
         }
         .into());
     }
-    response
-        .json()
-        .await
-        .map_err(|_error| CredentialRefreshError::Request {
-            status: Some(status),
-        })
-        .map_err(Into::into)
+    decode_refreshed_grant_session(response).await
+}
+
+/// The JSON body that proves possession of a grant. A child grant carries its parent.
+pub(crate) fn grant_proof_body(
+    grant_jws: &str,
+    parent_jws: Option<&str>,
+    pop_jws: &str,
+) -> serde_json::Value {
+    match parent_jws {
+        Some(parent) => serde_json::json!({ "parent": parent, "grant": grant_jws, "pop": pop_jws }),
+        None => serde_json::json!({ "grant": grant_jws, "pop": pop_jws }),
+    }
 }
 
 fn redact_refresh_request_error(error: Error) -> Error {
@@ -164,12 +224,13 @@ fn redact_refresh_request_error(error: Error) -> Error {
 async fn post_grant_session_response(
     client: &PubkyHttpClient,
     grant_jws: &str,
+    parent_jws: Option<&str>,
     grant_claims: &GrantClaims,
     client_signer: &GrantPopSigner,
     homeserver_pk: &PublicKey,
 ) -> Result<Response> {
     let pop_jws = sign_pop_for_grant(client_signer, homeserver_pk, &grant_claims.jti).await?;
-    let body = serde_json::json!({ "grant": grant_jws, "pop": pop_jws });
+    let body = grant_proof_body(grant_jws, parent_jws, &pop_jws);
 
     Ok(client
         .cross_request_via_homeserver(
@@ -182,4 +243,54 @@ async fn post_grant_session_response(
         .json(&body)
         .send()
         .await?)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod redaction_tests {
+    use super::*;
+    use crate::util::tests::serve_response;
+
+    #[tokio::test]
+    async fn refreshed_grant_session_failures_stay_redacted() {
+        let body = b"not json";
+        // Undecodable, and truncated mid-body (connection dropped).
+        for (framing, wire, drop_connection) in [
+            (
+                format!("Content-Length: {}\r\n", body.len()),
+                body.as_slice(),
+                false,
+            ),
+            (
+                "Content-Length: 100\r\n".to_string(),
+                b"partial".as_slice(),
+                true,
+            ),
+        ] {
+            let (response, connection) = serve_response(200, &framing, wire).await;
+            if drop_connection {
+                drop(connection);
+            }
+            let error = decode_refreshed_grant_session(response).await.unwrap_err();
+            assert!(matches!(
+                error,
+                Error::CredentialRefresh(CredentialRefreshError::Request {
+                    status: Some(reqwest::StatusCode::OK)
+                })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_refreshed_grant_session_reports_the_limit() {
+        let declared = MAX_GRANT_SESSION_BYTES + 1;
+        let (response, _connection) =
+            serve_response(200, &format!("Content-Length: {declared}\r\n"), b"").await;
+        let error = decode_refreshed_grant_session(response).await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::CredentialRefresh(CredentialRefreshError::Oversized {
+                limit: MAX_GRANT_SESSION_BYTES
+            })
+        ));
+    }
 }

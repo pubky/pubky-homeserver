@@ -1,6 +1,8 @@
 import test from "tape";
+import { restoreLegacyCookie } from "./legacy-cookie.js";
 
 import {
+  AccountInfo,
   AuthFlowKind,
   CookieSession,
   EncryptionKeys,
@@ -31,8 +33,8 @@ const TESTNET_HTTP_RELAY = "http://localhost:15412/inbox";
 
 type Facade = ReturnType<typeof Pubky.testnet>;
 type Signer = ReturnType<Facade["signer"]>;
-type SignupSession = Awaited<ReturnType<Signer["signupCookie"]>>;
-type SessionStorageType = SignupSession["storage"];
+type SigninSession = Awaited<ReturnType<Signer["signin"]>>;
+type SessionStorageType = SigninSession["storage"];
 type PublicStorageType = Facade["publicStorage"];
 
 type _StoragePutText = Assert<
@@ -46,10 +48,10 @@ type _PublicGetText = Assert<
 >;
 
 type _SessionGrant = Assert<
-  IsExact<SignupSession["grant"], GrantSession | undefined>
+  IsExact<SigninSession["grant"], GrantSession | undefined>
 >;
 type _SessionCookie = Assert<
-  IsExact<SignupSession["cookie"], CookieSession | undefined>
+  IsExact<SigninSession["cookie"], CookieSession | undefined>
 >;
 type _GrantSessionInfo = Assert<
   IsExact<ReturnType<GrantSession["sessionInfo"]>, Promise<GrantSessionInfo>>
@@ -89,7 +91,7 @@ test("Session: export/import uses browser cookie", async (t) => {
   const signer = sdk.signer(Keypair.random());
   const signupToken = await createSignupToken();
 
-  const session = await signer.signupCookie(HOMESERVER_PUBLICKEY, signupToken);
+  const session = await restoreLegacyCookie(sdk, signer, HOMESERVER_PUBLICKEY, signupToken);
   const cookie = session.cookie;
   t.ok(cookie, "cookie-backed session exposes cookie view");
   t.equal(session.grant, undefined, "cookie-backed session has no grant view");
@@ -136,7 +138,7 @@ test("Session: cookie exportSecret restores from secret token", async (t) => {
   const signer = sdk.signer(Keypair.random());
   const signupToken = await createSignupToken();
 
-  const session = await signer.signupCookie(HOMESERVER_PUBLICKEY, signupToken);
+  const session = await restoreLegacyCookie(sdk, signer, HOMESERVER_PUBLICKEY, signupToken);
   const cookie = session.cookie;
   t.ok(cookie, "cookie-backed session exposes cookie view");
   if (!cookie) {
@@ -199,6 +201,15 @@ test("Session: grant-only view exposes metadata; GrantManager manages grants", a
   t.ok(info.createdAt > 0, "created timestamp is present");
   t.equal(await grant.grantId(), info.grantId, "grantId() matches sessionInfo()");
 
+  const account = await grant.account();
+  t.ok(account instanceof AccountInfo, "root session reads its account");
+  t.equal(account.pubky.z32(), session.info.publicKey.z32(), "account belongs to the user");
+  t.equal(account.disabled, false, "fresh account is enabled");
+  t.equal(account.usedBytes, 0, "fresh account has used no storage");
+  t.ok(account.createdAt.length > 0, "account has a signup time");
+  t.deepEqual(account.quota.overrides, {}, "fresh account has no quota overrides");
+  t.ok("storageQuotaMb" in account.quota.effective, "effective quota is resolved");
+
   const exported = await grant.exportLocalSecret();
   const restored = await sdk.restoreSession(exported);
   const restoredGrant = restored.grant;
@@ -220,6 +231,9 @@ test("Session: grant-only view exposes metadata; GrantManager manages grants", a
     grants.some((entry) => entry.grantId === info.grantId && entry.clientId === clientId),
     "GrantManager.list includes the active grant",
   );
+  const listed = grants.find((entry) => entry.grantId === info.grantId)!;
+  t.equal(listed.kind, "direct", "GrantInfo reports the grant kind");
+  t.equal(listed.parentId, undefined, "direct grants have no parent");
 
   await grantManager.revoke(info.grantId);
   try {
@@ -241,7 +255,7 @@ test("Session: cookie sessions expose cookie-only view", async (t) => {
   const signer = sdk.signer(Keypair.random());
   const signupToken = await createSignupToken();
 
-  const session = await signer.signupCookie(HOMESERVER_PUBLICKEY, signupToken);
+  const session = await restoreLegacyCookie(sdk, signer, HOMESERVER_PUBLICKEY, signupToken);
   const cookie = session.cookie;
   t.ok(cookie, "cookie-backed session exposes cookie view");
   t.equal(session.grant, undefined, "cookie-backed session has no grant view");
@@ -249,6 +263,72 @@ test("Session: cookie sessions expose cookie-only view", async (t) => {
     t.equal(cookie.export(), session.export(), "cookie export() matches session export()");
   }
 
+  t.end();
+});
+
+test("GrantManager handles mixed homeservers and bounds the collected list", async (t) => {
+  const signer = Pubky.testnet().signer(Keypair.random());
+  await signer.signup(HOMESERVER_PUBLICKEY, await createSignupToken());
+  const manager = new GrantManager(await signer.signin("list.test"));
+  const mib = 1024 * 1024;
+  const grant = (grant_id: string) => ({ grant_id, client_id: "app", capabilities: "/:r", issued_at: 1, expires_at: 2 });
+  const queries: string[] = [];
+  let reply = (query: URLSearchParams) => {
+    if (query.has("cursor")) return Response.json([grant("a"), grant("b")]); // legacy full list
+    const limit = query.get("limit")!;
+    const headers = { "Pubky-Page-Limit": limit };
+    if (limit === "64") return new Response(" ".repeat(mib + 1), { headers });
+    return Response.json([grant("a")], { headers: { ...headers, "Pubky-Next-Cursor": "a" } });
+  };
+  const realFetch = globalThis.fetch;
+  t.teardown(() => { globalThis.fetch = realFetch; });
+  globalThis.fetch = async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(request.url);
+    if (url.pathname !== "/auth/grant/sessions") return realFetch(input, init);
+    queries.push(url.searchParams.toString());
+    const response = reply(url.searchParams);
+    Object.defineProperty(response, "url", { value: request.url });
+    return response;
+  };
+
+  t.deepEqual((await manager.list()).map(g => g.grantId), ["a", "b"]);
+  t.deepEqual(queries, ["limit=64", "limit=32", "limit=64&cursor=a"]);
+
+  reply = (query) => {
+    const headers = { "Pubky-Page-Limit": query.get("limit")! };
+    if (query.has("cursor")) {
+      return Response.json([{ ...grant("p"), kind: "parent" }], { headers });
+    }
+    return Response.json([
+      { ...grant("a"), kind: "child", parent_id: "p" },
+      { ...grant("b"), kind: "child", parent_id: "q" },
+    ], { headers: { ...headers, "Pubky-Next-Cursor": "b" } });
+  };
+  t.deepEqual(
+    (await manager.list()).map(g => g.grantId),
+    ["a", "p"],
+    "omit the child whose parent disappeared between pages",
+  );
+
+  for (const paginated of [false, true]) {
+    queries.length = 0;
+    reply = () => {
+      if (!paginated) return new Response(" ".repeat(mib + 1));
+      const id = String(queries.length).padStart(2, "0");
+      const headers = new Headers({ "Pubky-Page-Limit": "64" });
+      if (queries.length < 17) headers.set("Pubky-Next-Cursor", id);
+      return new Response(JSON.stringify([grant(id)]).padEnd(mib), { headers });
+    };
+    try {
+      await manager.list();
+      t.fail("oversized grant list succeeded");
+    } catch (error) {
+      assertPubkyError(t, error);
+      t.deepEqual(error.data, { reason: "Oversized" });
+    }
+    t.equal(queries.length, paginated ? 17 : 1);
+  }
   t.end();
 });
 
@@ -285,6 +365,14 @@ test("Session: non-root grant management calls return homeserver 403", async (t)
     assertPubkyError(t, error, "GrantManager.list throws PubkyError");
     t.equal(error.name, "RequestError", "GrantManager.list maps to RequestError");
     t.equal(getStatusCode(error), 403, "GrantManager.list status code is 403");
+  }
+
+  try {
+    await grant.account();
+    t.fail("path-scoped grant.account should fail");
+  } catch (error) {
+    assertPubkyError(t, error, "grant.account throws PubkyError");
+    t.equal(getStatusCode(error), 403, "grant.account status code is 403");
   }
 
   try {
@@ -369,7 +457,7 @@ test("Auth: basic", async (t) => {
   const signupToken = await createSignupToken();
 
   // 1) Signup -> valid session
-  const session = await signer.signupCookie(HOMESERVER_PUBLICKEY, signupToken);
+  const session = await restoreLegacyCookie(sdk, signer, HOMESERVER_PUBLICKEY, signupToken);
   t.ok(session, "signup returned a session");
   const userPk = session.info.publicKey.z32();
 
@@ -405,7 +493,7 @@ test("Auth: basic", async (t) => {
   t.equal(res401.status, 401, "PUT without session returns 401");
 
   // 5) Sign in again (local key proves identity)
-  const session2 = await signer.signinCookie();
+  const session2 = await signer.signin("session.test");
   t.ok(session2, "signin returned a new session");
 
   // 6) Write succeeds again
@@ -431,12 +519,12 @@ test("Auth: multi-user (cookies)", async (t) => {
   const bobSignup = await createSignupToken();
 
   // 1) Signup Alice
-  const aliceSession = await alice.signupCookie(HOMESERVER_PUBLICKEY, aliceSignup);
+  const aliceSession = await restoreLegacyCookie(sdk, alice, HOMESERVER_PUBLICKEY, aliceSignup);
   t.ok(aliceSession, "alice signed up");
   const alicePk = aliceSession.info.publicKey.z32();
 
   // 2) Signup Bob (cookie jar now holds both sessions)
-  const bobSession = await bob.signupCookie(HOMESERVER_PUBLICKEY, bobSignup);
+  const bobSession = await restoreLegacyCookie(sdk, bob, HOMESERVER_PUBLICKEY, bobSignup);
   t.ok(bobSession, "bob signed up");
   const bobPk = bobSession.info.publicKey.z32();
 
@@ -509,8 +597,8 @@ test("Auth: multi-user host isolation + stale-handle safety", async (t) => {
   const aliceToken = await createSignupToken();
   const bobToken = await createSignupToken();
 
-  const aliceSession = await alice.signupCookie(HOMESERVER_PUBLICKEY, aliceToken);
-  const bobSession = await bob.signupCookie(HOMESERVER_PUBLICKEY, bobToken);
+  const aliceSession = await restoreLegacyCookie(sdk, alice, HOMESERVER_PUBLICKEY, aliceToken);
+  const bobSession = await restoreLegacyCookie(sdk, bob, HOMESERVER_PUBLICKEY, bobToken);
 
   const A = aliceSession.info.publicKey.z32();
   const B = bobSession.info.publicKey.z32();
@@ -577,7 +665,7 @@ test("Auth: multi-user host isolation + stale-handle safety", async (t) => {
   // 5) Stale-handle safety: Create a third user; ensure earlier Session handles still write correctly.
   const carol = sdk.signer(Keypair.random());
   const carolToken = await createSignupToken();
-  const carolSession = await carol.signupCookie(HOMESERVER_PUBLICKEY, carolToken);
+  const carolSession = await restoreLegacyCookie(sdk, carol, HOMESERVER_PUBLICKEY, carolToken);
   const C = carolSession.info.publicKey.z32();
 
   await aliceSession.storage.putText(P, "alice#4");
@@ -619,12 +707,12 @@ test("Auth: signup/signout loops keep cookies and host in sync", async (t) => {
 
   async function signupAndMark(label: string): Promise<{
     signer: ReturnType<Facade["signer"]>;
-    session: SignupSession;
+    session: SigninSession;
     user: string;
   }> {
     const signer = sdk.signer(Keypair.random());
     const token = await createSignupToken();
-    const session = await signer.signupCookie(HOMESERVER_PUBLICKEY, token);
+    const session = await restoreLegacyCookie(sdk, signer, HOMESERVER_PUBLICKEY, token);
     const user = session.info.publicKey.z32();
     await session.storage.putText(P, label);
     return { signer, session, user };
@@ -800,12 +888,12 @@ test("Auth: signout removes persisted session cookies", async (t) => {
     return undefined;
   };
 
-  const sessions: Array<{ session: SignupSession; user: string }> = [];
+  const sessions: Array<{ session: SigninSession; user: string }> = [];
 
   for (let i = 0; i < 3; i += 1) {
     const signer = sdk.signer(Keypair.random());
     const token = await createSignupToken();
-    const session = await signer.signupCookie(HOMESERVER_PUBLICKEY, token);
+    const session = await restoreLegacyCookie(sdk, signer, HOMESERVER_PUBLICKEY, token);
     const user = session.info.publicKey.z32();
 
     sessions.push({ session, user });

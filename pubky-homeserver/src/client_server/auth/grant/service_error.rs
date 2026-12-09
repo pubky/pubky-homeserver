@@ -3,9 +3,11 @@
 //! These errors capture business-logic failure modes without any HTTP coupling.
 //! The HTTP status code mapping lives in [`error_mapping`](super::error_mapping).
 
+use pubky_common::auth::grant::MAX_ACTIVE_CHILDREN_PER_PARENT;
+
 use super::crypto::{grant_verifier, pop_verifier};
 use super::persistence::{grant::GrantStatus, grant_session::SessionIssueError};
-use crate::client_server::auth::SignupServiceError;
+use crate::services::signup_service::SignupServiceError;
 
 /// Domain errors from auth service operations.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +56,14 @@ pub enum AuthServiceError {
     #[error("Grant has expired")]
     GrantExpired,
 
+    /// The user revoked this app under the parent; it needs an explicit reconnect.
+    #[error("App must be reconnected before it can sign in")]
+    AppBlocked,
+
+    /// The parent already has the maximum number of active apps.
+    #[error("The parent grant already has {MAX_ACTIVE_CHILDREN_PER_PARENT} active apps")]
+    TooManyActiveChildren,
+
     /// Signup grant violates sessionless signup policy.
     #[error("Invalid signup grant: {0}")]
     InvalidSignupGrant(String),
@@ -69,6 +79,10 @@ pub enum AuthServiceError {
     /// Grant does not belong to the authenticated user.
     #[error("Grant does not belong to authenticated user")]
     GrantOwnershipMismatch,
+
+    /// A grant with this ID is already stored for another user or with other claims.
+    #[error("Grant ID is already stored for another user or with different claims")]
+    GrantClaimsMismatch,
 
     /// Session lacks root capability.
     #[error("Root capability required")]

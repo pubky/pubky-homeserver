@@ -16,6 +16,7 @@ use axum::{
 };
 use percent_encoding::percent_decode_str;
 use pubky_common::crypto::PublicKey;
+use pubky_common::url_encode_path;
 
 use crate::{
     client_server::{middleware::request_tenant::RequestTenant, AppState},
@@ -30,6 +31,7 @@ use super::tenants::read::{is_not_modified, not_modified_response};
 
 /// First path segments that stay on the client API under a website `Host`.
 const API_SEGMENTS: &[&str] = &[
+    "account",
     "auth",
     "events",
     "events-stream",
@@ -121,7 +123,7 @@ impl Website {
                 .is_some()
         {
             // Relative links in the index resolve against the folder.
-            let mut location = format!("{}/", self.path.url_encode());
+            let mut location = format!("{}/", url_encode_path(self.path.as_str()));
             if let Some(query) = request.uri.query() {
                 location.push('?');
                 location.push_str(query);
@@ -152,12 +154,7 @@ impl Website {
             return Ok(None);
         };
         let entry_path = EntryPath::new(self.owner.clone(), path);
-        match state
-            .context
-            .file_service
-            .get_info(&entry_path, &mut state.context.sql_db.pool().into())
-            .await
-        {
+        match state.context.file_service.get_info(&entry_path).await {
             Ok(entry) => Ok(Some((entry_path, entry))),
             Err(FileIoError::NotFound) => Ok(None),
             Err(error) => Err(error.into()),
@@ -517,7 +514,9 @@ mod tests {
     #[tokio::test]
     #[pubky_test_utils::test]
     async fn api_paths_and_other_hosts_behave_as_before() {
-        let site = Site::start(|_| {}).await;
+        // `/account` has a default IP rate limit, which needs the client address
+        // a real connection carries; `TestServer` requests have none.
+        let site = Site::start(|config| config.drive.rate_limits.clear()).await;
         let key = site.owner.z32();
         site.put("/pub/website/_/index.html", "home").await;
         site.put("/pub/data.txt", "data").await;
@@ -532,6 +531,10 @@ mod tests {
         site.get(&homeserver, "/")
             .await
             .assert_text("Pubky Homeserver");
+        // `/account` is an API route on a site host too, not a site folder.
+        site.get(&key, "/account")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
 
         // The owner comes from `Host` alone, and cookies are neither used nor set.
         let other = Keypair::random().public_key().z32();

@@ -1,10 +1,12 @@
 //! Server error
+use anyhow::Chain;
 use axum::{
     http::{header::RETRY_AFTER, StatusCode},
     response::IntoResponse,
 };
+use tower_http::timeout::TimeoutError;
 
-use crate::persistence::files::FileIoError;
+use crate::{persistence::files::FileIoError, services::events_service::EventStreamError};
 
 pub(crate) type HttpResult<T, E = HttpError> = core::result::Result<T, E>;
 
@@ -93,10 +95,13 @@ impl HttpError {
     }
 
     pub fn too_many_requests(message: impl ToString, retry_after_secs: u64) -> HttpError {
-        Self {
-            retry_after_secs: Some(retry_after_secs),
-            ..Self::new_with_message(StatusCode::TOO_MANY_REQUESTS, message)
-        }
+        Self::new_with_message(StatusCode::TOO_MANY_REQUESTS, message)
+            .with_retry_after(retry_after_secs)
+    }
+
+    pub fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after_secs = Some(seconds);
+        self
     }
 }
 
@@ -152,9 +157,22 @@ impl From<axum::http::Error> for HttpError {
     }
 }
 
+impl From<EventStreamError> for HttpError {
+    fn from(error: EventStreamError) -> Self {
+        match error {
+            EventStreamError::UserNotFound => HttpError::not_found(),
+            EventStreamError::DatabaseError(e) => HttpError::from(e),
+            _ => HttpError::bad_request(error.to_string()),
+        }
+    }
+}
+
 impl From<FileIoError> for HttpError {
     fn from(error: FileIoError) -> Self {
         match error {
+            FileIoError::TooManyUploads => {
+                Self::too_many_requests("Too many concurrent uploads", 1)
+            }
             FileIoError::NotFound => Self::not_found(),
             FileIoError::DiskSpaceQuotaExceeded => Self::insufficient_storage(),
             FileIoError::WritePathForbidden => {
@@ -162,6 +180,12 @@ impl From<FileIoError> for HttpError {
             }
             FileIoError::PathCollision => {
                 Self::new_with_message(StatusCode::CONFLICT, "File/folder path collision")
+            }
+            // The bandwidth limiter can wrap the original body error in another axum error.
+            FileIoError::StreamBroken(error)
+                if Chain::new(&error).any(|e| e.is::<TimeoutError>()) =>
+            {
+                Self::new_with_message(StatusCode::REQUEST_TIMEOUT, "Upload body idle timeout")
             }
             FileIoError::StreamBroken(_) => Self::bad_request("Stream broken"),
             FileIoError::BackendRateLimited(error) => {
@@ -219,5 +243,30 @@ mod tests {
     fn publish_conflict_is_a_409() {
         let response = HttpError::from(FileIoError::PublishConflict).into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    /// Both event stream routes rely on this mapping: a bad query is a 400, an
+    /// unknown `user=` is a 404, and any other database failure is a 500.
+    #[test]
+    fn event_stream_errors_map_to_status() {
+        let cases = [
+            (EventStreamError::UserRequired, StatusCode::BAD_REQUEST),
+            (
+                EventStreamError::from(sqlx::Error::RowNotFound),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                EventStreamError::from(sqlx::Error::PoolClosed),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ];
+        for (error, status) in cases {
+            let message = error.to_string();
+            assert_eq!(
+                HttpError::from(error).into_response().status(),
+                status,
+                "{message}"
+            );
+        }
     }
 }

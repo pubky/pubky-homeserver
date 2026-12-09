@@ -1,19 +1,18 @@
-#![allow(
-    deprecated,
-    reason = "JS bindings preserve deprecated cookie compatibility APIs"
-)]
-
 use tsify::Ts;
 use wasm_bindgen::prelude::*;
 
 use crate::actors::{
-    auth_flow::{AuthFlow, AuthFlowKind},
+    auth_flow::AuthFlowKind,
     browser_grant_key_store::BrowserGrantKeyStore,
-    deep_links::XCallbackParams,
     event_stream::EventStreamBuilder,
     grant_auth_flow::{GrantAuthFlow, GrantAuthFlowOptions},
+    parent_grant::ParentGrantStore,
+    redirect_auth_flow::{self, RedirectAuthFlowOptions, RedirectAuthRequest, RedirectAuthResult},
     session::Session,
-    session_store::BrowserSessionStore,
+    session_store::{
+        BrowserSessionStore,
+        browser::{js_redirect_capture_location, js_redirect_origin, store_error},
+    },
     signer::Signer,
     storage::PublicStorage,
 };
@@ -78,59 +77,6 @@ impl Pubky {
         Pubky(pubky::Pubky::with_client(client.0.clone()))
     }
 
-    /// Start a **pubkyauth** flow.
-    ///
-    /// Provide a **capabilities string** and (optionally) a relay base URL.
-    /// The capabilities string is a comma-separated list of entries:
-    /// `"<scope>:<actions>"`, where:
-    /// - `scope` starts with `/` (e.g. `/pub/example.com/`).
-    /// - `actions` is any combo of `r` and/or `w` (order normalized; `wr` -> `rw`).
-    /// Pass `""` for no scopes (read-only public session).
-    ///
-    /// **Security:** `authorizationUrl` contains the `client_secret` in plaintext.
-    /// If you need resume after refresh/app switch, save it in `sessionStorage`
-    /// (not `localStorage`), then delete it once approval arrives or is abandoned.
-    ///
-    /// @param {string} capabilities Comma-separated caps, e.g. `"/pub/app/:rw,/pub/foo/file:r"`.
-    /// @param {AuthFlowKind} kind The kind of authentication flow to perform.
-    /// Examples:
-    /// - `AuthFlowKind.signin()` - Sign in to an existing account.
-    /// - `AuthFlowKind.signup(homeserverPublicKey, signupToken)` - Sign up for a new account.
-    /// @param {string=} relay Optional HTTP relay base (e.g. `"https://…/inbox/"`).
-    /// @param {XCallbackParams=} xCallback Optional app return destinations.
-    /// @returns {AuthFlow}
-    /// A running auth flow. Show `authorizationUrl` as QR/deeplink,
-    /// then `awaitApproval()` to obtain a `Session`.
-    ///
-    /// @throws {PubkyError}
-    /// - `{ name: "InvalidInput" }` for malformed capabilities or bad relay URL
-    /// - `{ name: "RequestError" }` if the flow cannot be started (network/relay)
-    ///
-    /// @example
-    /// const flow = pubky.startCookieAuthFlow("/pub/my-cool-app/:rw");
-    /// renderQr(flow.authorizationUrl);
-    /// const session = await flow.awaitApproval();
-    ///
-    /// @deprecated Use `startGrantAuthFlow(...)` instead.
-    #[wasm_bindgen(js_name = "startCookieAuthFlow")]
-    pub fn start_cookie_auth_flow(
-        &self,
-        #[wasm_bindgen(unchecked_param_type = "Capabilities")] capabilities: String,
-        kind: AuthFlowKind,
-        relay: Option<String>,
-        x_callback: Option<Ts<XCallbackParams>>,
-    ) -> JsResult<AuthFlow> {
-        let x_callback = x_callback.as_ref().map(deserialize_ts).transpose()?;
-        let flow = AuthFlow::start_with_client(
-            capabilities,
-            kind,
-            relay,
-            x_callback,
-            Some(self.0.client().clone()),
-        )?;
-        Ok(flow)
-    }
-
     /// Start a grant-backed **pubkyauth** flow.
     ///
     /// Grant auth uses a user-signed grant JWS plus Proof-of-Possession and
@@ -141,7 +87,7 @@ impl Pubky {
     /// @param {string} capabilities Comma-separated caps, e.g. `"/pub/app/:rw,/pub/foo/file:r"`.
     /// @param {AuthFlowKind} kind The kind of authentication flow to perform.
     /// @param {GrantAuthFlowOptions} options Options for the grant flow:
-    /// `{ clientId, relay?, xCallback?, approvalFormat? }`.
+    /// `{ clientId, relay?, xCallback?, approvalFormat?, expectedSigner?, parentGrant? }`.
     /// @returns {Promise<GrantAuthFlow>}
     /// A running grant auth flow. Show `authorizationUrl` as QR/deeplink,
     /// then `awaitApproval()` to obtain a grant-backed `Session`.
@@ -160,7 +106,17 @@ impl Pubky {
         options: Ts<GrantAuthFlowOptions>,
     ) -> JsResult<GrantAuthFlow> {
         let options = deserialize_ts(&options)?;
-        if BrowserGrantKeyStore::can_use_delegation().await {
+        // A parent's signing key must stay non-extractable, so it has no fallback.
+        if options.parent_grant == Some(true) {
+            return GrantAuthFlow::start_delegated_with_client(
+                capabilities,
+                kind,
+                options,
+                Some(self.0.client().clone()),
+            )
+            .await;
+        }
+        if let Ok(true) = BrowserGrantKeyStore::can_use_delegation().await {
             let delegated = GrantAuthFlow::start_delegated_with_client(
                 capabilities.clone(),
                 kind.clone(),
@@ -174,50 +130,6 @@ impl Pubky {
         }
 
         GrantAuthFlow::start_with_client(capabilities, kind, options, Some(self.0.client().clone()))
-    }
-
-    /// Resume a previously started **pubkyauth** flow from its saved `authorizationUrl`.
-    ///
-    /// If the user refreshes or navigates away mid-flow, WASM memory is lost and
-    /// the original `AuthFlow` object is gone. You can reconnect to the same relay
-    /// channel by saving the `authorizationUrl` beforehand and calling this method
-    /// after reload.
-    ///
-    /// The relay inbox retains messages for **~5 minutes**. Resume is only
-    /// viable within that window; afterwards start a fresh flow.
-    ///
-    /// **Security:** The URL contains the `client_secret` in plaintext.
-    /// Store it in `sessionStorage` (scoped to the tab), **not** `localStorage`,
-    /// and delete it as soon as the resumed flow completes or is abandoned.
-    /// See `startCookieAuthFlow()` docs for full storage guidance.
-    ///
-    /// @param {string} authorizationUrl The `pubkyauth://…` URL from a previous flow.
-    /// @returns {AuthFlow} A flow reconnected to the original relay channel.
-    /// @throws {PubkyError}
-    /// - `{ name: "AuthenticationError" }` if the URL is invalid or not a signin/signup link
-    /// - `{ name: "RequestError" }` on network/relay failure
-    ///
-    /// @example
-    /// // 1) Before a potential refresh, persist the URL.
-    /// const flow = pubky.startCookieAuthFlow("/pub/my-cool-app/:rw", AuthFlowKind.signin());
-    /// sessionStorage.setItem("pubky-auth-url", flow.authorizationUrl);
-    /// renderQr(flow.authorizationUrl);
-    ///
-    /// // 2) After reload, resume from the saved URL.
-    /// const savedUrl = sessionStorage.getItem("pubky-auth-url");
-    /// if (savedUrl) {
-    ///   try {
-    ///     const resumed = pubky.resumeCookieAuthFlow(savedUrl);
-    ///     const session = await resumed.awaitApproval();
-    ///   } finally {
-    ///     sessionStorage.removeItem("pubky-auth-url");
-    ///   }
-    /// }
-    ///
-    /// @deprecated Use `resumeGrantAuthFlow(...)` instead.
-    #[wasm_bindgen(js_name = "resumeCookieAuthFlow")]
-    pub fn resume_cookie_auth_flow(&self, authorization_url: String) -> JsResult<AuthFlow> {
-        AuthFlow::resume_with_client(authorization_url, Some(self.0.client().clone()))
     }
 
     /// Resume a previously saved pending grant auth flow.
@@ -246,6 +158,63 @@ impl Pubky {
     ) -> JsResult<GrantAuthFlow> {
         GrantAuthFlow::resume_delegated_with_client(saved_state, Some(self.0.client().clone()))
             .await
+    }
+
+    /// Start and save a redirect request using the parent app's authorization URL and the app's callback URL.
+    #[wasm_bindgen(js_name = "startRedirectAuthFlow")]
+    pub async fn start_redirect_auth_flow(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Capabilities")] capabilities: String,
+        options: Ts<RedirectAuthFlowOptions>,
+    ) -> JsResult<RedirectAuthRequest> {
+        let options = deserialize_ts(&options)?;
+        redirect_auth_flow::start(&self.0, &capabilities, options, js_redirect_origin()).await
+    }
+
+    /// Remove the callback fragment immediately, then verify and save the session.
+    /// Call before routing or analytics. A reload resumes an interrupted exchange.
+    #[wasm_bindgen(
+        js_name = "completeRedirectAuthFlow",
+        unchecked_return_type = "Promise<RedirectAuthResult>"
+    )]
+    pub fn complete_redirect_auth_flow(&self) -> js_sys::Promise {
+        // Before the first await, so code that runs next never sees the fragment.
+        let captured = js_redirect_capture_location();
+        let pubky = self.0.clone();
+        wasm_bindgen_futures::future_to_promise(async move {
+            let href = captured.map_err(store_error)?;
+            Ok(redirect_auth_flow::complete(&pubky, &href).await?.into())
+        })
+    }
+
+    /// Read the pending request for this callback, if any.
+    #[wasm_bindgen(js_name = "redirectAuthFlow")]
+    pub async fn redirect_auth_flow(
+        &self,
+        callback_url: String,
+    ) -> JsResult<Option<RedirectAuthRequest>> {
+        redirect_auth_flow::pending(&callback_url).await
+    }
+
+    /// Retry an accepted callback whose exchange or session save failed.
+    #[wasm_bindgen(js_name = "resumeRedirectAuthFlow")]
+    pub async fn resume_redirect_auth_flow(
+        &self,
+        callback_url: String,
+    ) -> JsResult<RedirectAuthResult> {
+        redirect_auth_flow::resume(&self.0, &callback_url).await
+    }
+
+    /// Delete a pending request; revoke its child if an exchange may have happened.
+    #[wasm_bindgen(js_name = "cancelRedirectAuthFlow")]
+    pub async fn cancel_redirect_auth_flow(&self, callback_url: String) -> JsResult<()> {
+        redirect_auth_flow::cancel(&self.0, &callback_url).await
+    }
+
+    /// Browser-backed store for parent grants, used by parent apps such as Pubky Suite.
+    #[wasm_bindgen(js_name = "parentGrantStore", getter)]
+    pub fn parent_grant_store(&self) -> ParentGrantStore {
+        ParentGrantStore(self.0.clone())
     }
 
     /// Create a `Signer` from an existing `Keypair`.
@@ -305,6 +274,33 @@ impl Pubky {
             .map(Into::into))
     }
 
+    /// Check whether a user's homeserver supports parent and child grants.
+    ///
+    /// Check this before asking the user to approve a parent grant. `unsupported`
+    /// means the homeserver needs an upgrade, and `unknown` means the check couldn't
+    /// finish, including when the user has no homeserver record, so offer a retry.
+    /// To tell that case apart, use `getHomeserverOf`. This checks only the
+    /// homeserver: the signer must also support parent-grant links.
+    ///
+    /// @param {PublicKey} userPublicKey The user's public key.
+    /// @returns {Promise<"supported" | "unsupported" | "unknown">}
+    #[wasm_bindgen(
+        js_name = "grantDelegationSupport",
+        unchecked_return_type = "\"supported\" | \"unsupported\" | \"unknown\""
+    )]
+    pub async fn grant_delegation_support(&self, user_public_key: &PublicKey) -> String {
+        match self
+            .0
+            .grant_delegation_support(user_public_key.as_inner())
+            .await
+        {
+            pubky::FeatureSupport::Supported => "supported",
+            pubky::FeatureSupport::Unsupported => "unsupported",
+            pubky::FeatureSupport::Unknown => "unknown",
+        }
+        .to_owned()
+    }
+
     /// Access the underlying HTTP client (advanced).
     ///
     /// @returns {Client}
@@ -329,6 +325,7 @@ impl Pubky {
     ///
     /// @example
     /// const restored = await pubky.restoreSession(localStorage.getItem("pubky-session")!);
+    #[allow(deprecated, reason = "Restore metadata exported by older SDKs")]
     #[wasm_bindgen(js_name = "restoreSession")]
     pub async fn restore_session(&self, exported: String) -> JsResult<Session> {
         let session = if exported.starts_with("pubky-grant-credential-") || exported.contains(':') {

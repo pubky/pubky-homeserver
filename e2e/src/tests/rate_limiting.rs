@@ -1,3 +1,5 @@
+use crate::tests::{exchange_cookie_token, legacy_cookie_session, signup_and_signin};
+use pubky_testnet::pubky_common::{auth::AuthToken, capabilities::Capability};
 use std::time::{Duration, Instant};
 
 use pubky_testnet::pubky::{
@@ -46,16 +48,12 @@ async fn test_limit_signin_get_session() {
 
     // Create a user (signup should not hit the POST /session signin limit)
     let signer = pubky.signer(Keypair::random());
-    signer
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    signer.signup(&server.public_key(), None).await.unwrap();
 
     // First signin should be OK
-    let session = signer.signin_cookie().await.unwrap();
+    let session = legacy_cookie_session(&pubky, &signer).await;
 
-    // First GET /session (validate/fetch) should be OK
-    session.revalidate().await.unwrap();
+    // Restoring the cookie above used the first GET /session.
 
     // Second GET /session should be rate-limited (429)
     let err = session
@@ -65,14 +63,29 @@ async fn test_limit_signin_get_session() {
     assert!(
         matches!(err, Error::Request(RequestError::Server { status, .. }) if status == StatusCode::TOO_MANY_REQUESTS)
     );
+    assert_one_minute_retry_after(&err);
 
     // Second signin should be rate-limited (429)
-    let err = signer
-        .signin_cookie()
-        .await
-        .expect_err("Second signin should be rate limited");
+    let token = AuthToken::sign(signer.keypair(), vec![Capability::root()]);
+    let response = exchange_cookie_token(&pubky, &token).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = response.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry_after));
+}
+
+/// A `1r/m` quota asks for a wait of at least a second and at most the minute.
+fn assert_one_minute_retry_after(err: &Error) {
+    let retry_after = match err {
+        Error::Request(err) => err.retry_after(),
+        _ => None,
+    };
     assert!(
-        matches!(err, Error::Request(RequestError::Server { status, .. }) if status == StatusCode::TOO_MANY_REQUESTS)
+        retry_after.is_some_and(|wait| (1..=60).contains(&wait.as_secs())),
+        "unexpected Retry-After: {retry_after:?}"
     );
 }
 
@@ -110,10 +123,10 @@ async fn test_limit_signin_get_session_whitelist() {
     // --- Whitelisted user ---
     let whitelisted_signer = pubky.signer(whitelisted_keypair);
     whitelisted_signer
-        .signup_cookie(&server.public_key(), None)
+        .signup(&server.public_key(), None)
         .await
         .unwrap();
-    let session_w = whitelisted_signer.signin_cookie().await.unwrap();
+    let session_w = legacy_cookie_session(&pubky, &whitelisted_signer).await;
 
     // First GET /session OK
     session_w.revalidate().await.unwrap();
@@ -122,14 +135,10 @@ async fn test_limit_signin_get_session_whitelist() {
 
     // --- Non-whitelisted user ---
     let other = pubky.signer(Keypair::random());
-    other
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
-    let session_o = other.signin_cookie().await.unwrap();
+    other.signup(&server.public_key(), None).await.unwrap();
+    let session_o = legacy_cookie_session(&pubky, &other).await;
 
-    // First GET /session OK
-    session_o.revalidate().await.unwrap();
+    // Restoring the cookie above used the first GET /session.
     // Second GET /session should be rate-limited (429)
     let err = session_o
         .revalidate()
@@ -194,10 +203,7 @@ async fn test_limit_upload() {
 
     // User + session-bound session
     let signer = pubky.signer(Keypair::random());
-    let session = signer
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session = signup_and_signin(&signer, &server.public_key()).await;
 
     // Upload ~3 KB; at 1 KB/s it should take > 2s total
     let path = "/pub/test.txt";
@@ -240,10 +246,7 @@ async fn test_concurrent_write_read() {
     let mut sessions: Vec<PubkySession> = Vec::with_capacity(user_count);
     for _ in 0..user_count {
         let signer = pubky.signer(Keypair::random());
-        let session = signer
-            .signup_cookie(&server.public_key(), None)
-            .await
-            .unwrap();
+        let session = signup_and_signin(&signer, &server.public_key()).await;
         sessions.push(session);
     }
 
@@ -341,4 +344,83 @@ async fn test_limit_signup_tokens() {
     // Second request should be rate-limited (429)
     let res = client.request(Method::GET, &url).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Percent-encoded legacy paths share the rate limits of the file they read,
+/// and still need authorization for private files.
+#[tokio::test]
+#[pubky_testnet::test]
+async fn encoded_legacy_paths_share_rate_limits() {
+    let mut config = ConfigToml::default_test_config();
+    config.drive.rate_limits = vec![PathLimit {
+        path: GlobPattern::new("/pub/*"),
+        method: HttpMethod(Method::GET),
+        quota: "1r/m".parse().unwrap(),
+        key: LimitKeyType::User,
+        burst: None,
+        whitelist: Vec::new(),
+    }];
+
+    let testnet = EphemeralTestnet::builder()
+        .config(config)
+        .build()
+        .await
+        .unwrap();
+
+    let server = testnet.homeserver_app();
+    let pubky = testnet.sdk().unwrap();
+    let client = pubky.client();
+    let base_url = server.icann_http_url();
+
+    for (first, second) in [
+        ("pub/file.txt", "%70ub/file.txt"),
+        ("%70ub/file.txt", "pub/file.txt"),
+    ] {
+        // A new owner starts with a full user quota.
+        let session =
+            signup_and_signin(&pubky.signer(Keypair::random()), &server.public_key()).await;
+        session
+            .storage()
+            .put("/pub/file.txt", "public file")
+            .await
+            .unwrap();
+        let owner = session.public_key().z32();
+
+        let response = client
+            .request(Method::GET, &format!("{base_url}{first}"))
+            .header("pubky-host", &owner)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{first}");
+        assert_eq!(response.text().await.unwrap(), "public file", "{first}");
+
+        let response = client
+            .request(Method::GET, &format!("{base_url}{second}"))
+            .header("pubky-host", &owner)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{second} after {first}"
+        );
+        assert!(response.headers().contains_key("retry-after"));
+    }
+
+    // An encoded private path is still a private path.
+    let session = signup_and_signin(&pubky.signer(Keypair::random()), &server.public_key()).await;
+    session
+        .storage()
+        .put("/priv/secret.txt", "private file")
+        .await
+        .unwrap();
+    let response = client
+        .request(Method::GET, &format!("{base_url}%70riv/secret.txt"))
+        .header("pubky-host", session.public_key().z32())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

@@ -18,17 +18,21 @@ shared browser session.
   encryption keys, is stored as plaintext. IndexedDB is the trust boundary. Don't
   log or export browser records. See [persistence and offline
   recovery][key-persistence] for what the restore material contains.
-- Authenticated requests hold shared Web Locks until response headers arrive.
-  Refresh takes an exclusive lock and saves its result before releasing it.
-  Requests can run concurrently; a slow request can delay refresh. Response
-  bodies and open event streams do not retain the lock.
+- An authenticated request takes a shared Web Lock only while it reads the
+  bearer, and releases it before sending. Refresh takes an exclusive lock and
+  saves its result before releasing it. Refresh, signout and restore don't wait
+  for requests in flight, including slow uploads and open event streams.
+- If the bearer is replaced while a request is on its way, the homeserver
+  rejects the request with 401 before changing anything, and the SDK sends it
+  once more with the current bearer. A large upload can be sent twice this way.
 - A refresh marker survives a lost response or tab closure. The next operation
   obtains and persists a fresh bearer before sending requests. A replayable
   request rejected with 401 gets at most one recovery attempt. Transport
   failures and other HTTP errors do not replay writes.
 - Browser save and restore require IndexedDB, Web Locks and a secure context.
   `isAvailable()` checks these browser facilities. `sessionStorage` is not required.
-- Signout revokes the grant for every tab. A failed signout remains pending and
+- Signout revokes the grant for every tab. A request the homeserver accepted
+  before signout still completes. A failed signout remains pending and
   blocks requests; retry signout, or restore the saved record to finish revocation.
   Successful signout removes the saved record and its delegated key. Repeated or
   concurrent signout succeeds once the shared record is gone.
@@ -54,6 +58,22 @@ independent sessions: those clients can invalidate each other's bearers.
 Browser applications should use the browser store. Requests made with a manually
 copied bearer or by older SDKs are outside this coordination.
 
+Native session-managed requests and WASM Blob uploads with local grants can
+recover from an unexpected 401. The SDK coordinates refresh across clones of
+the same credential and retries the original replayable HTTP request once with
+the refreshed bearer. It does not
+replay non-cloneable bodies, transport failures, other HTTP errors, or a second
+401. A rejected refresh is returned as `Error::CredentialRefresh`, including
+the HTTP status when available; a revoked grant cannot regain access this way.
+This does not coordinate independent applications or replay an interrupted
+application operation. Callers must reconcile uncertain mutation outcomes
+before retrying their own work.
+
+Rust `PubkySession::revalidate` uses the same bounded recovery before reporting
+a grant as absent. It returns `None` for a confirmed 401/404 from the refresh
+exchange or the final session response; transport, permission and service
+failures remain errors rather than evidence that the session is missing.
+
 ## Upgrading stored browser sessions
 
 Existing grant records remain readable. On first restore, the SDK exchanges the
@@ -73,6 +93,26 @@ The database version stays at 1. `clear` removes sessions and their signing
 keys; `clearAll` also removes unrelated signing keys.
 
 Older SDKs cannot safely share V2 session records.
+
+### Records for child grants
+
+Redirect sessions use `pubky-session-v3`. The credential stores the public chain
+and signing key ID; the separate signed approval contains the encryption keys.
+Child sessions use browser-held keys (`storageMode: delegated`). Older SDKs reject them.
+
+Sign-out deletes the approval and sets `logoutPending`. Restoring retries
+revocation and then rejects. A stale handle cannot save the approval again.
+See [app sign-out](delegated-grants.md#sign-out-of-an-app).
+
+### Database version 2
+
+`pubky-auth` version 2 adds `redirectFlows` and preserves V1/V2 sessions. Deploy
+the SDK to every page of an origin together. Older tabs need a reload; an upgrade
+blocked for 10 seconds reports an error.
+
+`clear()` deletes sessions and pending redirects. `clearAll()` also deletes
+unreferenced signing keys. Neither revokes remote grants; saved parents and their
+keys stay until `parentGrantStore.signOut()`.
 
 ### Add encryption keys to an existing session
 
@@ -100,7 +140,11 @@ Homeservers advertising `grant-proof-logout` accept grant + PoP JSON at
 Signature and fresh PoP checks still apply. Repeating proof logout with a fresh
 nonce is idempotent, including after a lost response.
 
-When proof logout is not advertised, the SDK retains bearer-authenticated logout
-and uses the latest shared bearer. Remote revocation on those older servers
-requires that bearer to remain valid. Upgrade all homeserver nodes to support
-logout after expiry; mixed server versions must not advertise proof logout.
+Direct grants can sign out on older homeservers with their latest valid shared
+bearer. Child grants require proof-based logout. If the SDK cannot confirm
+support, it keeps the signing key so the caller can retry. Upgrade all homeserver
+nodes before advertising proof logout.
+
+Homeservers advertising `grant-delegation` also accept parent/child grant chains
+at `POST /auth/grant/session`. See [parent and child grants](delegated-grants.md)
+for the exchange, replacement and revocation rules.

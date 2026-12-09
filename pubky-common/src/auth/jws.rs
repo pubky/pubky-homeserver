@@ -15,8 +15,18 @@ use crate::crypto::{random_bytes, Keypair};
 /// JWS header `typ` for Grant tokens.
 pub const GRANT_JWS_TYP: &str = "pubky-grant";
 
+/// JWS header `typ` for parent grants, which authorize child grants but
+/// never storage sessions.
+pub const PARENT_GRANT_JWS_TYP: &str = "pubky-parent-grant";
+
+/// JWS header `typ` for child grants signed by their parent's `cnf` key.
+pub const CHILD_GRANT_JWS_TYP: &str = "pubky-child-grant";
+
 /// JWS header `typ` for Proof-of-Possession proofs.
 pub const POP_JWS_TYP: &str = "pubky-pop";
+
+/// JWS header `typ` for the proof that clears an app's reconnection block.
+pub const RECONNECT_JWS_TYP: &str = "pubky-reconnect";
 
 /// Maximum length for a [`RandomId`] generated from 128-bit random bytes as base64url.
 const RANDOM_ID_MAX_LENGTH: usize = 22;
@@ -171,22 +181,23 @@ pub type PopNonce = RandomId;
 
 /// An application identifier, typically a domain string (e.g., `franky.pubky.app`).
 ///
-/// Max 253 characters (DNS domain name limit per RFC 1035).
+/// A non-empty string of at most 253 UTF-8 bytes, excluding NUL.
 /// Serde-transparent: serializes as a plain string in JSON.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ClientId(String);
 
 impl ClientId {
-    /// Create a new [`ClientId`], validating that it is non-empty and at most 253 characters.
+    /// Create a validated application identifier.
     pub fn new(s: &str) -> Result<Self, Error> {
         if s.is_empty() {
             return Err(Error::InvalidFormat("ClientId must not be empty"));
         }
+        if s.contains('\0') {
+            return Err(Error::InvalidFormat("ClientId must not contain NUL"));
+        }
         if s.len() > CLIENT_ID_MAX_LENGTH {
-            return Err(Error::InvalidFormat(
-                "ClientId must be at most 253 characters",
-            ));
+            return Err(Error::InvalidFormat("ClientId must be at most 253 bytes"));
         }
         Ok(Self(s.to_string()))
     }
@@ -319,6 +330,12 @@ mod tests {
     #[test]
     fn client_id_rejects_empty() {
         assert!(ClientId::new("").is_err());
+    }
+
+    #[test]
+    fn client_id_rejects_nul_in_claims() {
+        assert!(ClientId::new("chat\0app").is_err());
+        assert!(serde_json::from_str::<ClientId>(r#""chat\u0000app""#).is_err());
     }
 
     #[test]

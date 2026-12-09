@@ -6,6 +6,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![cfg_attr(any(), deny(clippy::unwrap_used))]
 
+pub mod account;
 pub mod auth;
 pub mod capabilities;
 pub mod constants;
@@ -23,4 +24,4 @@ pub mod timestamp {
 }
 
 pub mod storage_path;
-pub use storage_path::{StoragePath, StoragePathError};
+pub use storage_path::{url_encode_path, StoragePath, StoragePathError};

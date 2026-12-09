@@ -1,4 +1,6 @@
 use super::*;
+use crate::tests::signup_and_signin;
+use tokio::time::{timeout, Duration};
 
 #[tokio::test]
 #[pubky_testnet::test]
@@ -16,10 +18,7 @@ async fn events_stream_validation_errors() {
 
     // Sign up user1, leave user2 not registered
     let signer1 = pubky.signer(keypair1);
-    let session1 = signer1
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let session1 = signup_and_signin(&signer1, &server.public_key()).await;
 
     let pubky1 = signer1.public_key();
     let pubky2 = keypair2.public_key(); // Not registered
@@ -289,4 +288,97 @@ async fn events_stream_validation_errors() {
         stream.next().await.is_some(),
         "Empty path should be treated as no filter"
     );
+}
+
+/// All three event APIs paginate by numeric event ID and reject anything else
+/// with 400. The route parsers' unit tests cover the other malformed shapes
+/// (negative, overflowing); this only checks each endpoint wires the rejection
+/// and the pagination through.
+#[tokio::test]
+#[pubky_testnet::test]
+async fn event_apis_validate_numeric_cursors() {
+    let testnet = build_full_testnet().await;
+    let server = testnet.homeserver_app();
+    let pubky = testnet.sdk().unwrap();
+    let signer = pubky.signer(Keypair::random());
+    let session = signup_and_signin(&signer, &server.public_key()).await;
+    for path in ["/pub/cursor-first.txt", "/pub/cursor-second.txt"] {
+        session.storage().put(path, vec![1]).await.unwrap();
+    }
+
+    let host = server.public_key().z32();
+    let user = signer.public_key().z32();
+    let admin_socket = server.admin_server().unwrap().listen_socket();
+    let admin_password = pubky_testnet::pubky_homeserver::ConfigToml::default_test_config()
+        .admin
+        .admin_password;
+    let client = pubky.client();
+    let event_uris = [
+        format!("pubky://{user}/pub/cursor-first.txt"),
+        format!("pubky://{user}/pub/cursor-second.txt"),
+    ];
+
+    // The testnet starts from an empty database and signup emits no events,
+    // so the first PUT above is event id 1.
+    for (cursor, expected_status, expected_events) in [
+        ("0", StatusCode::OK, &event_uris[..]),
+        ("1", StatusCode::OK, &event_uris[1..]),
+        // A legacy z-base-32 timestamp cursor.
+        ("yyyyyyyyyyyyy", StatusCode::BAD_REQUEST, &[]),
+    ] {
+        let requests = [
+            (
+                "text feed",
+                client.request(
+                    Method::GET,
+                    &format!("https://{host}/events/?cursor={cursor}"),
+                ),
+            ),
+            (
+                "client stream",
+                client.request(
+                    Method::GET,
+                    &format!("https://{host}/events-stream?user={user}:{cursor}"),
+                ),
+            ),
+            (
+                "admin stream",
+                client
+                    .request(
+                        Method::GET,
+                        &format!("http://{admin_socket}/events-stream?cursor={cursor}"),
+                    )
+                    .header("X-Admin-Password", &admin_password),
+            ),
+        ];
+
+        for (endpoint, request) in requests {
+            let (status, body) = timeout(Duration::from_secs(10), async {
+                let response = request.send().await.unwrap();
+                let status = response.status();
+                (status, response.text().await.unwrap())
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{endpoint} timed out for cursor {cursor}"));
+
+            assert_eq!(
+                status, expected_status,
+                "{endpoint}, cursor {cursor}: {body}"
+            );
+            if expected_status == StatusCode::BAD_REQUEST {
+                assert!(body.contains("Invalid cursor"), "{endpoint}: {body}");
+                continue;
+            }
+
+            // Both text and SSE feeds expose each event URI as a separate word.
+            let actual_events: Vec<_> = body
+                .split_whitespace()
+                .filter(|word| word.starts_with("pubky://"))
+                .collect();
+            assert_eq!(
+                actual_events, expected_events,
+                "{endpoint}, cursor {cursor}: {body}"
+            );
+        }
+    }
 }

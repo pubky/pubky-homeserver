@@ -12,8 +12,14 @@ impl From<AuthServiceError> for HttpError {
     fn from(error: AuthServiceError) -> Self {
         match error {
             AuthServiceError::InvalidGrant(ref inner) => match inner {
+                grant_verifier::Error::ParentExpiryAhead(seconds) => {
+                    HttpError::bad_request(error.to_string()).with_retry_after(*seconds)
+                }
                 grant_verifier::Error::InvalidSignature | grant_verifier::Error::Expired => {
                     HttpError::unauthorized_with_message(error.to_string())
+                }
+                grant_verifier::Error::CapabilitiesExceeded => {
+                    HttpError::forbidden_with_message(error.to_string())
                 }
                 _ => HttpError::bad_request(error.to_string()),
             },
@@ -42,6 +48,12 @@ impl From<AuthServiceError> for HttpError {
             AuthServiceError::GrantExpired => {
                 HttpError::unauthorized_with_message("Grant has expired")
             }
+            AuthServiceError::AppBlocked => {
+                HttpError::forbidden_with_message("App must be reconnected before it can sign in")
+            }
+            AuthServiceError::TooManyActiveChildren => {
+                HttpError::forbidden_with_message(error.to_string())
+            }
             AuthServiceError::InvalidSignupGrant(message) => HttpError::bad_request(message),
             AuthServiceError::SessionNotFound => {
                 HttpError::unauthorized_with_message("Session not found")
@@ -52,6 +64,9 @@ impl From<AuthServiceError> for HttpError {
             AuthServiceError::GrantOwnershipMismatch => {
                 HttpError::forbidden_with_message("Grant does not belong to authenticated user")
             }
+            AuthServiceError::GrantClaimsMismatch => HttpError::forbidden_with_message(
+                "Grant ID is already stored for another user or with different claims",
+            ),
             AuthServiceError::RootCapabilityRequired => {
                 HttpError::forbidden_with_message("Root capability required")
             }
@@ -67,6 +82,7 @@ mod tests {
     use super::*;
     use crate::client_server::auth::grant::crypto::pop_verifier;
     use axum::response::IntoResponse;
+    use pubky_common::auth::grant::DelegatedCapsError;
 
     fn assert_status(error: AuthServiceError, expected: StatusCode) {
         let resp = HttpError::from(error).into_response();
@@ -88,9 +104,27 @@ mod tests {
             StatusCode::BAD_REQUEST,
         );
         assert_status(
-            AuthServiceError::InvalidGrant(grant_verifier::Error::InvalidHeaderType),
+            AuthServiceError::InvalidGrant(grant_verifier::Error::InvalidHeaderType("pubky-grant")),
             StatusCode::BAD_REQUEST,
         );
+        assert_status(
+            AuthServiceError::InvalidGrant(grant_verifier::Error::ParentMismatch),
+            StatusCode::BAD_REQUEST,
+        );
+        assert_status(
+            AuthServiceError::InvalidGrant(grant_verifier::Error::CapabilitiesExceeded),
+            StatusCode::FORBIDDEN,
+        );
+        for error in [
+            grant_verifier::Error::InvalidCapabilities(DelegatedCapsError::Empty),
+            grant_verifier::Error::InvalidCapabilities(DelegatedCapsError::TooLong),
+            grant_verifier::Error::InvalidTimestamps,
+        ] {
+            assert_status(
+                AuthServiceError::InvalidGrant(error),
+                StatusCode::BAD_REQUEST,
+            );
+        }
     }
 
     #[test]
@@ -104,11 +138,7 @@ mod tests {
             StatusCode::UNAUTHORIZED,
         );
         assert_status(
-            AuthServiceError::InvalidPopProof(pop_verifier::Error::InvalidFormat),
-            StatusCode::UNAUTHORIZED,
-        );
-        assert_status(
-            AuthServiceError::InvalidPopProof(pop_verifier::Error::InvalidHeaderType),
+            AuthServiceError::InvalidPopProof(pop_verifier::Error::InvalidHeaderType("pubky-pop")),
             StatusCode::UNAUTHORIZED,
         );
     }
@@ -137,6 +167,11 @@ mod tests {
         assert_status(AuthServiceError::NonceReplay, StatusCode::UNAUTHORIZED);
         assert_status(AuthServiceError::GrantRevoked, StatusCode::UNAUTHORIZED);
         assert_status(AuthServiceError::GrantExpired, StatusCode::UNAUTHORIZED);
+        assert_status(AuthServiceError::AppBlocked, StatusCode::FORBIDDEN);
+        assert_status(
+            AuthServiceError::TooManyActiveChildren,
+            StatusCode::FORBIDDEN,
+        );
         assert_status(
             AuthServiceError::InvalidSignupGrant("bad signup grant".into()),
             StatusCode::BAD_REQUEST,
@@ -147,6 +182,7 @@ mod tests {
             AuthServiceError::GrantOwnershipMismatch,
             StatusCode::FORBIDDEN,
         );
+        assert_status(AuthServiceError::GrantClaimsMismatch, StatusCode::FORBIDDEN);
         assert_status(
             AuthServiceError::RootCapabilityRequired,
             StatusCode::FORBIDDEN,

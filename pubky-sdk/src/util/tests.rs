@@ -1,4 +1,8 @@
-use crate::{Error, PubkyHttpClient, errors::RequestError};
+use super::{parse_retry_after, read_json_body, read_response_body};
+use crate::{
+    Error, PubkyHttpClient,
+    errors::{RequestError, RequestErrorKind},
+};
 use reqwest::{Response, StatusCode};
 use std::{fmt::Write, time::Duration};
 use tokio::{
@@ -83,10 +87,76 @@ async fn server_error(response: Response, client: PubkyHttpClient) -> (StatusCod
         .await
         .expect("status handling must not wait for the rest of an oversized body")
         .unwrap_err();
-    let Error::Request(RequestError::Server { status, message }) = error else {
+    let Error::Request(RequestError::Server {
+        status, message, ..
+    }) = error
+    else {
         panic!("unexpected error: {error:?}");
     };
     (status, message)
+}
+
+#[tokio::test]
+async fn request_categories_preserve_transport_causes() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let invalid = client.get("not a URL").build().unwrap_err();
+    assert_eq!(
+        RequestErrorKind::from_transport(&invalid),
+        RequestErrorKind::InvalidRequest
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let refused = client
+        .get(format!("http://{address}/"))
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        RequestErrorKind::from_transport(&refused),
+        RequestErrorKind::Connection
+    );
+
+    // A TLS handshake that fails before any certificate is checked, here
+    // against a plain-HTTP listener, is still a connection failure.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let request = client.get(format!("https://{address}/")).send();
+    let (error, _socket) = tokio::join!(request, async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await
+            .unwrap();
+        socket
+    });
+    assert_eq!(
+        RequestErrorKind::from_transport(&error.unwrap_err()),
+        RequestErrorKind::Connection
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let request = client.get(format!("http://{address}/")).send();
+    let (error, accepted) = tokio::join!(request, listener.accept());
+    let _socket = accepted.unwrap();
+    assert_eq!(
+        RequestErrorKind::from_transport(&error.unwrap_err()),
+        RequestErrorKind::Timeout
+    );
+
+    let (response, socket) = serve_response(200, "Content-Length: 10\r\n", b"x").await;
+    drop(socket);
+    let error = response.bytes().await.unwrap_err();
+    assert_eq!(
+        RequestErrorKind::from_transport(&error),
+        RequestErrorKind::Decode
+    );
 }
 
 #[tokio::test]
@@ -291,4 +361,113 @@ async fn small_head_does_not_protect_against_oversized_get_errors() {
             "x".repeat(4096)
         )
     );
+}
+
+#[tokio::test]
+async fn json_bodies_are_bounded_then_decoded() {
+    let body = b"[1, 2]";
+    let (response, _connection) =
+        serve_response(200, &format!("Content-Length: {}\r\n", body.len()), body).await;
+    let numbers: Vec<u32> = read_json_body(response, 16, "numbers").await.unwrap();
+    assert_eq!(numbers, vec![1, 2]);
+
+    let (response, _connection) = serve_response(200, "Content-Length: 17\r\n", b"").await;
+    let error = read_json_body::<Vec<u32>>(response, 16, "numbers")
+        .await
+        .unwrap_err();
+    let Error::Request(RequestError::Oversized { limit, label }) = error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert_eq!((limit, label.as_str()), (16, "numbers"));
+
+    let body = b"nope";
+    let (response, _connection) =
+        serve_response(200, &format!("Content-Length: {}\r\n", body.len()), body).await;
+    let error = read_json_body::<Vec<u32>>(response, 16, "numbers")
+        .await
+        .unwrap_err();
+    let Error::Request(RequestError::DecodeJson { message }) = error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert!(message.starts_with("decoding numbers: "));
+}
+
+#[tokio::test]
+async fn body_limit_is_inclusive_under_both_framings() {
+    const LIMIT: usize = 16;
+    for size in [0, LIMIT - 1, LIMIT, LIMIT + 1] {
+        let body = vec![b'x'; size];
+        let mut chunked = Vec::new();
+        if size > 0 {
+            chunked.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+            chunked.extend_from_slice(&body);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        for (framing, wire) in [
+            (format!("Content-Length: {size}\r\n"), body.as_slice()),
+            (
+                "Transfer-Encoding: chunked\r\n".to_string(),
+                chunked.as_slice(),
+            ),
+        ] {
+            let (response, _connection) = serve_response(200, &framing, wire).await;
+            let result = read_response_body(response, LIMIT, "body").await;
+            if size <= LIMIT {
+                assert_eq!(result.unwrap(), body, "{framing} size {size}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::Request(RequestError::Oversized { limit: LIMIT, .. }))
+                    ),
+                    "{framing} size {size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn retry_after_accepts_only_delta_seconds() {
+    for (value, expected) in [
+        ("7", Some(7)),
+        ("0", Some(0)),
+        (" 7\t", Some(7)),
+        ("18446744073709551615", Some(u64::MAX)),
+        ("18446744073709551616", None),
+        ("", None),
+        ("+7", None),
+        ("-1", None),
+        ("1.5", None),
+        ("7, 8", None),
+        ("\u{0663}", None),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+    ] {
+        assert_eq!(
+            parse_retry_after(value),
+            expected.map(Duration::from_secs),
+            "{value:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_errors_keep_retry_after() {
+    for (status, headers, expected) in [
+        (429, "Retry-After: 7\r\n", Some(7)),
+        (503, "Retry-After: 2\r\n", Some(2)),
+        (429, "", None),
+        (429, "Retry-After: soon\r\n", None),
+        (429, "Retry-After: 7\r\nRetry-After: 8\r\n", None),
+    ] {
+        let (response, _connection) =
+            serve_response(status, &format!("{headers}Content-Length: 0\r\n"), b"").await;
+        let error = client(None).check_http_status(response).await.unwrap_err();
+        let expected = expected.map(Duration::from_secs);
+        assert!(
+            matches!(&error, Error::Request(error @ RequestError::Server { .. }) if error.retry_after() == expected),
+            "{headers:?}: {error:?}"
+        );
+    }
 }

@@ -5,9 +5,6 @@ use super::resource::{IntoPubkyResource, IntoResourcePath};
 use super::stats::ResourceStats;
 use crate::{PubkyHttpClient, Result, cross_log};
 
-#[cfg(target_arch = "wasm32")]
-use crate::actors::auth::grant::shared_session::GrantSessionLease;
-
 /// Interpret the result of a `HEAD` request into a shared outcome used by both
 /// session and public storage clients.
 async fn interpret_head(client: &PubkyHttpClient, resp: Response) -> Result<Option<Response>> {
@@ -98,8 +95,9 @@ impl SessionStorage {
 
     /// HTTP `PUT` (write) for an **absolute path**.
     ///
-    /// Creates or replaces a file and returns the successful response.
-    /// Requires write permission.
+    /// Creates or replaces a file and returns the successful response. `Ok`
+    /// means the homeserver confirmed it stored the file; a pending or partial
+    /// write is never reported as success. Requires write permission.
     ///
     /// # Errors
     /// Directory targets (400), file/directory conflicts (409), and exceeded quotas
@@ -118,8 +116,9 @@ impl SessionStorage {
 
     /// Prepare an authenticated PUT for the JS binding's native Blob transport.
     ///
-    /// Returns the bodyless request, error-body byte limit, and optional session lease.
-    /// Hold the lease until response headers arrive.
+    /// Returns the bodyless request and the error-body byte limit. Another tab
+    /// can replace the request's bearer before it arrives; on HTTP 401, call
+    /// [`Self::retry_blob_put`] and prepare the request again.
     ///
     /// # Errors
     /// See [`SessionStorage`] for path, resolution, and credential errors.
@@ -128,18 +127,15 @@ impl SessionStorage {
     pub async fn prepare_blob_put<P: IntoResourcePath>(
         &self,
         path: P,
-    ) -> Result<(reqwest::Request, usize, Option<Box<dyn GrantSessionLease>>)> {
+    ) -> Result<(reqwest::Request, usize)> {
         let request = self.request(Method::PUT, path).await?;
-        let (request, lease) = self
-            .credential
-            .prepare_external(request, &self.client)
-            .await?;
-        Ok((request.build()?, self.client.max_error_body_bytes, lease))
+        let request = self.credential.attach(request, &self.client).await?;
+        Ok((request.build()?, self.client.max_error_body_bytes))
     }
 
-    /// Recover a shared bearer after a Blob PUT receives HTTP 401.
+    /// Recover a grant bearer after a Blob PUT receives HTTP 401.
     ///
-    /// Release the request's session lease before calling this method.
+    /// Returns `true` when the PUT can be prepared and sent again.
     ///
     /// # Errors
     /// Propagates shared session loading and credential refresh errors.
@@ -160,6 +156,7 @@ impl SessionStorage {
     }
 
     /// Delete a file at an **absolute path** and return the successful response.
+    /// `Ok` means the homeserver confirmed the file is deleted.
     ///
     /// Requires write permission.
     ///
