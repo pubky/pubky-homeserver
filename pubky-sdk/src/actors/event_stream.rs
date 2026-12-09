@@ -119,8 +119,9 @@ pub struct Event {
     /// When the homeserver recorded this event.
     ///
     /// This is not when the content was authored: rewriting a resource, or moving
-    /// it to another homeserver, produces a new event with a new time. `None` when
-    /// the homeserver predates this field or sends a value this SDK cannot read.
+    /// it to another homeserver, produces a new event with a new time. Event times
+    /// never decrease as cursors increase. `None` when the homeserver predates this
+    /// field or sends a value this SDK cannot read.
     pub event_time: Option<SystemTime>,
 }
 
