@@ -18,17 +18,21 @@ shared browser session.
   encryption keys, is stored as plaintext. IndexedDB is the trust boundary. Don't
   log or export browser records. See [persistence and offline
   recovery][key-persistence] for what the restore material contains.
-- Authenticated requests hold shared Web Locks until response headers arrive.
-  Refresh takes an exclusive lock and saves its result before releasing it.
-  Requests can run concurrently; a slow request can delay refresh. Response
-  bodies and open event streams do not retain the lock.
+- An authenticated request takes a shared Web Lock only while it reads the
+  bearer, and releases it before sending. Refresh takes an exclusive lock and
+  saves its result before releasing it. Refresh, signout and restore don't wait
+  for requests in flight, including slow uploads and open event streams.
+- If the bearer is replaced while a request is on its way, the homeserver
+  rejects the request with 401 before changing anything, and the SDK sends it
+  once more with the current bearer. A large upload can be sent twice this way.
 - A refresh marker survives a lost response or tab closure. The next operation
   obtains and persists a fresh bearer before sending requests. A replayable
   request rejected with 401 gets at most one recovery attempt. Transport
   failures and other HTTP errors do not replay writes.
 - Browser save and restore require IndexedDB, Web Locks and a secure context.
   `isAvailable()` checks these browser facilities. `sessionStorage` is not required.
-- Signout revokes the grant for every tab. A failed signout remains pending and
+- Signout revokes the grant for every tab. A request the homeserver accepted
+  before signout still completes. A failed signout remains pending and
   blocks requests; retry signout, or restore the saved record to finish revocation.
   Successful signout removes the saved record and its delegated key. Repeated or
   concurrent signout succeeds once the shared record is gone.

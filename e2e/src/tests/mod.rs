@@ -7,6 +7,7 @@ mod inbox;
 mod metrics;
 mod private_data;
 mod rate_limiting;
+mod shutdown;
 mod storage;
 mod website;
 

@@ -128,7 +128,8 @@ pub(super) struct StreamOptions {
 
 /// Replay history after `cursor` in batches, then tail the broadcast channel in
 /// live mode. Closes after `limit` events, when caught up in batch mode, when
-/// the guard fails, or when the client falls behind the channel.
+/// the guard fails, when the client falls behind the channel, or when the
+/// service closes its live streams.
 pub(super) fn stream_events(
     service: EventsService,
     mut cursor: StreamCursor,
@@ -197,6 +198,7 @@ pub(super) fn stream_events(
                 // guard, which the event arm needs again.
                 let received = tokio::select! {
                     biased;
+                    () = service.live_streams_closed() => return,
                     check = guard.next_check() => {
                         if !check.await {
                             return;
@@ -303,6 +305,34 @@ mod tests {
         valid.store(false, Ordering::Relaxed);
         service.broadcast_event(event(1, 2, "/pub/b"));
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn live_stream_ends_when_the_service_closes_its_live_streams() {
+        let service = EventsService::new(SqlDb::test().await, Metrics::new().unwrap(), 100);
+        let mut stream = Box::pin(stream_events(
+            service.clone(),
+            StreamCursor::PerUser(HashMap::from([(1, None)])),
+            StreamOptions {
+                paths: public(),
+                mode: Mode::ForwardLive,
+                limit: None,
+            },
+            NoGuard,
+        ));
+
+        // Finish the empty replay, so the stream is waiting for live events.
+        assert!(timeout(Duration::from_millis(100), stream.next())
+            .await
+            .is_err());
+
+        service.close_live_streams();
+
+        let end = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("a closed live stream should end");
+        assert!(end.is_none());
     }
 
     fn event(user_id: i32, id: u64, path: &str) -> EventEntity {

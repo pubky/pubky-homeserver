@@ -4,10 +4,13 @@ import { Client, Keypair, Pubky, PublicKey, type Path, type StorageLock } from "
 import {
   type Assert,
   type IsExact,
+  IS_BROWSER,
   assertPubkyError,
   createSignupToken,
   getStatusCode,
+  mockFetch,
   mockStreamingResponse,
+  serve,
 } from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
@@ -330,6 +333,42 @@ for (const limit of [0, 16]) {
     } finally {
       response.restore();
     }
+    t.end();
+  });
+}
+
+for (const requestTimeout of [undefined, 30_000]) {
+  test(`a redirected putBlob does not leak its bearer (the upload is lost in Node): requestTimeout ${requestTimeout}`, { skip: IS_BROWSER }, async (t) => {
+    // In Node, fetch-cookie follows the 307 as a GET without the body, so the upload is
+    // lost yet `putBlob` resolves. That is a separate bug; this test only checks the bearer
+    // stays behind.
+    const received: (string | undefined)[] = [];
+    const other = await serve(t, (request, response) => {
+      received.push(request.headers.authorization);
+      response.end();
+    });
+    let uploadAuthorization: string | undefined;
+    const server = await serve(t, (request, response) => {
+      uploadAuthorization = request.headers.authorization;
+      response.writeHead(307, { location: other });
+      response.end();
+    });
+
+    const client = new Client({ requestTimeout, pkarr: { relays: ["http://localhost:15411/"] } });
+    const signer = Pubky.withClient(client).signer(Keypair.random());
+    await signer.signup(HOMESERVER, await createSignupToken());
+    const session = await signer.signin("blob-redirect.test");
+
+    // Send the upload to the redirecting server, keeping its headers, body and deadline.
+    mockFetch(t, async (request, signal, realFetch) => {
+      if (request.method !== "PUT") return undefined;
+      const body = await request.arrayBuffer();
+      return realFetch(new Request(server, { method: "PUT", headers: request.headers, body }), { signal });
+    });
+    await session.storage.putBlob(PATH, new Blob(["contents"]));
+
+    t.ok(uploadAuthorization?.startsWith("Bearer "), "the upload carries the bearer");
+    t.deepEqual(received, [undefined], "the redirect target does not receive it");
     t.end();
   });
 }

@@ -173,6 +173,8 @@ paths:
         Omit `user` to stream every user, or repeat it to filter by z-base-32 public key.
         The standalone `cursor` parameter is a single global cursor over the combined feed.
         Slow clients that fall behind in live mode will have their connection closed.
+        A homeserver that shuts down ends its live streams without an error event.
+        Reconnect with the last cursor to resume.
 
         Each SSE message has an event type (`PUT` or `DEL`) and multiline data:
         ```

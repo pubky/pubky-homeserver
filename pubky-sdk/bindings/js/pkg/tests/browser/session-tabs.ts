@@ -16,6 +16,7 @@ let failPersist = false;
 let holdWrite = false;
 let holdExchange = false;
 let releaseFetch: (() => void) | undefined;
+let streamReader: ReadableStreamDefaultReader<unknown> | undefined;
 const changes: unknown[] = [];
 addEventListener("pubky-session-changed", event => changes.push((event as CustomEvent).detail));
 
@@ -181,6 +182,19 @@ const tabs = {
   holdWrite() { holdWrite = true; },
   holdExchange() { holdExchange = true; },
   held() { return !!releaseFetch; },
+  /** The SDK's Web Locks across every tab of this origin. */
+  async sessionLocks() {
+    const names = (locks: LockInfo[] = []) =>
+      locks.map(lock => lock.name ?? "").filter(name => name.startsWith("pubky-"));
+    const { held, pending } = await navigator.locks.query();
+    return { held: names(held), pending: names(pending) };
+  },
+  async openStream() {
+    const events = await sdk.eventStreamForUser(current.info.publicKey, null)
+      .session(current).path("/pub/tabs.test/").live().subscribe();
+    streamReader = events.getReader();
+  },
+  async closeStream() { await streamReader?.cancel(); streamReader = undefined; },
   release() { releaseFetch?.(); releaseFetch = undefined; },
   exchangeCount() { return exchanges; },
   changes() { return changes; },

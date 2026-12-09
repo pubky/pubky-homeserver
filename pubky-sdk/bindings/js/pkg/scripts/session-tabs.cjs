@@ -99,23 +99,22 @@ async function scenario(delegated) {
   assert.equal(await call(a, "restore", id), grant);
   assert.equal(await call(a, "exchangeCount"), 0);
 
-  // Text and Blob writes share the lock; a refresh waits for an in-flight write.
+  // A text or Blob write in flight holds no lock: another tab restores and
+  // refreshes meanwhile. The write then arrives with a replaced bearer and
+  // recovers by adopting the other tab's bearer.
   for (const method of ["write", "writeBlob"]) {
     await call(a, "holdWrite");
     const write = call(a, method);
     await until(() => call(a, "held"));
-    await call(b, method);
+    assert.deepEqual(await call(a, "sessionLocks"), { held: [], pending: [] });
+    assert.equal(await call(b, "restore", id), grant);
     await call(b, "expire");
-    const before = await call(b, "exchangeCount");
-    let finished = false;
-    const refresh = call(b, method).then(() => { finished = true; });
-    await new Promise(resolve => setTimeout(resolve, 100));
-    assert.equal(finished, false);
-    assert.equal(await call(b, "exchangeCount"), before);
+    const before = await Promise.all([call(a, "exchangeCount"), call(b, "exchangeCount")]);
+    await call(b, method);
+    assert.equal(await call(b, "exchangeCount"), before[1] + 1);
     await call(a, "release");
-    await Promise.all([write, refresh]);
-    assert.equal(await call(b, "exchangeCount"), before + 1);
-    await call(a, method);
+    await write;
+    assert.equal(await call(a, "exchangeCount"), before[0]);
   }
 
   // Tabs competing to refresh send just one exchange.
@@ -135,6 +134,9 @@ async function scenario(delegated) {
     await call(a, "write");
   }
 
+  // An open session stream holds no lock, so a rejected bearer still recovers.
+  await call(a, "openStream");
+  assert.deepEqual(await call(a, "sessionLocks"), { held: [], pending: [] });
   for (const method of ["write", "writeBlob"]) {
     await call(a, "staleBearer");
     const before = await call(b, "exchangeCount");
@@ -142,6 +144,7 @@ async function scenario(delegated) {
     assert.equal(await call(b, "exchangeCount"), before + 1);
     await call(a, method);
   }
+  await call(a, "closeStream");
 
   // The server accepted a refresh, but its tab disappears before persisting it.
   await call(a, "expire");
@@ -218,6 +221,15 @@ async function scenario(delegated) {
   await Promise.all([call(a, "logout"), call(b, "logout")]);
   await assert.rejects(call(a, "write"));
   await assert.rejects(call(b, "write"));
+  // Sign-out doesn't wait for a write in flight. The write then arrives revoked.
+  const busy = await call(a, "create", delegated);
+  await call(b, "restore", busy.id);
+  await call(a, "holdWrite");
+  const revokedWrite = assert.rejects(call(a, "write"));
+  await until(() => call(a, "held"));
+  await call(b, "logout");
+  await call(a, "release");
+  await revokedWrite;
   // Bearer-only logout must use the shared token after another tab rotates it.
   const legacy = await call(a, "create", delegated);
   await call(b, "restoreLegacy", legacy.id);
@@ -227,7 +239,7 @@ async function scenario(delegated) {
   await call(b, "logout");
   assert.equal((await call(a, "activeGrants")).includes(legacy.grant), false);
   a.destroy(); b.destroy();
-  console.log(`PASS ${delegated ? "delegated" : "local secret"}: shared bearer, tab reopen/reload, concurrent writes/refresh, interrupted exchanges, logout, removal`);
+  console.log(`PASS ${delegated ? "delegated" : "local secret"}: shared bearer, tab reopen/reload, concurrent writes/refresh, requests in flight, interrupted exchanges, logout, removal`);
 }
 
 const timeout = setTimeout(() => { console.error("Browser session tests timed out"); app.exit(1); }, 300000);

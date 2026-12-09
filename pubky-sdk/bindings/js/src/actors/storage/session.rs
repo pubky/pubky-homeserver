@@ -59,7 +59,8 @@ impl SessionStorage {
 
     /// GET a streaming response for an absolute session path.
     ///
-    /// Reading the returned response body can still fail after this resolves.
+    /// Reading the body can still fail after this resolves, with a `PubkyError` such as
+    /// reason `Timeout` (see the README for browser `text()` and `json()`).
     ///
     /// @param {Path} path
     /// @returns {Promise<Response>} A successful response with an unread body.
@@ -253,9 +254,8 @@ impl SessionStorage {
         }
         let mut retried = false;
         loop {
-            let (request, limit, lease) = self.0.prepare_blob_put(path).await?;
+            let (request, limit) = self.0.prepare_blob_put(path).await?;
             let response = super::utils::send_blob_put(&request, body, if_header).await?;
-            drop(lease);
             if !retried && response.status() == 401 && self.0.retry_blob_put(&request).await? {
                 retried = true;
                 continue;
