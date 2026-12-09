@@ -7,6 +7,11 @@
 //! the client flows and `docs/inbox-spam-resistance.md` for how the limits
 //! work together.
 //!
+//! Pending pings aren't user data for now: they live in `inbox_pings`, outside
+//! the user's storage and the events stream, so backups and mirrors don't carry
+//! them. The `.inbox` marker file is user data. How pings sync between
+//! homeservers is left for later.
+//!
 //! Senders, who can be users of any homeserver, sign each ping with their
 //! grant. Recipients use their normal grant session.
 //!

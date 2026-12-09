@@ -40,6 +40,12 @@ The inbox keeps a ping until one of these happens:
 
 Keep these delivery rules in mind:
 
+- **Pings aren't part of the user's data yet.** For now they stay on the
+  homeserver that received them: they aren't in the events stream, so backups
+  and mirrors don't include them, and they don't move with the user to another
+  homeserver. The `.inbox` file does. How pings sync between homeservers will
+  be decided later. Until then, write what must last to the user's storage
+  when your app handles a ping.
 - **A successful send means the ping is stored**, not that the recipient read it.
 - **Delivery is at least once.** Reading doesn't remove pings, so your
   application can receive the same ping more than once.
@@ -70,8 +76,9 @@ In Rust, use `session.inbox().open("/pub/example.com/chat/")`. The directory
 must be under `/pub/` or `/priv/` and end in `/`. Opening an inbox that is
 already open keeps its pings.
 
-Pings aren't files. They don't appear in the directory, and you read them only
-through the inbox API; see [Receive pings](#receive-pings).
+Pings aren't files. They don't appear in the directory or in the events
+stream, and you read them through the inbox API; see
+[Receive pings](#receive-pings).
 
 Close an inbox when your app no longer receives there. Closing deletes the
 marker file, and the homeserver deletes the inbox's pending pings with it.
