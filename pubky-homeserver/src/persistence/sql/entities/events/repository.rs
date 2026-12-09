@@ -1,5 +1,7 @@
 use pubky_common::events::{EventCursor, EventType};
-use sea_query::{Condition, Expr, ExprTrait, Iden, Order, PostgresQueryBuilder, Query, SimpleExpr};
+use sea_query::{
+    Condition, Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query, SimpleExpr,
+};
 use sea_query_sqlx::SqlxBinder;
 use sqlx::{postgres::PgRow, Row};
 
@@ -57,7 +59,22 @@ impl EventRepository {
         path: &EntryPath,
         executor: &mut UnifiedExecutor<'a>,
     ) -> Result<EventEntity, sqlx::Error> {
-        let created_at = timestamp::now_naive_utc();
+        // Event times never decrease as ids increase, which lets a client reading
+        // newest-first stop at the first event older than the window it wants. The
+        // clock alone does not give that: it is read before the wait for the insert
+        // lock below, and it can be set back. So an event is never recorded as older
+        // than the latest one. The cost is that after a clock that ran ahead, new
+        // events repeat the latest time until the clock catches up.
+        let latest_event_time = Query::select()
+            .column(EventIden::CreatedAt)
+            .from(EVENT_TABLE)
+            .order_by(EventIden::Id, Order::Desc)
+            .limit(1)
+            .to_owned();
+        let created_at = Func::greatest([
+            Expr::val(timestamp::now_naive_utc()),
+            SimpleExpr::SubQuery(None, Box::new(latest_event_time.into())),
+        ]);
         let mut columns = vec![
             EventIden::Type,
             EventIden::User,
@@ -68,7 +85,7 @@ impl EventRepository {
             SimpleExpr::Value(event_type.to_string().into()),
             SimpleExpr::Value(user_id.into()),
             SimpleExpr::Value(path.path().as_str().into()),
-            SimpleExpr::Value(created_at.into()),
+            created_at.into(),
         ];
 
         if let Some(hash) = event_type.content_hash() {
@@ -81,7 +98,7 @@ impl EventRepository {
             .columns(columns)
             .values(values)
             .expect("Failed to build insert statement")
-            .returning_col(EventIden::Id)
+            .returning(Query::returning().columns([EventIden::Id, EventIden::CreatedAt]))
             .to_owned();
 
         let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
@@ -92,6 +109,8 @@ impl EventRepository {
         // order. Without this, concurrent transactions can commit out of sequence
         // order, creating a window where a later ID is visible before an earlier
         // one, causing the poll-based event broadcaster to skip events.
+        // It also means the latest event the insert reads is the one just before
+        // it, which is what keeps event times in id order.
         // The lock is transaction-scoped and auto-releases on commit/rollback.
         // In autocommit mode (bare pool connection) the lock is harmless: the
         // implicit transaction covers the entire statement, so there is no
@@ -102,6 +121,7 @@ impl EventRepository {
             .await?;
         let ret_row: PgRow = sqlx::query_with(&query, values).fetch_one(con).await?;
         let event_id: i64 = ret_row.try_get(EventIden::Id.to_string().as_str())?;
+        let created_at = ret_row.try_get(EventIden::CreatedAt.to_string().as_str())?;
         Ok(EventEntity {
             id: event_id as u64,
             user_id,
@@ -649,5 +669,47 @@ mod tests {
         assert!(events
             .iter()
             .all(|e| !e.path.path().as_str().starts_with("/priv/")));
+    }
+
+    /// A clock set back, or read before a wait for the insert lock, must not
+    /// give a later event an earlier time.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn event_time_never_precedes_the_latest_event() {
+        let db = SqlDb::test().await;
+        let user_pubkey = Keypair::random().public_key();
+        let user = UserService::new(db.clone())
+            .create(&user_pubkey)
+            .await
+            .unwrap();
+        let path = EntryPath::new(user_pubkey, StoragePath::new("/pub/file").unwrap());
+
+        let first =
+            EventRepository::create(user.id, EventType::Delete, &path, &mut db.pool().into())
+                .await
+                .unwrap();
+        let ahead_of_the_clock = first.created_at + time::Duration::hours(1);
+        sqlx::query("UPDATE events SET created_at = $1 WHERE id = $2")
+            .bind(ahead_of_the_clock)
+            .bind(first.id as i64)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let second =
+            EventRepository::create(user.id, EventType::Delete, &path, &mut db.pool().into())
+                .await
+                .unwrap();
+
+        assert_eq!(second.created_at, ahead_of_the_clock);
+        let stored = EventRepository::get_by_cursor(
+            Some(first.cursor()),
+            None,
+            EventVisibility::All,
+            &mut db.pool().into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored, vec![second]);
     }
 }
