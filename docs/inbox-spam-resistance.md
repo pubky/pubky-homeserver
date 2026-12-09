@@ -398,9 +398,6 @@ inboxes isn't measured, and neither is one rejected while fetches and
 acknowledgments use all their database connections. Pings that piled up over
 days belong to a recipient who has been offline. If inboxes fill up within
 hours with many origins, attackers have more addresses than the limit stops.
-Prometheus alert rules for these metrics, the homeserver-wide cap, and the
-inbox's background tasks live in
-[`deploy/inbox-alerts.yaml`](deploy/inbox-alerts.yaml).
 
 ### A few addresses can fill the total of a recipient with many inboxes
 
