@@ -3,7 +3,6 @@ import { AuthFlowKind, Client, Keypair, Pubky, PublicKey, type Address } from ".
 import {
   IS_BROWSER,
   assertPubkyError,
-  createSignupToken,
   getStatusCode,
   mockFetch,
   serve,
@@ -45,7 +44,7 @@ function mockUnansweredFetch(t: Test, matches: (request: Request) => boolean) {
 /** Sign up and in through a client with a deadline a slow runner can meet. */
 async function sessionWithRequestTimeout(deadlineMs: number) {
   const signer = sdkWithRequestTimeout(deadlineMs).signer(Keypair.random());
-  await signer.signup(HOMESERVER, await createSignupToken());
+  await signer.signup(HOMESERVER);
   const session = await signer.signin("request-timeout.test");
   await session.storage.exists(PATH);
   return session;
@@ -78,7 +77,7 @@ test("requestTimeout rejects a request the server never answers", async (t) => {
   t.timeoutAfter(REQUEST_TIMEOUT_MS * 20);
   // Set up without a deadline so a slow runner cannot fail before the request under test.
   const signer = Pubky.testnet().signer(Keypair.random());
-  await signer.signup(HOMESERVER, await createSignupToken());
+  await signer.signup(HOMESERVER);
   const address: Address = `pubky${signer.publicKey.z32()}${PATH}`;
   const publicStorage = sdkWithRequestTimeout().publicStorage;
 
@@ -90,7 +89,7 @@ test("requestTimeout rejects a request the server never answers", async (t) => {
 test("requestTimeout rejects a stalled response body as a Timeout", async (t) => {
   t.timeoutAfter(REQUEST_TIMEOUT_MS * 20);
   const signer = Pubky.testnet().signer(Keypair.random());
-  await signer.signup(HOMESERVER, await createSignupToken());
+  await signer.signup(HOMESERVER);
   const address: Address = `pubky${signer.publicKey.z32()}${PATH}`;
   const publicStorage = sdkWithRequestTimeout().publicStorage;
 
@@ -121,7 +120,7 @@ test("requestTimeout rejects a stalled response body as a Timeout", async (t) =>
 test("requestTimeout rejects a body a real server stalls as a Timeout", { skip: IS_BROWSER }, async (t) => {
   t.timeoutAfter(REQUEST_TIMEOUT_MS * 20);
   const signer = Pubky.testnet().signer(Keypair.random());
-  await signer.signup(HOMESERVER, await createSignupToken());
+  await signer.signup(HOMESERVER);
   const address: Address = `pubky${signer.publicKey.z32()}${PATH}`;
   const publicStorage = sdkWithRequestTimeout().publicStorage;
 
@@ -189,7 +188,7 @@ test("requestTimeout bounds the putBlob error-body read", async (t) => {
 test("requestTimeout ends a live event stream", async (t) => {
   t.timeoutAfter(REQUEST_TIMEOUT_MS * 20);
   const signer = Pubky.testnet().signer(Keypair.random());
-  await signer.signup(HOMESERVER, await createSignupToken());
+  await signer.signup(HOMESERVER);
   const started = Date.now();
   const stream = await sdkWithRequestTimeout()
     .eventStreamForUser(signer.publicKey, null)
@@ -230,7 +229,7 @@ test("Client.fetch reports a caller's AbortSignal.timeout as a Timeout", async (
 
 test("auth flow completes when requestTimeout is shorter than the relay long-poll", async (t) => {
   const signer = Pubky.testnet().signer(Keypair.random());
-  await signer.signup(HOMESERVER, await createSignupToken());
+  await signer.signup(HOMESERVER);
 
   let polls = 0;
   mockFetch(t, (request) => {

@@ -353,7 +353,7 @@ for (const requestTimeout of [undefined, 30_000]) {
 
     const client = new Client({ requestTimeout, pkarr: { relays: ["http://localhost:15411/"] } });
     const signer = Pubky.withClient(client).signer(Keypair.random());
-    await signer.signup(HOMESERVER, await createSignupToken());
+    await signer.signup(HOMESERVER);
     const session = await signer.signin("blob-redirect.test");
 
     // Send the upload to the redirecting server, keeping its headers, body and deadline.
