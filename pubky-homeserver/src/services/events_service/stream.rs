@@ -115,15 +115,17 @@ pub(crate) struct EventStreamFilter {
 impl EventsService {
     /// Replay history after the filter's cursor in batches, then tail the
     /// broadcast channel in live mode. Closes after `limit` events, when caught
-    /// up in batch mode, when the guard fails, on a database error, when the
-    /// client falls behind the channel, or when the service closes its live
-    /// streams. Yields domain [`EventEntity`]s for the caller to frame (e.g.
-    /// SSE); visibility is the caller's path filters.
+    /// up in batch mode, when the guard fails, when the client falls behind the
+    /// channel, or when the service closes its live streams. A failed history
+    /// query is yielded as the last item, so the caller can fail the response
+    /// instead of ending it as if the feed had run out. Yields domain
+    /// [`EventEntity`]s for the caller to frame (e.g. SSE); visibility is the
+    /// caller's path filters.
     pub(crate) fn stream(
         &self,
         filter: EventStreamFilter,
         mut guard: impl StreamGuard,
-    ) -> impl Stream<Item = EventEntity> {
+    ) -> impl Stream<Item = Result<EventEntity, sqlx::Error>> {
         let service = self.clone();
         let half_capacity = self.channel_capacity() / 2;
         let EventStreamFilter {
@@ -159,9 +161,12 @@ impl EventsService {
                 let events = match cursor.fetch(&service, batch_limit, reverse, &paths).await {
                     Ok(events) => events,
                     Err(e) => {
-                        // Closing lets the client resume from its last cursor instead of
-                        // tailing live events it has a gap before.
+                        // A clean end here would read as "no more events", and a
+                        // client paging through history would stop early. The
+                        // error makes the response fail, so the client retries
+                        // from its last cursor.
                         tracing::error!("Database error while fetching events: {}", e);
+                        yield Err(e);
                         return;
                     }
                 };
@@ -174,7 +179,7 @@ impl EventsService {
                         return;
                     }
                     cursor.advance(&event);
-                    yield event;
+                    yield Ok(event);
                     total_sent += 1;
                     if limit.is_some_and(|max| total_sent >= max as usize) {
                         return;
@@ -220,7 +225,7 @@ impl EventsService {
                                 return;
                             }
                             cursor.advance(&event);
-                            yield event;
+                            yield Ok(event);
                             total_sent += 1;
                             if limit.is_some_and(|max| total_sent >= max as usize) {
                                 return;
@@ -297,7 +302,7 @@ mod tests {
             .is_err());
 
         service.broadcast_event(event(1, 1, "/pub/a"));
-        assert_eq!(stream.next().await.map(|event| event.id), Some(1));
+        assert_eq!(stream.next().await.unwrap().unwrap().id, 1);
 
         valid.store(false, Ordering::Relaxed);
         service.broadcast_event(event(1, 2, "/pub/b"));
@@ -329,6 +334,26 @@ mod tests {
             .await
             .expect("a closed live stream should end");
         assert!(end.is_none());
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn failed_history_query_is_yielded_before_the_stream_ends() {
+        let db = SqlDb::test().await;
+        let service = EventsService::new(db.clone(), Metrics::new().unwrap(), 100);
+        db.pool().close().await;
+
+        let mut stream = Box::pin(service.stream(
+            EventStreamFilter {
+                cursor: StreamCursor::Global { last: None },
+                paths: public(),
+                mode: Mode::Forward,
+                limit: None,
+            },
+            NoGuard,
+        ));
+        assert!(matches!(stream.next().await, Some(Err(_))));
+        assert!(stream.next().await.is_none());
     }
 
     fn event(user_id: i32, id: u64, path: &str) -> EventEntity {

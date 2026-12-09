@@ -2,8 +2,6 @@
 //! gated by the admin password, streams **all** events including private (`/priv/...`) paths with
 //! no credential to re-check. Response is `no-store`.
 
-use std::convert::Infallible;
-
 use axum::{
     extract::{RawQuery, State},
     http::{header, HeaderValue},
@@ -44,7 +42,8 @@ pub async fn feed_stream(
                 },
                 NoGuard,
             )
-            .map(|event| Ok::<_, Infallible>(event.to_sse_event())),
+            // An error item fails the response body; see `EventsService::stream`.
+            .map(|event| event.map(|event| event.to_sse_event())),
     )
     .keep_alive(KeepAlive::default());
 

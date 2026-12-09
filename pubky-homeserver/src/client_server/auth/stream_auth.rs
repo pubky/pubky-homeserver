@@ -424,17 +424,20 @@ mod tests {
                 .unwrap();
 
             Box::pin(
-                self.context.events_service.stream(
-                    EventStreamFilter {
-                        cursor: StreamCursor::PerUser([(self.id, None)].into()),
-                        paths: ["/pub/", "/priv/"]
-                            .map(|path| StoragePath::new(path).unwrap().into())
-                            .to_vec(),
-                        mode,
-                        limit: None,
-                    },
-                    stream_auth,
-                ),
+                self.context
+                    .events_service
+                    .stream(
+                        EventStreamFilter {
+                            cursor: StreamCursor::PerUser([(self.id, None)].into()),
+                            paths: ["/pub/", "/priv/"]
+                                .map(|path| StoragePath::new(path).unwrap().into())
+                                .to_vec(),
+                            mode,
+                            limit: None,
+                        },
+                        stream_auth,
+                    )
+                    .map(|event| event.expect("history query")),
             )
         }
     }
