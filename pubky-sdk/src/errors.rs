@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use pubky_common::homeserver::InvalidHomeserverTarget;
 use thiserror::Error;
 
 // --- Client Configuration and Build Errors ---
@@ -430,6 +431,12 @@ impl_from_for_error!(pkarr::errors::SignedPacketBuildError, Error::Pkarr);
 impl_from_for_error!(pkarr::errors::PublishError, Error::Pkarr);
 impl_from_for_error!(pkarr::errors::ResolveError, Error::Pkarr);
 impl_from_for_error!(pkarr::dns::SimpleDnsError, Error::Pkarr);
+
+impl From<InvalidHomeserverTarget> for Error {
+    fn from(error: InvalidHomeserverTarget) -> Self {
+        Self::Pkarr(PkarrError::InvalidRecord(error.to_string()))
+    }
+}
 
 // Auth Errors
 impl_from_for_error!(pubky_common::session::Error, Error::Authentication);
