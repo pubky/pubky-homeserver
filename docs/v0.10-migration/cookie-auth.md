@@ -1,5 +1,8 @@
 # Not Recommended: Keep Cookie Authentication
 
+> [!WARNING]
+> **Legacy cookie authentication no longer receives security updates.**
+
 > This guide describes v0.10. In the current SDK, use
 > [grant authentication](./grant-auth.md) for new sessions. Existing cookie
 > sessions can still be restored, and signers can approve requests from older
