@@ -218,8 +218,7 @@ test("allUsers: homeserver-wide subscription", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("events.test");
   const userPk = session.info.publicKey;
 

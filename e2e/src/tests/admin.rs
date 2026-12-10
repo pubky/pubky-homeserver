@@ -688,10 +688,7 @@ async fn admin_event_stream_resumes_per_user() {
     let mut users = Vec::new();
     for name in ["alice", "bob"] {
         let signer = pubky.signer(Keypair::random());
-        let session = signer
-            .signup_cookie(&server.public_key(), None)
-            .await
-            .unwrap();
+        let session = signup_and_signin(&signer, &server.public_key()).await;
         for path in [format!("/pub/{name}.txt"), format!("/priv/{name}.txt")] {
             session.storage().put(path, vec![1]).await.unwrap();
         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::signup_and_signin;
 use pubky_testnet::pubky::EventCursor;
 use tokio::time::{timeout, Duration};
 
@@ -16,10 +17,7 @@ async fn events_stream_all_users_via_sdk() {
     let mut sessions = Vec::new();
     for name in ["alice", "bob"] {
         let signer = pubky.signer(Keypair::random());
-        let session = signer
-            .signup_cookie(&server.public_key(), None)
-            .await
-            .unwrap();
+        let session = signup_and_signin(&signer, &server.public_key()).await;
         session
             .storage()
             .put(format!("/pub/{name}.txt"), vec![1])
@@ -78,10 +76,7 @@ async fn events_stream_all_users_filters_by_path() {
 
     for name in ["alice", "bob"] {
         let signer = pubky.signer(Keypair::random());
-        let session = signer
-            .signup_cookie(&server.public_key(), None)
-            .await
-            .unwrap();
+        let session = signup_and_signin(&signer, &server.public_key()).await;
         let storage = session.storage();
         storage
             .put(format!("/pub/my_app/{name}.txt"), vec![1])
@@ -119,11 +114,8 @@ async fn events_stream_all_users_batch_defaults_to_100_events() {
     let server = testnet.homeserver_app();
     let server_host = server.public_key().z32();
     let pubky = testnet.sdk().unwrap();
-    let session = pubky
-        .signer(Keypair::random())
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let signer = pubky.signer(Keypair::random());
+    let session = signup_and_signin(&signer, &server.public_key()).await;
     let storage = session.storage();
     // One at a time: the homeserver limits each user's concurrent uploads.
     for i in 0..101 {
@@ -192,11 +184,8 @@ async fn events_stream_all_users_never_shows_private_writes() {
     let server = testnet.homeserver_app();
     let server_host = server.public_key().z32();
     let pubky = testnet.sdk().unwrap();
-    let session = pubky
-        .signer(Keypair::random())
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    let signer = pubky.signer(Keypair::random());
+    let session = signup_and_signin(&signer, &server.public_key()).await;
     session
         .storage()
         .put("/pub/note.txt", vec![1])
@@ -290,10 +279,7 @@ async fn events_stream_global_cursor_user_filter_excludes_other_users() {
     let mut users = Vec::new();
     for name in ["alice", "bob"] {
         let signer = pubky.signer(Keypair::random());
-        let session = signer
-            .signup_cookie(&server.public_key(), None)
-            .await
-            .unwrap();
+        let session = signup_and_signin(&signer, &server.public_key()).await;
         session
             .storage()
             .put(format!("/pub/{name}.txt"), vec![1])

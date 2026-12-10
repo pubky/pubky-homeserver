@@ -418,10 +418,7 @@ async fn admin_events_stream_validation_errors() {
     let server = testnet.homeserver_app();
     let pubky = testnet.sdk().unwrap();
     let signer = pubky.signer(Keypair::random());
-    signer
-        .signup_cookie(&server.public_key(), None)
-        .await
-        .unwrap();
+    signer.signup(&server.public_key(), None).await.unwrap();
     let user = signer.public_key().z32();
     let unknown = Keypair::random().public_key().z32();
 
