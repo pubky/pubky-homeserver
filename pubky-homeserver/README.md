@@ -31,7 +31,7 @@ ignore unknown identifiers.
 - [PKARR republishing](../docs/REPUBLISHING.md) — cache-first resolution, network fallback, and retry behavior.
 - [Storage-addressing migration](../docs/STORAGE_ADDRESSING_MIGRATION.md) — adoption metrics, migration clock, and legacy-removal review.
 - [Websites](../docs/WEBSITES.md) — static sites served from `/pub/website/` by `Host`.
-- [CORS](../docs/CORS.md) — CORS headers from the homeserver or a reverse proxy, with an nginx example.
+- [CORS](../docs/deploy/cors.md) — CORS headers from the homeserver or a reverse proxy.
 
 ## Library Usage
 
@@ -129,4 +129,4 @@ cache themselves, or read private files with `cache: 'no-store'` and forgo
 the saving.
 
 Note: CORS preflight `OPTIONS` is handled upstream by the CORS layer or the
-reverse proxy (see [CORS](../docs/CORS.md)) and carries no private body.
+reverse proxy (see [CORS](../docs/deploy/cors.md)) and carries no private body.

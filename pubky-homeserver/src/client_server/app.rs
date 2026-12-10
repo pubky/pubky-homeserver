@@ -350,6 +350,9 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
 /// `Access-Control-Expose-Headers` when credentials are allowed, so the
 /// headers are named. Once cookie sessions are removed, drop the credentials
 /// and expose `*` instead.
+///
+/// `docs/deploy/cors.md` repeats these headers for reverse proxies that
+/// handle CORS. Update it when they change.
 fn cors_layer() -> CorsLayer {
     CorsLayer::very_permissive().expose_headers([
         RETRY_AFTER,

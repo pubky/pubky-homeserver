@@ -54,7 +54,7 @@ pubky_client_identity = { mode = "direct" }
 # Answer CORS preflights and add CORS headers to responses, so browser apps
 # on any origin can call the homeserver. Set it to false only when a reverse
 # proxy handles CORS; otherwise browsers receive the headers twice and reject
-# the response. See docs/CORS.md.
+# the response. See docs/deploy/cors.md.
 cors_headers = true
 
 # Rate limit endpoints by request count.
