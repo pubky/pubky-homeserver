@@ -44,7 +44,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 httpdate.workspace = true
 # Parses the RFC 3339 `event_time` of event stream events.
-time = { version = "0.3.55", default-features = false, features = ["std", "parsing"] }
+time = { workspace = true, features = ["std", "parsing"] }
 web-time = "1"
 zeroize = "1"
 # Cross-target async sync primitives. The `sync` feature is portable to
