@@ -16,10 +16,6 @@ do one of the following:
 
 ## Handle CORS in the reverse proxy
 
-The reverse proxy takes over everything the homeserver did. The steps say
-what the proxy must send, not how, because the configuration depends on your
-proxy.
-
 1. In the homeserver's `config.toml`, turn off the built-in CORS headers:
 
    ```toml
@@ -30,48 +26,17 @@ proxy.
 1. Restart the homeserver. See [Run](../INSTALL.md#run) in the install guide.
    The homeserver now sends no CORS headers and doesn't answer preflights.
 
-1. Configure the proxy to answer every `OPTIONS` request itself with
-   `204 No Content`, without passing the request on.
+1. Configure the proxy to answer preflights and to allow every origin,
+   method, and request header. Two requirements are specific to the
+   homeserver:
 
-1. Configure the proxy to add these headers:
+   - Send `Access-Control-Allow-Credentials: true`. Apps on SDK 0.16 and
+     earlier, and apps that use the deprecated cookie session, send
+     credentials. Browsers don't accept `*` together with credentials, so
+     mirror the request's origin, method, and headers instead.
+   - Send `Access-Control-Expose-Headers` with `Retry-After`,
+     `Pubky-Next-Cursor`, `Pubky-Page-Limit`, `Lock-Token`, and `Timeout`.
+     The browser SDK reads these headers.
 
-   | Header | Value | Add to |
-   | --- | --- | --- |
-   | `Access-Control-Allow-Origin` | The request's `Origin` | Every response |
-   | `Access-Control-Allow-Credentials` | `true` | Every response |
-   | `Access-Control-Expose-Headers` | `Retry-After, Pubky-Next-Cursor, Pubky-Page-Limit, Lock-Token, Timeout` | Every response |
-   | `Vary` | `Origin, Access-Control-Request-Method, Access-Control-Request-Headers` | Every response |
-   | `Access-Control-Allow-Methods` | The request's `Access-Control-Request-Method` | Preflights |
-   | `Access-Control-Allow-Headers` | The request's `Access-Control-Request-Headers` | Preflights |
-
-   - Include error responses, which some proxies skip by default.
-   - Keep any `Vary` header from the homeserver. Add the values to it or
-     send them as a second `Vary` header.
-   - Mirror the request's values instead of sending `*`. Apps on SDK 0.16
-     and earlier, and apps that use the deprecated cookie session, send
-     credentials, and browsers don't accept `*` together with
-     `Access-Control-Allow-Credentials: true`.
-   - Name every exposed header. Without this list, the browser SDK can't
-     read the wait time on a `429 Too Many Requests`, reads only the first
-     page of the grant list, and fails to lock files.
-
-1. Check a preflight and a normal request. Replace `YOUR_DOMAIN` with your
-   homeserver's domain:
-
-   ```bash
-   # Preflight
-   curl -si -X OPTIONS https://YOUR_DOMAIN/info \
-     -H "Origin: https://app.example" \
-     -H "Access-Control-Request-Method: PUT" \
-     -H "Access-Control-Request-Headers: authorization"
-
-   # Normal request
-   curl -si https://YOUR_DOMAIN/info -H "Origin: https://app.example"
-   ```
-
-   Both responses carry each `Access-Control-*` header from the table
-   exactly once, with `Access-Control-Allow-Origin: https://app.example`.
-   The preflight is a `204 No Content` with
-   `Access-Control-Allow-Methods: PUT` and
-   `Access-Control-Allow-Headers: authorization`. If one of these headers
-   appears twice, the homeserver still runs with `cors_headers = true`.
+1. Check that responses carry each CORS header once. If a header appears
+   twice, the homeserver still runs with `cors_headers = true`.
