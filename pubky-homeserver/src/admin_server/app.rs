@@ -757,6 +757,24 @@ mod tests {
         }
     }
 
+    /// A history query that fails must not end the response as if the feed had
+    /// run out. The connection is dropped instead, before or after the status
+    /// line depending on how far the response had got, so the client's request
+    /// or body read fails.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_admin_stream_drops_the_connection_when_the_history_query_fails() {
+        let context = Arc::new(AppContext::test().await);
+        let server = AdminServer::start(Arc::clone(&context)).await.unwrap();
+        context.sql_db.pool().close().await;
+
+        let request = reqwest::Client::new()
+            .get(format!("http://{}/events-stream", server.listen_socket()))
+            .header("X-Admin-Password", &server.password);
+        let body = async { request.send().await?.text().await }.await;
+        assert!(body.is_err(), "the stream ended cleanly: {body:?}");
+    }
+
     /// Batch mode returns every event — public and private — with `limit` enforced and the
     /// SSE framing/no-store header the client expects. Empty DB yields an empty body.
     #[tokio::test]

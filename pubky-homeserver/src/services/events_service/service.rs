@@ -1,10 +1,8 @@
 use std::time::Instant;
 
-use futures_util::Stream;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use super::stream::{stream_events, NoGuard, StreamCursor, StreamGuard, StreamOptions};
 use crate::observability::Metrics;
 use crate::persistence::sql::{
     events::{EventCursor, EventEntity, EventRepository, EventType, EventVisibility, PathFilter},
@@ -17,6 +15,13 @@ use crate::shared::webdav::EntryPath;
 /// - Max users at 4KB: 3896 / 74 ≈ 52 users
 /// - Set to 50 for clean limit with safety margin for longer cursors
 pub const MAX_EVENT_STREAM_USERS: usize = 50;
+
+/// Maximum number of distinct `path=` filters in a single event stream request.
+///
+/// Each filter is one more predicate on every row the query reads, and a
+/// long list of them makes the planner give up on the path indexes and scan
+/// the whole events table.
+pub const MAX_EVENT_STREAM_PATHS: usize = 5;
 
 /// Postgres channel name for event notifications.
 pub(crate) const PG_NOTIFY_CHANNEL: &str = "events";
@@ -53,35 +58,6 @@ impl Mode {
     pub(crate) fn live(self) -> bool {
         matches!(self, Self::ForwardLive)
     }
-}
-
-/// Resolved filter for the admin all-events stream. The route builds this after authorizing the
-/// request (pubkeys → user ids, cursor parsed); it drives [`EventsService::all_events_stream`].
-pub(crate) struct AllEventsFilter {
-    /// Starting cursor (global). `None` = from the beginning.
-    pub start_cursor: Option<EventCursor>,
-    /// User filter. `None` = all users (firehose).
-    pub user_ids: Option<Vec<i32>>,
-    /// Path filters
-    pub paths: Vec<PathFilter>,
-    /// Ordering + live behavior.
-    pub mode: Mode,
-    /// Maximum total events to send before closing.
-    pub limit: Option<u16>,
-}
-
-/// Resolved filter for a client user-events stream. The route builds this after authorizing the
-/// request (pubkeys → user ids, paths checked against the session); it drives
-/// [`EventsService::user_events_stream`].
-pub(crate) struct UserEventsFilter {
-    /// Users to stream, each with its optional resume cursor.
-    pub user_cursors: Vec<(i32, Option<EventCursor>)>,
-    /// Authorized path filters; an event is sent only if it matches at least one.
-    pub allowed_paths: Vec<PathFilter>,
-    /// Ordering + live behavior.
-    pub mode: Mode,
-    /// Maximum total events to send before closing.
-    pub limit: Option<u16>,
 }
 
 impl EventsService {
@@ -206,22 +182,21 @@ impl EventsService {
         Ok(events)
     }
 
-    /// All events (public and private) by a single global cursor.
-    /// Admin-only, exposes private paths.
+    /// All events (public and private) by a single global cursor. Exposes
+    /// private paths unless `path_filters` excludes them: the admin route
+    /// passes any, the client route only ones it has authorized.
     pub(super) async fn get_all_events(
         &self,
         cursor: Option<EventCursor>,
         limit: Option<u16>,
         reverse: bool,
         path_filters: &[PathFilter],
-        user_ids: Option<&[i32]>,
     ) -> Result<Vec<EventEntity>, sqlx::Error> {
         EventRepository::get_all_filtered_by_cursor(
             cursor,
             limit,
             reverse,
             path_filters,
-            user_ids,
             &mut self.sql_db.pool().into(),
         )
         .await
@@ -234,8 +209,8 @@ impl EventsService {
     /// - `limit`: Maximum number of events to return (None = default limit)
     /// - `reverse`: If true, return newest events first
     /// - `allowed_paths`: Authorized paths, an event is returned only if
-    ///   it matches at least one (see [`PathFilter`]). Expected non-empty, the
-    ///   route defaults to `/pub/`.
+    ///   it matches at least one (see [`PathFilter`]). Empty applies no
+    ///   restriction; only the admin route passes that.
     pub async fn get_by_user_cursors(
         &self,
         user_cursors: Vec<(i32, Option<EventCursor>)>,
@@ -251,49 +226,6 @@ impl EventsService {
             &mut self.sql_db.pool().into(),
         )
         .await
-    }
-
-    /// Stream **all** events (the admin firehose): replay history over a single advancing global
-    /// cursor, then — in `ForwardLive` mode — stay open on the broadcast channel. Yields domain
-    /// [`EventEntity`]s for the caller to frame (e.g. SSE). Exposes private paths, so only
-    /// admin-authenticated routes may call it.
-    pub(crate) fn all_events_stream(
-        &self,
-        filter: AllEventsFilter,
-    ) -> impl Stream<Item = EventEntity> {
-        stream_events(
-            self.clone(),
-            StreamCursor::Global {
-                last: filter.start_cursor,
-                user_ids: filter.user_ids,
-            },
-            StreamOptions {
-                paths: filter.paths,
-                mode: filter.mode,
-                limit: filter.limit,
-            },
-            NoGuard,
-        )
-    }
-
-    /// Stream the given users' events: replay history from each user's own cursor, then — in
-    /// `ForwardLive` mode — stay open on the broadcast channel. The `guard` closes the stream once
-    /// the credential behind it is revoked. Yields only events under the authorized paths.
-    pub(crate) fn user_events_stream(
-        &self,
-        filter: UserEventsFilter,
-        guard: impl StreamGuard,
-    ) -> impl Stream<Item = EventEntity> {
-        stream_events(
-            self.clone(),
-            StreamCursor::PerUser(filter.user_cursors.into_iter().collect()),
-            StreamOptions {
-                paths: filter.allowed_paths,
-                mode: filter.mode,
-                limit: filter.limit,
-            },
-            guard,
-        )
     }
 }
 
@@ -451,7 +383,7 @@ mod tests {
 
         // No filters: every event, private ones included, in id order.
         let events = events_service
-            .get_all_events(None, None, false, &[], None)
+            .get_all_events(None, None, false, &[])
             .await
             .unwrap();
         let returned: Vec<&str> = events.iter().map(|e| e.path.path().as_str()).collect();
@@ -462,7 +394,7 @@ mod tests {
 
         // reverse=true returns newest first.
         let events = events_service
-            .get_all_events(None, None, true, &[], None)
+            .get_all_events(None, None, true, &[])
             .await
             .unwrap();
         let returned: Vec<&str> = events.iter().map(|e| e.path.path().as_str()).collect();
@@ -474,7 +406,7 @@ mod tests {
         // A union of path filters scopes to those roots (here a single private directory).
         let path_filters = [PathFilter::from(StoragePath::new("/priv/").unwrap())];
         let events = events_service
-            .get_all_events(None, None, false, &path_filters, None)
+            .get_all_events(None, None, false, &path_filters)
             .await
             .unwrap();
         let returned: Vec<&str> = events.iter().map(|e| e.path.path().as_str()).collect();
@@ -486,17 +418,10 @@ mod tests {
             PathFilter::from(StoragePath::new("/priv/").unwrap()),
         ];
         let events = events_service
-            .get_all_events(None, None, false, &path_filters, None)
+            .get_all_events(None, None, false, &path_filters)
             .await
             .unwrap();
         let returned: Vec<&str> = events.iter().map(|e| e.path.path().as_str()).collect();
         assert_eq!(returned, vec!["/pub/a", "/priv/x", "/priv/y"]);
-
-        // user_ids filters to those users.
-        let events = events_service
-            .get_all_events(None, None, false, &[], Some(&[user.id]))
-            .await
-            .unwrap();
-        assert_eq!(events.len(), 5);
     }
 }

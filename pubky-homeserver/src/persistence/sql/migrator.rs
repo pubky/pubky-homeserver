@@ -13,6 +13,7 @@ use crate::persistence::sql::{
         M20260723SanitizeCapabilitiesMigration, M20260921CreateEntryLocksMigration,
         M20261002EntryPathCCollationMigration, M20261103AddGrantDelegationMigration,
         M20261201CreateGrantRevocationsMigration, M20261202CreateChildGrantRevocationsMigration,
+        M20261203EventsPathIndexMigration,
     },
     sql_db::SqlDb,
 };
@@ -52,6 +53,7 @@ impl<'a> Migrator<'a> {
             Box::new(M20261103AddGrantDelegationMigration),
             Box::new(M20261201CreateGrantRevocationsMigration),
             Box::new(M20261202CreateChildGrantRevocationsMigration),
+            Box::new(M20261203EventsPathIndexMigration),
         ]
     }
 

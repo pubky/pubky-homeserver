@@ -14,6 +14,7 @@ mod m20261002_entry_path_c_collation;
 mod m20261103_add_grant_delegation;
 mod m20261201_create_grant_revocations;
 mod m20261202_create_child_grant_revocations;
+mod m20261203_events_path_index;
 
 pub(crate) use m20250806_create_user::M20250806CreateUserMigration;
 pub(crate) use m20250812_create_signup_code::M20250812CreateSignupCodeMigration;
@@ -31,3 +32,4 @@ pub(crate) use m20261002_entry_path_c_collation::M20261002EntryPathCCollationMig
 pub(crate) use m20261103_add_grant_delegation::M20261103AddGrantDelegationMigration;
 pub(crate) use m20261201_create_grant_revocations::M20261201CreateGrantRevocationsMigration;
 pub(crate) use m20261202_create_child_grant_revocations::M20261202CreateChildGrantRevocationsMigration;
+pub(crate) use m20261203_events_path_index::M20261203EventsPathIndexMigration;

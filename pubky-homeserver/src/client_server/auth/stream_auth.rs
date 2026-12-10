@@ -277,7 +277,7 @@ mod tests {
         session::GrantSession,
     };
     use crate::persistence::sql::events::{EventEntity, EventType};
-    use crate::services::events_service::{Mode, UserEventsFilter};
+    use crate::services::events_service::{EventStreamFilter, Mode, StreamCursor};
     use crate::shared::webdav::{EntryPath, StoragePath};
     use futures_util::{Stream, StreamExt};
     use pubky_common::{
@@ -424,17 +424,20 @@ mod tests {
                 .unwrap();
 
             Box::pin(
-                self.context.events_service.user_events_stream(
-                    UserEventsFilter {
-                        user_cursors: vec![(self.id, None)],
-                        allowed_paths: ["/pub/", "/priv/"]
-                            .map(|path| StoragePath::new(path).unwrap().into())
-                            .to_vec(),
-                        mode,
-                        limit: None,
-                    },
-                    stream_auth,
-                ),
+                self.context
+                    .events_service
+                    .stream(
+                        EventStreamFilter {
+                            cursor: StreamCursor::PerUser([(self.id, None)].into()),
+                            paths: ["/pub/", "/priv/"]
+                                .map(|path| StoragePath::new(path).unwrap().into())
+                                .to_vec(),
+                            mode,
+                            limit: None,
+                        },
+                        stream_auth,
+                    )
+                    .map(|event| event.expect("history query")),
             )
         }
     }
