@@ -533,6 +533,10 @@ async fn admin_event_stream_exposes_private_events() {
         data.contains("/priv/app/secret.txt"),
         "admin stream should include the private event: {data}"
     );
+    assert!(
+        data.contains("\nevent_time: "),
+        "admin stream events should carry event_time: {data}"
+    );
 
     // A wrong admin password is rejected with 401.
     let unauthorized = admin_client

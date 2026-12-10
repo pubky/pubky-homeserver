@@ -631,4 +631,8 @@ async fn events_stream_sdk_cookie_live_private_receives_in_scope() {
         "expected the in-scope live private event (out-of-scope excluded), got: {}",
         event.resource.path
     );
+    assert!(
+        event.event_time.is_some(),
+        "a live event should carry event_time"
+    );
 }

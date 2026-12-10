@@ -128,6 +128,37 @@ pub struct Event {
     pub event_time: Option<SystemTime>,
 }
 
+impl Event {
+    /// Create an event with no [`Self::event_time`].
+    ///
+    /// Events normally come from an [`EventStreamBuilder`] subscription. This is
+    /// for code that needs one without a homeserver, such as tests. `Event` is
+    /// `#[non_exhaustive]`, so it cannot be built with a struct literal outside
+    /// this crate; set the public fields on the returned value as needed.
+    ///
+    /// ```
+    /// use std::time::SystemTime;
+    /// use pubky::{Event, EventCursor, EventType, PubkyResource};
+    ///
+    /// let resource: PubkyResource =
+    ///     "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt".parse()?;
+    /// let mut event = Event::new(EventType::Delete, resource, EventCursor::new(42));
+    /// assert_eq!(event.event_time, None);
+    ///
+    /// event.event_time = Some(SystemTime::now());
+    /// # Ok::<(), pubky::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn new(event_type: EventType, resource: PubkyResource, cursor: EventCursor) -> Self {
+        Self {
+            event_type,
+            resource,
+            cursor,
+            event_time: None,
+        }
+    }
+}
+
 /// Builder for creating an event stream subscription.
 ///
 /// Construct via [`crate::Pubky::event_stream_for_user`] or [`crate::Pubky::event_stream_for`].
@@ -895,6 +926,18 @@ mod tests {
         assert_eq!(event.event_type.content_hash(), None);
     }
 
+    /// Parse a DEL event at cursor 1 with the given `event_time` value, or with
+    /// no `event_time` line.
+    fn parse_delete_event(event_time: Option<&str>) -> Event {
+        let mut data =
+            "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1"
+                .to_string();
+        if let Some(value) = event_time {
+            data.push_str(&format!("\nevent_time: {value}"));
+        }
+        parse_sse_event(&make_sse("DEL", &data)).unwrap()
+    }
+
     #[test]
     fn parse_event_time_as_rfc3339() {
         let cases = [
@@ -903,14 +946,7 @@ mod tests {
             ("2026-10-22T10:11:12Z", 1_792_663_872_000_000),
         ];
         for (value, unix_micros) in cases {
-            let sse = make_sse(
-                "DEL",
-                &format!(
-                    "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1\nevent_time: {value}"
-                ),
-            );
-
-            let event = parse_sse_event(&sse).unwrap();
+            let event = parse_delete_event(Some(value));
 
             assert_eq!(
                 event.event_time,
@@ -922,14 +958,7 @@ mod tests {
 
     #[test]
     fn event_time_is_none_when_homeserver_omits_it() {
-        let sse = make_sse(
-            "DEL",
-            "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1",
-        );
-
-        let event = parse_sse_event(&sse).unwrap();
-
-        assert_eq!(event.event_time, None);
+        assert_eq!(parse_delete_event(None).event_time, None);
     }
 
     #[test]
@@ -942,14 +971,7 @@ mod tests {
             "1969-12-31T23:59:59Z",
             "0000-01-01T00:00:00Z",
         ] {
-            let sse = make_sse(
-                "DEL",
-                &format!(
-                    "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1\nevent_time: {value}"
-                ),
-            );
-
-            let event = parse_sse_event(&sse).unwrap();
+            let event = parse_delete_event(Some(value));
 
             assert_eq!(event.cursor.id(), 1, "{value}");
             assert_eq!(event.event_time, None, "{value}");

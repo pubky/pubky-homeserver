@@ -196,9 +196,10 @@ paths:
         ```
 
         `event_time` is when this homeserver recorded the event, as an RFC 3339
-        UTC timestamp. Cursors define the order of events: event times come from
-        the homeserver's clock, so they follow cursor order closely but not
-        strictly.
+        UTC timestamp. The seconds carry zero, three or six fractional digits,
+        so parse it as RFC 3339 and not by position. Cursors define the order of
+        events: event times come from the homeserver's clock, so they follow
+        cursor order closely but not strictly.
 
         The path after `pubky://<user>` is the stored name, not percent-encoded.
       operationId: getAdminEventStream

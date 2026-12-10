@@ -169,4 +169,18 @@ mod tests {
         );
         assert_eq!(render(&event).await, expected);
     }
+
+    /// A stored time the formatter rejects must not cost the client the event.
+    #[tokio::test]
+    async fn event_with_an_unformattable_time_is_sent_without_event_time() {
+        let mut event = sample_event(EventType::Delete);
+        event.created_at = datetime!(-0001-01-01 0:00);
+        assert!(timestamp::to_rfc3339_utc(&event.created_at).is_err());
+
+        let expected = format!(
+            "event: DEL\ndata: {}\ndata: cursor: 42\n\n",
+            event.pubky_uri()
+        );
+        assert_eq!(render(&event).await, expected);
+    }
 }
