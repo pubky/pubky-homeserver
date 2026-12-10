@@ -43,6 +43,19 @@ icann_domain = "localhost"
 user_keys_republisher_interval = 14400 # 4 hours in seconds
 dht_relay_nodes = ["https://pkarr.pubky.app", "https://pkarr.pubky.org"]
 
+[inbox]
+enabled = true
+default_ttl_seconds = 604800 # 7 days
+max_ttl_seconds = 31536000 # 365 days
+max_pending_per_inbox = 1000
+max_pending_per_recipient = 5000
+max_pending_per_sender = 100
+max_pending_per_origin_ip = 2000
+max_pending_per_origin_ip_per_inbox = 50
+max_pending_total = 10000000
+sends_per_origin_ip_per_minute = 300
+send_burst_per_origin_ip = 100
+
 [logging]
 level = "info"
 module_levels = ["pubky_homeserver=debug", "tower_http=debug"]

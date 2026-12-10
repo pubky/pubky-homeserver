@@ -1,10 +1,11 @@
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use pubky_common::crypto::Signature;
-use serde::{Deserialize, de::DeserializeOwned};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{de::DeserializeOwned, Deserialize};
 use std::time::Duration;
 
-use super::{CUSTOM_POP_JWS_TYP, CustomPop, CustomPopClaims};
-use crate::{GRANT_JWS_TYP, GrantClaims, PopNonce, PublicKey};
+use super::{CustomPop, CustomPopClaims, CUSTOM_POP_JWS_TYP};
+use crate::auth::grant::GrantClaims;
+use crate::auth::jws::{PopNonce, GRANT_JWS_TYP};
+use crate::crypto::{PublicKey, Signature};
 
 /// Default allowance for a grant issuer's clock being ahead of the verifier.
 /// Grant expiry is never extended.

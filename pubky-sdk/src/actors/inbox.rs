@@ -1,0 +1,552 @@
+//! Homeserver inbox: send small pings to other users, and receive your own.
+//!
+//! **Experimental:** expect breaking changes in any release. See
+//! [the inbox guide](https://github.com/pubky/pubky-homeserver/blob/main/docs/INBOX.md).
+//!
+//! A ping is a wake-up signal with an optional payload of at most 512 bytes,
+//! usually pointing to new content elsewhere. The recipient's homeserver
+//! stores the payload as you send it, so encrypt it if it's private.
+//!
+//! An app opens an inbox in a directory of the user's storage with
+//! [`Inbox::open`], for example `/pub/example.com/`, which writes a `.inbox`
+//! file there. Senders then ping that directory. The inbox is scoped like the
+//! file: sending needs write capability on it, fetching read capability, and
+//! acknowledging write capability, so each app sees only its own pings. Each
+//! sender holds at most one pending ping per inbox; a newer one replaces it.
+//!
+//! - **Receive** with your own session: [`PubkySession::inbox`] returns an
+//!   [`Inbox`] that opens and closes inboxes, and fetches and acknowledges the
+//!   pings your capabilities cover.
+//! - **Send** with [`Inbox::send`]. It finds the recipient's homeserver and
+//!   sends the ping there, signed with your grant. You don't need an account
+//!   or a session there.
+//!
+//! This module is a thin client of the HTTP API. Retries and an outgoing queue
+//! are up to your application; see `docs/INBOX.md`.
+//!
+//! Errors from the homeserver arrive as
+//! [`RequestError::Server`](crate::errors::RequestError::Server). Its message
+//! holds the JSON error body, whose `error.code`, for example `inbox_full`,
+//! says what to do next; `retry_after` carries the `Retry-After` delay.
+//!
+//! A session that was signed out, or whose grant expired, fails differently:
+//! the SDK tries to refresh it first, so opening, closing, fetching, and
+//! acknowledging return
+//! [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh) with
+//! status 401.
+
+use std::time::Duration;
+
+pub use pubky_common::inbox::AcceptedPing;
+use pubky_common::{
+    crypto::PublicKey,
+    inbox::{self as wire, PING_PROOF_TYPE, PingProofData, SignedPing},
+};
+use reqwest::{Method, Response, Url};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Pkdns, PubkySession, Result,
+    client::{homeserver_url, user_endpoint_url},
+    errors::RequestError,
+    util::{read_json_body, read_response_body},
+};
+
+/// Bound on a fetch response: the most pings a fetch returns, each with the
+/// longest payload and path in their longest JSON form, where every byte is a
+/// six-byte `\uXXXX` escape, plus room for a ping's other fields.
+const MAX_FETCH_RESPONSE_BYTES: usize = wire::FETCH_LIMIT_MAX as usize
+    * (6 * (wire::PAYLOAD_MAX_BYTES + wire::PATH_MAX_BYTES) + PING_OTHER_FIELDS_MAX_BYTES);
+/// Generous room for a pending ping's sender, revision, times, cursor, and
+/// JSON syntax.
+const PING_OTHER_FIELDS_MAX_BYTES: usize = 512;
+const MAX_SMALL_RESPONSE_BYTES: usize = 4 * 1024;
+
+/// Longest wait a fetch can ask for. Set the client's request timeout above
+/// it, or leave the timeout disabled, as it is by default.
+pub const MAX_FETCH_WAIT: Duration = Duration::from_secs(wire::MAX_WAIT_SECONDS as u64);
+
+/// A pending ping, as its recipient receives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceivedPing {
+    /// The sender's public key in z-base-32: the identity whose grant signed
+    /// the ping, as the homeserver verified it.
+    pub sender: String,
+    /// The inbox the ping arrived in: the directory an app opened, such as
+    /// `/pub/example.com/`.
+    pub inbox: String,
+    /// The version of the ping in its inbox. Acknowledge with it.
+    pub revision: String,
+    /// When the homeserver accepted the ping, as RFC 3339.
+    pub received_at: String,
+    /// When the ping stops being pending, as RFC 3339.
+    pub expires_at: String,
+    /// The payload exactly as the sender submitted it, if it had one.
+    pub payload: Option<String>,
+    /// The ping's position in the order you receive pings in. Pass it as
+    /// [`FetchOptions::after`] to fetch the pings after this one. Opaque:
+    /// don't parse or compare it.
+    pub cursor: String,
+}
+
+/// A ping to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutgoingPing {
+    /// The recipient.
+    pub recipient: PublicKey,
+    /// The recipient's inbox: a directory an app of theirs opened, such as
+    /// `/pub/example.com/`, ending in `/`. Your grant needs write capability
+    /// on its `.inbox` file. A newer ping to the same inbox replaces your
+    /// pending one.
+    pub inbox: String,
+    /// 1 to 512 UTF-8 bytes, without NUL characters, delivered unchanged.
+    /// `None` sends a ping whose inbox alone says what's new.
+    pub payload: Option<String>,
+    /// How long the ping stays pending: more than zero, and rounded up to
+    /// whole seconds. `None` uses the homeserver's default; longer requests
+    /// are capped at its maximum.
+    pub ttl: Option<Duration>,
+}
+
+/// Options of [`Inbox::fetch`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchOptions {
+    /// Maximum number of pings, 1 to 100. `None` returns up to 100.
+    pub limit: Option<u32>,
+    /// How long to wait for a ping if none is pending, up to
+    /// [`MAX_FETCH_WAIT`], rounded up to whole seconds. `None` returns at
+    /// once.
+    pub wait: Option<Duration>,
+    /// Only the pings in this inbox: a directory such as `/pub/example.com/`,
+    /// ending in `/`. `None` returns pings from every inbox the session may
+    /// read.
+    pub inbox: Option<String>,
+    /// Only the pings after the one with this [`ReceivedPing::cursor`]. Use
+    /// it to read past pings you haven't acknowledged. `None` starts at the
+    /// oldest pending ping.
+    pub after: Option<String>,
+}
+
+impl ReceivedPing {
+    /// The ping as an app sees it: in the inbox's directory, where the
+    /// homeserver names the inbox's `.inbox` file.
+    ///
+    /// # Errors
+    /// [`RequestError::DecodeJson`] if the homeserver's path isn't the path
+    /// of an `.inbox` file.
+    fn from_wire(ping: wire::PendingPing) -> Result<Self> {
+        let Some(inbox) = wire::inbox_directory(&ping.path) else {
+            return Err(RequestError::DecodeJson {
+                message: format!(
+                    "the homeserver sent a ping outside an inbox: {:?}",
+                    ping.path
+                ),
+            }
+            .into());
+        };
+        Ok(Self {
+            sender: ping.sender,
+            inbox: inbox.to_owned(),
+            revision: ping.revision,
+            received_at: ping.received_at,
+            expires_at: ping.expires_at,
+            payload: ping.payload,
+            cursor: ping.cursor,
+        })
+    }
+}
+
+/// The path of the `.inbox` file that opens the inbox in the directory
+/// `inbox`.
+///
+/// # Errors
+/// [`RequestError::Validation`] unless `inbox` is a directory path, absolute
+/// and ending in `/`, whose `.inbox` file path fits the homeserver's limit.
+/// The homeserver would store a longer file, but never deliver a ping to it.
+fn marker_path(inbox: &str) -> Result<String> {
+    let Some(marker_path) = wire::inbox_marker_path(inbox) else {
+        return Err(RequestError::Validation {
+            message: format!("an inbox is a directory such as /pub/example.com/, not {inbox:?}"),
+        }
+        .into());
+    };
+    if marker_path.len() > wire::PATH_MAX_BYTES {
+        return Err(RequestError::Validation {
+            message: format!(
+                "the path of an inbox's .inbox file can be at most {} bytes, and {marker_path:?} \
+                 has {}",
+                wire::PATH_MAX_BYTES,
+                marker_path.len()
+            ),
+        }
+        .into());
+    }
+    Ok(marker_path)
+}
+
+/// `duration` in whole seconds, rounded up: the homeserver counts in seconds,
+/// and a wait or a TTL must not get shorter than the caller asked for.
+fn whole_seconds_rounded_up(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
+}
+
+/// **Experimental:** expect breaking changes in any release.
+///
+/// Your inbox through your grant session: receive the pings your
+/// capabilities cover, and send pings to other users.
+///
+/// Run one receive loop per app: fetch, handle the pings, then acknowledge
+/// them. Reading doesn't remove pings, and acknowledging removes them for
+/// every device.
+#[derive(Clone, Debug)]
+pub struct Inbox {
+    session: PubkySession,
+}
+
+impl PubkySession {
+    /// This user's inbox on their homeserver.
+    ///
+    /// Sending, fetching, and acknowledging need a grant-backed session.
+    #[must_use]
+    pub fn inbox(&self) -> Inbox {
+        Inbox {
+            session: self.clone(),
+        }
+    }
+}
+
+impl Inbox {
+    /// Opens an inbox in the directory `inbox`, such as `/pub/example.com/` or
+    /// `/priv/example.com/`, by writing its `.inbox` file. Senders can then
+    /// ping that directory. Opening an open inbox keeps its pings.
+    ///
+    /// Anyone can tell whether an inbox exists by sending to it, also under
+    /// `/priv/`. For an inbox only your contacts should know of, use a
+    /// directory with a random name and share it with them.
+    ///
+    /// # Errors
+    /// - [`RequestError::Validation`] unless `inbox` ends in `/` and the path
+    ///   of its `.inbox` file is at most 255 bytes.
+    /// - The storage errors of writing a file, for example `403` without write
+    ///   capability on the directory.
+    pub async fn open(&self, inbox: &str) -> Result<()> {
+        self.session
+            .storage()
+            .put(marker_path(inbox)?.as_str(), Vec::<u8>::new())
+            .await?;
+        Ok(())
+    }
+
+    /// Closes the inbox in the directory `inbox` by deleting its `.inbox`
+    /// file. The homeserver deletes the inbox's pending pings with it, and
+    /// rejects new ones.
+    ///
+    /// # Errors
+    /// - [`RequestError::Validation`] unless `inbox` ends in `/`.
+    /// - The storage errors of deleting a file, for example `404` if the
+    ///   inbox isn't open.
+    pub async fn close(&self, inbox: &str) -> Result<()> {
+        self.session
+            .storage()
+            .delete(marker_path(inbox)?.as_str())
+            .await?;
+        Ok(())
+    }
+
+    /// Sends `ping` to its recipient: resolves the recipient's homeserver and
+    /// sends the ping there, signed with this session's grant. The signature
+    /// is what authenticates you to that homeserver, so you need no account or
+    /// session there.
+    ///
+    /// Creates the ping in its inbox, or replaces your pending ping there.
+    /// Both look the same, so retrying is safe.
+    ///
+    /// The homeserver accepts a signed ping for 120 seconds, so your clock
+    /// must be roughly right.
+    ///
+    /// # Errors
+    /// - [`RequestError::Validation`] if `inbox` doesn't end in `/`, the TTL
+    ///   is zero, the session isn't grant-backed, the recipient has no
+    ///   published homeserver, or the grant can't sign the ping, for example
+    ///   because it expired or is a child grant.
+    /// - [`RequestError::Server`] for the homeserver's rejections, for example
+    ///   `401 invalid_authentication` for a wrong clock,
+    ///   `403 path_not_permitted` when your grant can't write to the inbox,
+    ///   `404 inbox_not_found` if the recipient has no such inbox, or
+    ///   `429 inbox_full`.
+    /// - Pkarr and transport errors.
+    pub async fn send(&self, ping: &OutgoingPing) -> Result<AcceptedPing> {
+        // Check what needs no network before the lookup.
+        let signed_ping = signed_ping(ping)?;
+        let grant = self
+            .session
+            .as_grant()
+            .ok_or_else(|| RequestError::Validation {
+                message: "sending a ping needs a grant session".into(),
+            })?;
+
+        let client = self.session.client();
+        let homeserver = Pkdns::with_client(client.clone())
+            .require_homeserver_of(&ping.recipient)
+            .await?;
+        let proof_data = PingProofData {
+            r#type: PING_PROOF_TYPE.to_owned(),
+            audience: homeserver.z32(),
+            ping: to_json(&signed_ping),
+        };
+        let proof = grant
+            .create_custom_pop(to_json(&proof_data))
+            .await
+            .map_err(|error| RequestError::Validation {
+                message: format!("couldn't sign the ping: {error}"),
+            })?;
+
+        // The ping goes to the recipient's homeserver itself, not to a user's
+        // `_pubky` name, and carries no session: the proof authenticates it.
+        let url = homeserver_url(&homeserver, wire::PINGS_ROUTE)?;
+        let request = client
+            .cross_request_anonymous(Method::POST, url)
+            .await?
+            .json(&proof);
+        let response = client.check_http_status(request.send().await?).await?;
+        read_json_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox send response").await
+    }
+
+    /// Returns the pending pings this session may read, oldest first. With
+    /// [`FetchOptions::wait`], waits up to that long for a ping when none is
+    /// pending.
+    ///
+    /// Fetching doesn't remove pings: until you acknowledge them, the next
+    /// fetch returns them again. To read past them, set
+    /// [`FetchOptions::after`].
+    ///
+    /// # Errors
+    /// - [`RequestError::Validation`] if `wait` exceeds [`MAX_FETCH_WAIT`], or
+    ///   `inbox` doesn't end in `/`.
+    /// - [`RequestError::Server`] for the homeserver's rejections, for example
+    ///   `403 path_not_permitted` for an `inbox` the session can't read, or
+    ///   `429 rate_limited` when this app has too many waiting fetches.
+    /// - [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh)
+    ///   with status 401 for a signed-out session.
+    /// - Transport errors, and [`RequestError::Oversized`] or
+    ///   [`RequestError::DecodeJson`] for unexpected responses.
+    pub async fn fetch(&self, options: FetchOptions) -> Result<Vec<ReceivedPing>> {
+        if options.wait.is_some_and(|wait| wait > MAX_FETCH_WAIT) {
+            return Err(RequestError::Validation {
+                message: format!("an inbox fetch waits at most {MAX_FETCH_WAIT:?}"),
+            }
+            .into());
+        }
+        let mut url = self.endpoint(wire::PINGS_ROUTE)?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(limit) = options.limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(wait) = options.wait {
+                query.append_pair("wait", &whole_seconds_rounded_up(wait).to_string());
+            }
+            if let Some(inbox) = &options.inbox {
+                query.append_pair("path", &marker_path(inbox)?);
+            }
+            if let Some(after) = &options.after {
+                query.append_pair("after", after);
+            }
+        }
+        let response = self.request(Method::GET, url, None::<&()>).await?;
+        let body: wire::PendingPings =
+            read_json_body(response, MAX_FETCH_RESPONSE_BYTES, "inbox fetch response").await?;
+        body.pings
+            .into_iter()
+            .map(ReceivedPing::from_wire)
+            .collect()
+    }
+
+    /// Removes `pings` from the inbox, but only in the revision you received:
+    /// a ping its sender replaced since stays pending. Needs write capability
+    /// on each inbox's `.inbox` file; pings outside it, unknown, and repeated
+    /// entries are ignored. Acknowledge only pings you no longer need the
+    /// homeserver to keep.
+    ///
+    /// The homeserver takes 100 pings a request, so more are sent in several
+    /// requests, one after the other. Without pings, no request is sent.
+    ///
+    /// # Errors
+    /// - [`RequestError::Validation`] if a ping's `inbox` isn't a directory
+    ///   path. No request is sent then.
+    /// - [`RequestError::Server`] for the homeserver's rejections.
+    /// - [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh)
+    ///   with status 401 for a signed-out session.
+    /// - Transport errors.
+    ///
+    /// If a request fails, the pings of the requests before it stay
+    /// acknowledged. Acknowledging all of them again is safe.
+    pub async fn acknowledge(&self, pings: &[ReceivedPing]) -> Result<()> {
+        let entries = pings
+            .iter()
+            .map(|ping| {
+                Ok(wire::Acknowledgment {
+                    sender: ping.sender.clone(),
+                    path: marker_path(&ping.inbox)?,
+                    revision: ping.revision.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let url = self.endpoint(wire::ACKNOWLEDGMENTS_ROUTE)?;
+        for batch in entries.chunks(wire::ACK_BATCH_MAX_ENTRIES) {
+            let request = wire::AcknowledgeRequest {
+                pings: batch.to_vec(),
+            };
+            let response = self
+                .request(Method::POST, url.clone(), Some(&request))
+                .await?;
+            read_response_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox acknowledgment").await?;
+        }
+        Ok(())
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Url> {
+        user_endpoint_url(self.session.info().public_key(), path)
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&impl Serialize>,
+    ) -> Result<Response> {
+        let client = self.session.client();
+        let request = client.cross_request(method, url).await?;
+        // A browser looks a GET up in its HTTP cache first, one request per
+        // URL at a time. A waiting fetch would hold back every equal one
+        // until it returns, in other tabs too. Inbox responses are never
+        // stored, so the lookup can only cost time: skip it.
+        #[cfg(target_arch = "wasm32")]
+        let request = request.fetch_cache_no_store();
+        let request = match body {
+            Some(body) => request.json(body),
+            None => request,
+        };
+        let response = self.session.credential().send(request, client).await?;
+        client.check_http_status(response).await
+    }
+}
+
+/// `ping` as its proof signs it.
+///
+/// # Errors
+/// [`RequestError::Validation`] unless `ping.inbox` is a directory path, or
+/// if `ping.ttl` is zero.
+fn signed_ping(ping: &OutgoingPing) -> Result<SignedPing> {
+    if ping.ttl.is_some_and(|ttl| ttl.is_zero()) {
+        return Err(RequestError::Validation {
+            message: "a ping's TTL must be more than zero".into(),
+        }
+        .into());
+    }
+    Ok(SignedPing {
+        path: marker_path(&ping.inbox)?,
+        recipient: ping.recipient.z32(),
+        payload: ping.payload.clone(),
+        // A TTL beyond what fits is beyond every homeserver's maximum too.
+        ttl_seconds: ping
+            .ttl
+            .map(|ttl| i64::try_from(whole_seconds_rounded_up(ttl)).unwrap_or(i64::MAX)),
+    })
+}
+
+/// A wire value as JSON. The inbox's wire types hold only strings, numbers,
+/// and JSON, so they always serialize.
+fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
+    serde_json::to_value(value).expect("an inbox wire value serializes to JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_received_ping_names_its_inbox_by_directory() {
+        let received =
+            ReceivedPing::from_wire(wire_ping_at("/pub/example.com/chat/.inbox")).unwrap();
+
+        assert_eq!(received.inbox, "/pub/example.com/chat/");
+    }
+
+    #[test]
+    fn a_ping_is_signed_with_its_inbox_path_and_its_ttl_in_seconds() {
+        let ping = OutgoingPing {
+            recipient: pubky_common::crypto::Keypair::random().public_key(),
+            inbox: "/pub/example.com/chat/".into(),
+            payload: Some("payload".into()),
+            ttl: Some(Duration::from_secs(3600)),
+        };
+
+        let signed = signed_ping(&ping).unwrap();
+
+        assert_eq!(
+            signed,
+            SignedPing {
+                path: "/pub/example.com/chat/.inbox".into(),
+                recipient: ping.recipient.z32(),
+                payload: Some("payload".into()),
+                ttl_seconds: Some(3600),
+            }
+        );
+    }
+
+    #[test]
+    fn a_ttl_is_rounded_up_to_whole_seconds_and_must_not_be_zero() {
+        let ping_with_ttl = |ttl| OutgoingPing {
+            recipient: pubky_common::crypto::Keypair::random().public_key(),
+            inbox: "/pub/example.com/chat/".into(),
+            payload: None,
+            ttl: Some(ttl),
+        };
+
+        let signed = signed_ping(&ping_with_ttl(Duration::from_millis(1500))).unwrap();
+        assert_eq!(signed.ttl_seconds, Some(2));
+        let signed = signed_ping(&ping_with_ttl(Duration::from_millis(1))).unwrap();
+        assert_eq!(signed.ttl_seconds, Some(1));
+        signed_ping(&ping_with_ttl(Duration::ZERO)).unwrap_err();
+    }
+
+    #[test]
+    fn an_inbox_whose_marker_path_exceeds_the_limit_is_rejected() {
+        // "/pub/" + name + "/.inbox" is 255 bytes with a name of 243.
+        let longest = format!("/pub/{}/", "k".repeat(243));
+        let too_long = format!("/pub/{}/", "k".repeat(244));
+
+        assert_eq!(marker_path(&longest).unwrap().len(), wire::PATH_MAX_BYTES);
+        marker_path(&too_long).unwrap_err();
+    }
+
+    #[test]
+    fn a_received_ping_outside_an_inbox_is_rejected() {
+        ReceivedPing::from_wire(wire_ping_at("/pub/example.com/chat/file")).unwrap_err();
+    }
+
+    fn wire_ping_at(path: &str) -> wire::PendingPing {
+        wire::PendingPing {
+            sender: "s".into(),
+            path: path.into(),
+            revision: "1".into(),
+            received_at: "t".into(),
+            expires_at: "t".into(),
+            payload: None,
+            cursor: "c".into(),
+        }
+    }
+
+    #[test]
+    fn a_ping_to_an_inbox_that_is_not_a_directory_is_not_signed() {
+        let ping = OutgoingPing {
+            recipient: pubky_common::crypto::Keypair::random().public_key(),
+            inbox: "/pub/example.com/chat".into(),
+            payload: None,
+            ttl: None,
+        };
+
+        signed_ping(&ping).unwrap_err();
+    }
+}

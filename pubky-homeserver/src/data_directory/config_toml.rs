@@ -4,6 +4,7 @@
 //! This module embeds that file at compile-time, parses it once,
 //! and lets callers optionally layer their own TOML on top.
 
+use super::inbox_toml::{deserialize_inbox, InboxToml};
 #[cfg(any(test, feature = "testing"))]
 use super::storage_config::StorageConfigToml;
 use super::storage_config::StorageToml;
@@ -209,6 +210,10 @@ pub struct ConfigToml {
     pub metrics: MetricsToml,
     /// Peer‐to‐peer DHT / PKDNS settings (public endpoints, bootstrap, relays).
     pub pkdns: PkdnsToml,
+    /// Inbox settings: whether it runs, ping expiry, and its limits.
+    /// Validated during deserialization.
+    #[serde(default, deserialize_with = "deserialize_inbox")]
+    pub inbox: InboxToml,
     /// Logging configuration. If provided, the homeserver instance attempts to init
     /// global tracing:Subscriber. If environment variables are set, they override config settings
     pub logging: Option<LoggingToml>,

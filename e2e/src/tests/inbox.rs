@@ -1,0 +1,249 @@
+//! The inbox across homeservers: a user of one homeserver sends a ping to a
+//! user of another, who receives and acknowledges it with their own session.
+
+use std::time::Duration;
+
+use pubky_testnet::pubky::errors::{Error, RequestError};
+use pubky_testnet::pubky::{
+    ClientId, FetchOptions, Keypair, OutgoingPing, PubkySession, ReceivedPing, StatusCode,
+};
+use pubky_testnet::pubky_common::crypto::PublicKey;
+use pubky_testnet::EphemeralTestnet;
+
+/// The inbox every test user opens.
+const CHAT_INBOX: &str = "/pub/inbox.e2e/chat/";
+
+/// Signs a new user up at `homeserver`, signs them in with a root grant
+/// session, and opens their [`CHAT_INBOX`].
+async fn sign_up(testnet: &EphemeralTestnet, homeserver: &PublicKey) -> PubkySession {
+    let signer = testnet.sdk().unwrap().signer(Keypair::random());
+    signer.signup(homeserver, None).await.unwrap();
+    let session = signer
+        .signin(ClientId::new("inbox.e2e").unwrap())
+        .await
+        .unwrap();
+    session.inbox().open(CHAT_INBOX).await.unwrap();
+    session
+}
+
+fn chat_ping(recipient: &PubkySession, payload: &str) -> OutgoingPing {
+    OutgoingPing {
+        recipient: recipient.public_key(),
+        inbox: CHAT_INBOX.into(),
+        payload: Some(payload.into()),
+        ttl: None,
+    }
+}
+
+/// The status and message of a homeserver's rejection.
+fn server_error(error: Error) -> (StatusCode, String) {
+    let Error::Request(RequestError::Server {
+        status, message, ..
+    }) = error
+    else {
+        panic!("expected a server error, got {error}");
+    };
+    (status, message)
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_user_of_one_homeserver_pings_a_user_of_another() {
+    let mut testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let sender_homeserver = testnet.homeserver_app().public_key();
+    let recipient_homeserver = testnet
+        .create_random_homeserver()
+        .await
+        .unwrap()
+        .public_key();
+    let sender = sign_up(&testnet, &sender_homeserver).await;
+    let recipient = sign_up(&testnet, &recipient_homeserver).await;
+
+    // The recipient waits for a ping while the sender sends one.
+    let waiting = tokio::spawn({
+        let inbox = recipient.inbox();
+        async move {
+            inbox
+                .fetch(FetchOptions {
+                    wait: Some(Duration::from_secs(10)),
+                    ..FetchOptions::default()
+                })
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // One call resolves the recipient's homeserver and sends the signed ping.
+    let accepted = sender
+        .inbox()
+        .send(&chat_ping(&recipient, "ciphertext"))
+        .await
+        .unwrap();
+    assert!(!accepted.expires_at.is_empty());
+
+    let pings = waiting.await.unwrap().unwrap();
+    assert_eq!(pings.len(), 1);
+    assert_eq!(pings[0].sender, sender.public_key().z32());
+    assert_eq!(pings[0].inbox, CHAT_INBOX);
+    assert_eq!(pings[0].payload.as_deref(), Some("ciphertext"));
+
+    recipient.inbox().acknowledge(&pings).await.unwrap();
+    let remaining = recipient
+        .inbox()
+        .fetch(FetchOptions::default())
+        .await
+        .unwrap();
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_user_pings_their_own_inbox() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let user = sign_up(&testnet, &homeserver).await;
+
+    user.inbox()
+        .send(&chat_ping(&user, "note to self"))
+        .await
+        .unwrap();
+
+    let pings = user.inbox().fetch(FetchOptions::default()).await.unwrap();
+    assert_eq!(pings.len(), 1);
+    assert_eq!(pings[0].sender, user.public_key().z32());
+    assert_eq!(pings[0].payload.as_deref(), Some("note to self"));
+
+    user.inbox().acknowledge(&pings).await.unwrap();
+    let remaining = user.inbox().fetch(FetchOptions::default()).await.unwrap();
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let sender = sign_up(&testnet, &homeserver).await;
+    let recipient = sign_up(&testnet, &homeserver).await;
+    sender
+        .inbox()
+        .send(&chat_ping(&recipient, "x"))
+        .await
+        .unwrap();
+
+    recipient.inbox().close(CHAT_INBOX).await.unwrap();
+
+    let pings = recipient
+        .inbox()
+        .fetch(FetchOptions::default())
+        .await
+        .unwrap();
+    assert!(pings.is_empty());
+    let error = sender
+        .inbox()
+        .send(&chat_ping(&recipient, "y"))
+        .await
+        .unwrap_err();
+    let (status, message) = server_error(error);
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(message.contains("inbox_not_found"), "{message}");
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_recipient_reads_one_inbox_and_past_unacknowledged_pings() {
+    const NEWS_INBOX: &str = "/pub/inbox.e2e/news/";
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let sender = sign_up(&testnet, &homeserver).await;
+    let recipient = sign_up(&testnet, &homeserver).await;
+    recipient.inbox().open(NEWS_INBOX).await.unwrap();
+    sender
+        .inbox()
+        .send(&chat_ping(&recipient, "x"))
+        .await
+        .unwrap();
+    sender
+        .inbox()
+        .send(&OutgoingPing {
+            inbox: NEWS_INBOX.into(),
+            ..chat_ping(&recipient, "y")
+        })
+        .await
+        .unwrap();
+    let inbox = recipient.inbox();
+
+    let news = inbox
+        .fetch(FetchOptions {
+            inbox: Some(NEWS_INBOX.into()),
+            ..FetchOptions::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(news.len(), 1);
+    assert_eq!(news[0].inbox, NEWS_INBOX);
+
+    let oldest = inbox
+        .fetch(FetchOptions {
+            limit: Some(1),
+            ..FetchOptions::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(oldest[0].inbox, CHAT_INBOX);
+    // Nothing was acknowledged, and the cursor still moves on.
+    let after_oldest = inbox
+        .fetch(FetchOptions {
+            after: Some(oldest[0].cursor.clone()),
+            ..FetchOptions::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_oldest, news);
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn more_pings_than_one_request_takes_are_acknowledged_in_several() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let sender = sign_up(&testnet, &homeserver).await;
+    let recipient = sign_up(&testnet, &homeserver).await;
+    sender
+        .inbox()
+        .send(&chat_ping(&recipient, "x"))
+        .await
+        .unwrap();
+    let inbox = recipient.inbox();
+    let pending = inbox.fetch(FetchOptions::default()).await.unwrap();
+    // 100 pings fill a request. The homeserver ignores these, because their
+    // revision isn't pending, and the pending ping needs a second request.
+    let not_pending = ReceivedPing {
+        revision: "00000000-0000-4000-8000-000000000000".into(),
+        ..pending[0].clone()
+    };
+    let mut pings = vec![not_pending; 100];
+    pings.extend(pending);
+
+    inbox.acknowledge(&pings).await.unwrap();
+
+    let remaining = inbox.fetch(FetchOptions::default()).await.unwrap();
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn an_inbox_that_could_never_receive_is_not_opened() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let recipient = sign_up(&testnet, &homeserver).await;
+    // The path of this inbox's `.inbox` file is one byte over the 255 a
+    // homeserver delivers pings to.
+    let too_long = format!("/pub/{}/", "k".repeat(244));
+
+    let error = recipient.inbox().open(&too_long).await.unwrap_err();
+
+    assert!(
+        matches!(error, Error::Request(RequestError::Validation { .. })),
+        "{error}"
+    );
+}

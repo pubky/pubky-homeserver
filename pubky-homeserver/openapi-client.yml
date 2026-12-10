@@ -21,9 +21,9 @@ info:
     <label>.<user-key>` serves `/pub/website/<label>/`. OpenAPI cannot route by
     `Host`, so this is described here; see `docs/WEBSITES.md`.
 
-    Paths whose first segment is `auth`, `events`, `events-stream`, `info`,
-    `priv`, `pub`, `session`, `signup`, `signup_tokens` or `storage` stay on the
-    API. Other paths serve the site: folders serve `index.html`, `/dir`
+    Paths whose first segment is `auth`, `events`, `events-stream`, `inbox`,
+    `info`, `priv`, `pub`, `session`, `signup`, `signup_tokens` or `storage` stay
+    on the API. Other paths serve the site: folders serve `index.html`, `/dir`
     redirects with `301` to `/dir/` when only `dir/index.html` exists, and a
     missing file returns `404` with the site's `404.html` when present. Folders
     are never listed. Responses carry `Cache-Control: no-cache` and
@@ -97,6 +97,37 @@ info:
     is done once the entry is removed; a blob the backend refuses to remove
     stays until the next write or delete on the path.
 
+    ## Inbox
+
+    **Experimental:** expect breaking changes to these routes in any release.
+
+    When `/info` lists `inbox`, the homeserver accepts pings for its users at
+    `/inbox/...`. A ping tells the recipient the sender has something new for
+    them. It goes to an inbox and has an optional opaque payload of at most 512
+    bytes. See `docs/INBOX.md`.
+
+    An inbox is a `.inbox` file that the recipient's app writes with `PUT` in
+    a directory under `/pub/` or `/priv/`; its content is ignored. A ping's
+    path is that file's path, such as `/pub/example.com/.inbox`. Deleting the
+    file closes the inbox and deletes its pending pings.
+
+    - **Senders** can be users of any homeserver and need no session here.
+      Each send carries the sender's grant and a custom proof that contains
+      the ping.
+    - **Recipients** fetch and acknowledge with their grant session from
+      `POST /auth/grant/session`. Cookie sessions get `401`.
+    - **The `.inbox` file scopes the inbox's pings.** Sending and
+      acknowledging need write capability on it, fetching read capability, so
+      each app handles only its own pings.
+
+    Inbox routes return errors as `InboxError` JSON with a stable `code` and
+    carry `Cache-Control: no-store`. Sends apply their own limits per client
+    network instead of the operator's path limits below. Fetches and
+    acknowledgments are subject to those path limits, whose `429` isn't
+    `InboxError` JSON. A method that an inbox route doesn't support gets
+    `405 method_not_allowed` with an `Allow` header. A homeserver whose
+    `/info` doesn't list `inbox` has no inbox routes.
+
     ## Rate Limits
 
     Operators can limit request counts per path and method, keyed by client IP
@@ -132,6 +163,8 @@ tags:
   description: Event streaming and historical feeds
 - name: Signup Tokens
   description: Signup token management
+- name: Inbox
+  description: Pings to this homeserver's users
 paths:
   "/":
     get:
@@ -177,6 +210,7 @@ paths:
                 - grant-delegation
                 - webdav-locks
                 - websites
+                - inbox
   "/signup_tokens/{token}":
     description: Only GET is supported. Unsupported methods return 405 with Allow set to GET.
     get:
@@ -1397,6 +1431,288 @@ paths:
           description: The session lacks read capability for a requested private path.
         '404':
           description: A requested user was not found.
+  "/inbox/pings":
+    post:
+      tags:
+      - Inbox
+      summary: Send or replace a ping
+      description: |-
+        Stores the ping that the request's proof contains. The request needs
+        no session: the grant and the proof authenticate it.
+
+        The ping goes to the recipient's inbox at `path`, which must be an
+        existing `.inbox` file of a user of this homeserver who isn't
+        disabled. The sender is the identity that signed the grant, and the
+        grant needs write capability on `path`. Each sender has at most one
+        pending ping per inbox, so a new one replaces it. Creation and
+        replacement return the same response, so retrying is safe.
+
+        A proof is accepted until it's 120 seconds old, and rejected if it's
+        dated more than 30 seconds in the future. Proofs aren't recorded, so
+        the same request can be sent again while its proof is accepted. A
+        request sent again after a newer ping to the same inbox replaces the
+        newer ping.
+
+        Creating a ping must fit the limits on pending pings: per sender, per
+        client network, per recipient across their inboxes, per inbox, per
+        client network in the inbox, and for the whole homeserver. The
+        defaults are 100, 2,000, 5,000, 1,000, 50, and 10,000,000. The
+        allowance per client network in an inbox shrinks as other networks
+        fill the inbox. Replacing a pending ping always fits.
+      operationId: sendInboxPing
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/InboxSendPingRequest"
+      responses:
+        '200':
+          description: Ping stored.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxAcceptedPing"
+        '400':
+          description: |-
+            `invalid_request`: the body isn't a JSON object of this schema, or
+            the signed ping has a missing or unknown field. `invalid_path`,
+            `invalid_recipient`, `invalid_payload`, or `invalid_ttl`: a field
+            of the signed ping is invalid.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '401':
+          description: |-
+            `invalid_authentication`: a signature is invalid, the grant
+            expired, the proof isn't a ping proof for this homeserver, or it's
+            too old or dated in the future. The response doesn't say which.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '403':
+          description: |-
+            `path_not_permitted`: the capabilities of the grant don't allow
+            writing to the ping's path.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '404':
+          description: |-
+            `inbox_not_found`: the recipient isn't a user of this homeserver,
+            is disabled, or has no `.inbox` file at `path`. Check the path, or
+            look up the recipient's homeserver again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '413':
+          description: |-
+            `payload_too_large`: the payload exceeds 512 UTF-8 bytes.
+            `credential_too_large`: `grant` exceeds 16,384 bytes or `pop`
+            8,192 bytes. `request_too_large`: the body exceeds 24,640 bytes.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '415':
+          description: "`unsupported_media_type`: `Content-Type` isn't `application/json`."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '429':
+          description: |-
+            The ping wasn't stored; retry after `Retry-After`.
+            `sender_limit`, `ip_limit`, `inbox_full`:
+            a limit on pending pings is reached; capacity frees up when the
+            recipient acknowledges pings or they expire. `ip_limit` concerns the
+            client network, so another network may help.
+            `rate_limited`: the identity sends more than 30 pings a minute or 10
+            at once, or too many sends of it or to the recipient are in progress.
+            `ip_rate_limited`: the client network sends too often, 300 a minute
+            and 100 at once by default. Rejected sends count too, also those
+            of an identity that sends too often itself.
+          headers:
+            Retry-After:
+              "$ref": "#/components/headers/InboxRetryAfter"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '503':
+          description: |-
+            `storage_unavailable`: the database is busy; retry with backoff.
+            `service_capacity_exceeded`: the homeserver holds the maximum number
+            of pending pings; retry after `Retry-After`, which only this code
+            carries.
+          headers:
+            Retry-After:
+              "$ref": "#/components/headers/InboxRetryAfter"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+    get:
+      tags:
+      - Inbox
+      summary: Receive pending pings, optionally waiting
+      description: |-
+        Returns the session user's pending, unexpired pings from all inboxes
+        whose `.inbox` file the session's grant may read, oldest first.
+        Disabled users can still fetch.
+
+        Reads don't remove pings: until they're acknowledged, the next fetch
+        returns them again. To read past them, pass the last ping's `cursor`
+        as `after`. A ping that its sender replaces moves to the end of the
+        order, so a fetch after a cursor returns the new version.
+
+        If no ping is pending and `wait` is above zero, the request waits up to
+        `wait` seconds for one. It also ends early, usually with nothing, when
+        the server shuts down. Set your HTTP client and proxy timeouts above
+        the wait. A grant can have 16 waiting requests; another one ends the
+        grant's oldest once it waited 5 seconds, and until then gets
+        `429 rate_limited`. An account can have 64 waiting requests across its
+        grants; beyond that, new ones get `429 rate_limited`.
+
+        The grant session is checked again before pings are returned, so a
+        session signed out or revoked during the wait gets `401`.
+      operationId: receiveInboxPings
+      security:
+      - bearerAuth: []
+      parameters:
+      - name: limit
+        in: query
+        description: Maximum number of pings to return.
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 100
+      - name: wait
+        in: query
+        description: Seconds to wait for a ping if none is pending.
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 25
+          default: 0
+      - name: path
+        in: query
+        description: Return only the pings in the inbox at this path.
+        schema:
+          "$ref": "#/components/schemas/InboxPath"
+      - name: after
+        in: query
+        description: |-
+          Return only the pings after the one with this `cursor`. With
+          `wait`, the request waits for a ping after it.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Pending pings, possibly none.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxPingList"
+        '400':
+          description: |-
+            `invalid_request`: an unknown parameter, a value out of range, or
+            an `after` that isn't a cursor the homeserver returned.
+            `invalid_path`: `path` isn't the path of a `.inbox` file.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '401':
+          description: "`unauthenticated`: no valid grant session."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '403':
+          description: "`path_not_permitted`: the session's grant can't read the inbox at `path`."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '429':
+          description: "`rate_limited`: the grant has 16 waiting fetches and the oldest is younger than 5 seconds, or the account has 64."
+          headers:
+            Retry-After:
+              "$ref": "#/components/headers/InboxRetryAfter"
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '503':
+          description: "`storage_unavailable`: the database is busy; retry with backoff."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+  "/inbox/pings/ack":
+    post:
+      tags:
+      - Inbox
+      summary: Acknowledge received pings
+      description: |-
+        Removes the listed pings from the session user's inbox, for every
+        device. A ping is removed only if its revision matches, so a newer
+        version its sender sent meanwhile stays pending, and only if the
+        session's grant may write to its path. Entries that match nothing or
+        lie outside that scope are ignored. Disabled users can acknowledge too.
+        Store a ping durably before you acknowledge it.
+      operationId: acknowledgeInboxPings
+      security:
+      - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/InboxAcknowledgeRequest"
+      responses:
+        '204':
+          description: Acknowledgments applied.
+        '400':
+          description: |-
+            `invalid_request`: malformed JSON, a body or an entry that isn't a
+            JSON object, an unknown field, an invalid sender or revision, or
+            not 1 to 100 entries. `invalid_path`: an invalid path.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '401':
+          description: "`unauthenticated`: no valid grant session."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '413':
+          description: "`request_too_large`: the body exceeds 65,536 bytes."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '415':
+          description: "`unsupported_media_type`: `Content-Type` isn't `application/json`."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '503':
+          description: "`storage_unavailable`: the database is busy; retry with backoff."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
 components:
   securitySchemes:
     bearerAuth:
@@ -1411,6 +1727,15 @@ components:
         Deprecated. In practice, the cookie name is the user's z-base-32
         public key and the value is the session secret. The `name` field here
         is a placeholder; the actual name varies per user.
+  headers:
+    InboxRetryAfter:
+      description: |-
+        Seconds to wait before retrying. After a rate limit, when the next
+        request is allowed. After a capacity error, advisory: capacity can free
+        up earlier, and a retry can fail again.
+      schema:
+        type: integer
+        minimum: 1
   parameters:
     IfLockToken:
       name: If
@@ -1445,6 +1770,208 @@ components:
       schema:
         type: string
   schemas:
+    InboxPubkyId:
+      type: string
+      pattern: "^[13456789abcdefghijkmnopqrstuwxyz]{52}$"
+      description: A Pubky public key in z-base-32, without the `pubky` prefix.
+    InboxPath:
+      type: string
+      maxLength: 255
+      pattern: "^/(pub|priv)/(.*/)?\\.inbox$"
+      description: |-
+        The inbox a ping goes to: the path of its `.inbox` file, for example
+        `/pub/example.com/.inbox`. A canonical path under `/pub/` or `/priv/`
+        of at most 255 UTF-8 bytes, without `//`, `.`, or `..` segments. The
+        file scopes the inbox's pings: sending and acknowledging need `w` on
+        it, fetching `r`. Each sender holds at most one pending ping per inbox.
+    InboxRevision:
+      type: string
+      format: uuid
+      description: |-
+        One version of a ping, in the hyphenated lower-case form the
+        homeserver returns. Compare revisions only for equality.
+    InboxSendPingRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - grant
+      - pop
+      properties:
+        grant:
+          type: string
+          maxLength: 16384
+          description: The sender's root-signed compact grant JWS (`pubky-grant`).
+        pop:
+          type: string
+          maxLength: 8192
+          description: |-
+            Compact custom proof JWS (`pubky-custom-pop-v1`) signed by the
+            grant's client key. Its `data` is an `InboxPingProofData`.
+    InboxPingProofData:
+      type: object
+      additionalProperties: false
+      description: |-
+        The `data` a ping's proof signs. Sign it right before sending: the
+        homeserver accepts the proof for 120 seconds.
+      required:
+      - type
+      - audience
+      - ping
+      properties:
+        type:
+          type: string
+          const: pubky-inbox-ping-v1
+        audience:
+          allOf:
+          - "$ref": "#/components/schemas/InboxPubkyId"
+          description: |-
+            This homeserver's public key, compared byte for byte, so a proof
+            for one homeserver can't send at another.
+        ping:
+          "$ref": "#/components/schemas/InboxSignedPing"
+    InboxSignedPing:
+      type: object
+      additionalProperties: false
+      description: The ping to store. It has no `sender`; the sender signed the grant.
+      required:
+      - path
+      - recipient
+      properties:
+        path:
+          "$ref": "#/components/schemas/InboxPath"
+        recipient:
+          "$ref": "#/components/schemas/InboxPubkyId"
+        payload:
+          type: string
+          minLength: 1
+          description: |-
+            Optional. 1 to 512 UTF-8 bytes without NUL characters, stored and
+            delivered unchanged. The homeserver can read it, so encrypt it if
+            it's private. Without it, the path alone says what's new.
+        ttl_seconds:
+          type: integer
+          minimum: 1
+          description: |-
+            Seconds until the ping expires. Defaults to 7 days and is capped at
+            365 days, unless the operator configured otherwise. The response's
+            `expires_at` shows the applied expiry.
+    InboxAcceptedPing:
+      type: object
+      required:
+      - accepted_at
+      - expires_at
+      properties:
+        accepted_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+    InboxPingList:
+      type: object
+      required:
+      - pings
+      properties:
+        pings:
+          type: array
+          items:
+            "$ref": "#/components/schemas/InboxPing"
+    InboxPing:
+      type: object
+      required:
+      - sender
+      - path
+      - revision
+      - received_at
+      - expires_at
+      - payload
+      - cursor
+      properties:
+        sender:
+          "$ref": "#/components/schemas/InboxPubkyId"
+        path:
+          "$ref": "#/components/schemas/InboxPath"
+        revision:
+          "$ref": "#/components/schemas/InboxRevision"
+        cursor:
+          type: string
+          description: |-
+            The ping's position in the receive order. Pass it as `after` to
+            fetch the pings after this one. Opaque: don't parse or compare it.
+        received_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        payload:
+          type:
+          - string
+          - 'null'
+          description: The payload exactly as the sender submitted it, or `null` without one.
+    InboxAcknowledgeRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - pings
+      properties:
+        pings:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - sender
+            - path
+            - revision
+            properties:
+              sender:
+                "$ref": "#/components/schemas/InboxPubkyId"
+              path:
+                "$ref": "#/components/schemas/InboxPath"
+              revision:
+                "$ref": "#/components/schemas/InboxRevision"
+    InboxError:
+      type: object
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          required:
+          - code
+          - message
+          properties:
+            code:
+              type: string
+              enum:
+              - invalid_request
+              - invalid_recipient
+              - invalid_path
+              - invalid_ttl
+              - invalid_payload
+              - inbox_not_found
+              - method_not_allowed
+              - path_not_permitted
+              - unauthenticated
+              - invalid_authentication
+              - payload_too_large
+              - request_too_large
+              - credential_too_large
+              - unsupported_media_type
+              - sender_limit
+              - ip_limit
+              - inbox_full
+              - rate_limited
+              - ip_rate_limited
+              - storage_unavailable
+              - service_capacity_exceeded
+              description: Stable machine-readable error code. Branch on this.
+            message:
+              type: string
+              description: Human-readable description. Don't parse it.
     ClientInfoResponse:
       type: object
       required:

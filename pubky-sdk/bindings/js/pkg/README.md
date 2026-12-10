@@ -709,6 +709,35 @@ offline.
 See [Sign and verify custom data](https://github.com/pubky/pubky-homeserver/blob/main/docs/CUSTOM_POP.md) for Rust and
 JavaScript examples and the verification contract.
 
+### Inbox
+
+> [!WARNING]
+> The inbox is experimental. Expect breaking changes in any release.
+
+Send small pings to other users, and receive your own. An app opens an inbox in
+a directory of its user's storage, and senders ping that directory. Sending and
+acknowledging need write capability on the inbox, fetching read capability.
+
+```js
+// Open an inbox, so others can ping you there.
+await session.inbox.open("/pub/my-app/chat/");
+
+// Send to another user's inbox. The SDK finds the recipient's homeserver and
+// sends the ping there, signed with your grant.
+await session.inbox.send({
+  recipient: recipient.z32(),
+  inbox: "/pub/my-app/chat/",
+  payload: "<your payload>", // Optional.
+});
+
+// Receive: wait up to 25 seconds, handle the pings, then acknowledge them.
+const pings = await session.inbox.fetch({ waitSeconds: 25 });
+await session.inbox.acknowledge(pings);
+```
+
+See [the inbox guide](https://github.com/pubky/pubky-homeserver/blob/main/docs/INBOX.md)
+for the receive loop, acknowledging, cursors, and errors.
+
 ## Logging
 
 The SDK ships with a WASM logger that bridges Rust `log` output into the browser or Node console. Call `setLogLevel` **once at application start**, before constructing `Pubky` or other SDK actors, to choose how verbose the logs should be.

@@ -29,8 +29,8 @@ pub use admin_server::{AdminServer, AdminServerBuildError};
 pub use app_context::{AppContext, AppContextBuildError};
 pub use client_server::{ClientServer, ClientServerBuildError};
 pub use data_directory::{
-    storage_config, AdminToml, ClientIdentityToml, ConfigReadError, ConfigToml, LoggingToml,
-    MetricsToml, PersistentDataDir,
+    storage_config, AdminToml, ClientIdentityToml, ConfigReadError, ConfigToml, InboxToml,
+    InvalidInboxToml, LoggingToml, MetricsToml, PersistentDataDir,
 };
 pub use homeserver_app::{HomeserverApp, HomeserverAppBuildError};
 pub use metrics_server::{MetricsServer, MetricsServerBuildError};
