@@ -66,6 +66,13 @@ impl Event {
 
     /// Get when the homeserver recorded the event, in Unix epoch milliseconds.
     /// Returns undefined when the homeserver does not send it.
+    ///
+    /// This is not when the content was authored: rewriting a resource, or moving
+    /// it to another homeserver, produces a new event with a new time.
+    ///
+    /// Order events by `cursor`, not by this time. Times follow cursor order
+    /// closely but not strictly, so allow a small margin when using one to decide
+    /// where to stop reading.
     #[wasm_bindgen(getter, js_name = "eventTimeMs")]
     pub fn event_time_ms(&self) -> Option<f64> {
         self.event_time_ms

@@ -119,9 +119,12 @@ pub struct Event {
     /// When the homeserver recorded this event.
     ///
     /// This is not when the content was authored: rewriting a resource, or moving
-    /// it to another homeserver, produces a new event with a new time. Event times
-    /// never decrease as cursors increase. `None` when the homeserver predates this
-    /// field or sends a value this SDK cannot read.
+    /// it to another homeserver, produces a new event with a new time. `None` when
+    /// the homeserver predates this field or sends a value this SDK cannot read.
+    ///
+    /// Order events by [`Self::cursor`], not by this time. Times follow cursor
+    /// order closely but not strictly, so allow a small margin when using one
+    /// to decide where to stop reading.
     pub event_time: Option<SystemTime>,
 }
 

@@ -1312,10 +1312,12 @@ paths:
         `event_time` is when this homeserver recorded the event, as an RFC 3339
         UTC timestamp. It is not when the content was authored: rewriting a
         file, or moving it to another homeserver, gives it a new event with a new
-        time. Event times never decrease as cursors increase, so a client reading
-        with `reverse=true` can stop at the first event whose `event_time` is
-        older than the window it wants. Clients must ignore data lines they do not
-        recognise.
+        time. Cursors define the order of events. Event times come from the
+        homeserver's clock, so they follow cursor order closely but not strictly:
+        concurrent writes and clock adjustments can put a later event slightly
+        earlier. A client reading with `reverse=true` can stop once `event_time`
+        is older than the window it wants, and should allow a small margin, such
+        as a minute. Clients must ignore data lines they do not recognise.
       operationId: getClientEventStream
       security:
       - {}

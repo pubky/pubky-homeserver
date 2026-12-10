@@ -153,7 +153,8 @@ pub async fn feed(
 /// ```
 ///
 /// `event_time` is when this homeserver recorded the event, as an RFC 3339 UTC
-/// timestamp.
+/// timestamp. Cursors define the order of events: event times come from the
+/// homeserver's clock, so they follow cursor order closely but not strictly.
 pub async fn feed_stream(
     State(state): State<AppState>,
     session: Option<AuthSession>,
