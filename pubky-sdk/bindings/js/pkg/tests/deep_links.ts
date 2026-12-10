@@ -13,7 +13,6 @@ import {
   Assert,
   IsExact,
   assertPubkyError,
-  createSignupToken,
 } from "./utils.js";
 
 const HOMESERVER_PUBLICKEY = PublicKey.from(

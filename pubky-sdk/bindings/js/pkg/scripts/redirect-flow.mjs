@@ -123,10 +123,7 @@ function withFragment(url, change) {
 async function ring() {
   const sdk = Pubky.testnet();
   const signer = sdk.signer(Keypair.random());
-  const token = await (await fetch("http://127.0.0.1:6288/generate_signup_token", {
-    headers: { "X-Admin-Password": "admin" },
-  })).text();
-  await signer.signup(PublicKey.from(HOMESERVER), token);
+  await signer.signup(PublicKey.from(HOMESERVER));
   let approvals = 0;
   return {
     get approvals() { return approvals; },

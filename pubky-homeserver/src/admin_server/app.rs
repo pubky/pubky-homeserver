@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::origin_rejection::reject_requests_with_origin;
 use super::routes::{
     admin_events, dav_handler, delete_entry,
     disable_users::{disable_user, enable_user},
@@ -16,10 +17,9 @@ use crate::{
     AppContextBuildError,
 };
 use axum::routing::{any, delete, post};
-use axum::{http::Method, routing::get, Router};
+use axum::{http::Method, middleware, routing::get, Router};
 use axum_server::Handle;
 use tokio::task::JoinHandle;
-use tower_http::cors::CorsLayer;
 
 /// Admin password protected router.
 fn create_protected_router(password: &str) -> Router<AppState> {
@@ -66,7 +66,9 @@ pub(crate) fn create_app(state: AppState) -> axum::routing::IntoMakeService<Rout
         .merge(public_router)
         .route("/dav{*path}", any(dav_handler::dav_handler))
         .with_state(state)
-        .layer(CorsLayer::very_permissive());
+        // Outermost of the routes' layers, so it runs before any authentication.
+        // There is deliberately no CORS layer: see `origin_rejection`.
+        .layer(middleware::from_fn(reject_requests_with_origin));
 
     with_trace_layer(app).into_make_service()
 }
@@ -171,7 +173,10 @@ impl Drop for AdminServer {
 mod tests {
     use std::str::FromStr;
 
-    use axum::http::{header::ALLOW, Method, StatusCode};
+    use axum::http::{
+        header::{ALLOW, CONTENT_SECURITY_POLICY, VARY},
+        Method, StatusCode,
+    };
     use axum_test::TestServer;
     use base64::Engine;
     use pubky_common::crypto::Keypair;
@@ -443,6 +448,83 @@ mod tests {
         assert_eq!(body["next_cursor"], serde_json::Value::Null);
     }
 
+    /// A web page cannot use the admin server: every request with an `Origin`
+    /// header is refused before authentication, so it gets the same answer
+    /// with correct credentials as with none, and no CORS header invites the
+    /// browser to go on.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_requests_with_origin_are_rejected() {
+        let context = AppContext::test().await;
+        let server = create_test_server(&context);
+        let pubkey = Keypair::random().public_key();
+        context.user_service.create(&pubkey).await.unwrap();
+        let file_url = format!("/dav/{}/pub/from-a-page.txt", pubkey.z32());
+        let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+
+        let requests = [
+            (Method::GET, "/dav/"),
+            (propfind, "/dav/"),
+            (Method::PUT, file_url.as_str()),
+            (Method::DELETE, file_url.as_str()),
+            (Method::GET, "/generate_signup_token"),
+            (Method::POST, "/generate_signup_token"),
+            (Method::GET, "/"),
+            (Method::GET, "/no-such-route"),
+        ];
+        for (method, path) in &requests {
+            let from_page = || {
+                server
+                    .method(method.clone(), path)
+                    .add_header("Origin", "https://attacker.example")
+            };
+            let with_credentials = from_page()
+                .add_header("Authorization", auth_header().as_str())
+                .admin_auth();
+            for response in [with_credentials.await, from_page().await] {
+                response.assert_status_forbidden();
+                assert!(
+                    response
+                        .maybe_header("access-control-allow-origin")
+                        .is_none(),
+                    "{method} {path} must not carry CORS headers"
+                );
+                response.assert_header(VARY, "origin");
+            }
+        }
+
+        // This server's own origin, as the test client addresses it, and the
+        // origin of a sandboxed page, are refused like any other.
+        for origin in ["http://localhost", "null"] {
+            server
+                .put(&file_url)
+                .add_header("Origin", origin)
+                .add_header("Authorization", auth_header().as_str())
+                .await
+                .assert_status_forbidden();
+        }
+
+        let preflight = server
+            .method(Method::OPTIONS, &file_url)
+            .add_header("Origin", "https://attacker.example")
+            .add_header("Access-Control-Request-Method", "PUT")
+            .add_header("Access-Control-Request-Headers", "authorization")
+            .await;
+        preflight.assert_status_forbidden();
+        assert!(preflight
+            .maybe_header("access-control-allow-origin")
+            .is_none());
+
+        // The refused PUT wrote nothing. A request without `Origin` is answered,
+        // and tells caches that the answer depended on the header's absence.
+        let without_origin = server
+            .get(&file_url)
+            .add_header("Authorization", auth_header().as_str())
+            .await;
+        without_origin.assert_status_not_found();
+        without_origin.assert_header(VARY, "origin");
+    }
+
     fn auth_header() -> String {
         let auth = base64::engine::general_purpose::STANDARD.encode("admin:admin");
         format!("Basic {auth}")
@@ -472,6 +554,38 @@ mod tests {
             .expect_success()
             .await;
         response.assert_status_ok();
+    }
+
+    /// A browser must not run a user's uploaded page as a page of the admin
+    /// server, so file and listing responses under /dav are sandboxed.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_dav_responses_are_sandboxed() {
+        let context = AppContext::test().await;
+        let server = create_test_server(&context);
+        let pubkey = Keypair::random().public_key();
+        context.user_service.create(&pubkey).await.unwrap();
+        let directory_url = format!("/dav/{}/pub/", pubkey.z32());
+        let page_url = format!("{directory_url}page.html");
+
+        server
+            .put(&page_url)
+            .add_header("Authorization", auth_header().as_str())
+            .bytes(b"<script>alert(1)</script>".to_vec().into())
+            .expect_success()
+            .await;
+
+        for url in [&page_url, &directory_url] {
+            let response = server
+                .get(url)
+                .add_header("Authorization", auth_header().as_str())
+                .await;
+            response.assert_status_ok();
+            // Both are pages a browser would render.
+            let content_type = response.header("content-type");
+            assert!(content_type.to_str().unwrap().starts_with("text/html"));
+            response.assert_header(CONTENT_SECURITY_POLICY, "sandbox allow-downloads");
+        }
     }
 
     /// PUT a file via WebDAV, GET it back, then DELETE it.

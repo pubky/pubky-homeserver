@@ -9,6 +9,12 @@ info:
     Most operations require the `X-Admin-Password` header. The root identification
     endpoint is public, while `/dav/{path}` uses HTTP Basic authentication with
     username `admin` and the admin password.
+
+    The Admin Server cannot be called from web pages. It sends no CORS headers,
+    and it answers `403 Forbidden` to every request that carries an `Origin`
+    header, before checking credentials. Call it from a command-line tool, a
+    native WebDAV client or another server. Every response carries
+    `Vary: Origin`, so a cache does not reuse an answer across the two cases.
   version: 0.9.0
   license:
     name: MIT
@@ -318,6 +324,14 @@ paths:
       responses:
         '200':
           description: File content
+          headers:
+            Content-Security-Policy:
+              description: |-
+                Always `sandbox allow-downloads`, so a browser that opens a
+                stored HTML file does not run its scripts. Every response the
+                WebDAV handler produces carries it, whatever the method.
+              schema:
+                type: string
         '404':
           description: Not found
     put:

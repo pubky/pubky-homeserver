@@ -6,9 +6,8 @@ export async function restoreLegacyCookie(
   sdk: Pubky,
   signer: Signer,
   homeserver: PublicKey,
-  signupToken: string,
 ): Promise<Session> {
-  await signer.signup(homeserver, signupToken);
+  await signer.signup(homeserver);
   const flow = LegacyPubky.testnet().startCookieAuthFlow(
     "/:rw", AuthFlowKind.signin(), "http://localhost:15412/inbox",
   );
