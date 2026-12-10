@@ -1,7 +1,10 @@
 use pubky_common::events::{EventCursor, EventType};
-use sea_query::{Condition, Expr, ExprTrait, Iden, Order, PostgresQueryBuilder, Query, SimpleExpr};
+use sea_query::{
+    Condition, Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query, SimpleExpr,
+};
 use sea_query_sqlx::SqlxBinder;
 use sqlx::{postgres::PgRow, Row};
+use time::PlainDateTime;
 
 use crate::{
     constants::PUBLIC_ROOT,
@@ -35,6 +38,10 @@ impl EventRepository {
     /// Ensures auto-increment IDs are always committed in order.
     const EVENT_INSERT_LOCK_ID: i64 = 0x6576656e_74730000; // "events"
 
+    /// How far the latest event's time may be ahead of the clock before a new
+    /// event that repeats it is logged as a warning.
+    const EVENT_TIME_AHEAD_OF_CLOCK_WARNING: time::Duration = time::Duration::minutes(1);
+
     /// Get the maximum event ID in the database.
     /// Returns 0 if no events exist.
     pub async fn get_max_id<'a>(executor: &mut UnifiedExecutor<'a>) -> Result<u64, sqlx::Error> {
@@ -50,14 +57,31 @@ impl EventRepository {
     }
 
     /// Create a new event.
-    /// The executor can either be db.pool() or a transaction.
+    /// The executor can either be db.pool() or a transaction. Only a transaction
+    /// keeps event times in id order when events are created concurrently.
     pub async fn create<'a>(
         user_id: i32,
         event_type: EventType,
         path: &EntryPath,
         executor: &mut UnifiedExecutor<'a>,
     ) -> Result<EventEntity, sqlx::Error> {
-        let created_at = timestamp::now_naive_utc();
+        // Event times never decrease as ids increase, which lets a client reading
+        // newest-first stop at the first event older than the window it wants. The
+        // clock alone does not give that: it is read before the wait for the insert
+        // lock below, and it can be set back. So an event is never recorded as older
+        // than the latest one. The cost is that after a clock that ran ahead, new
+        // events repeat the latest time until the clock catches up.
+        let latest_event_time = Query::select()
+            .column(EventIden::CreatedAt)
+            .from(EVENT_TABLE)
+            .order_by(EventIden::Id, Order::Desc)
+            .limit(1)
+            .to_owned();
+        let now = timestamp::now_naive_utc();
+        let created_at = Func::greatest([
+            Expr::val(now),
+            SimpleExpr::SubQuery(None, Box::new(latest_event_time.into())),
+        ]);
         let mut columns = vec![
             EventIden::Type,
             EventIden::User,
@@ -68,7 +92,7 @@ impl EventRepository {
             SimpleExpr::Value(event_type.to_string().into()),
             SimpleExpr::Value(user_id.into()),
             SimpleExpr::Value(path.path().as_str().into()),
-            SimpleExpr::Value(created_at.into()),
+            created_at.into(),
         ];
 
         if let Some(hash) = event_type.content_hash() {
@@ -81,7 +105,7 @@ impl EventRepository {
             .columns(columns)
             .values(values)
             .expect("Failed to build insert statement")
-            .returning_col(EventIden::Id)
+            .returning(Query::returning().columns([EventIden::Id, EventIden::CreatedAt]))
             .to_owned();
 
         let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
@@ -92,16 +116,28 @@ impl EventRepository {
         // order. Without this, concurrent transactions can commit out of sequence
         // order, creating a window where a later ID is visible before an earlier
         // one, causing the poll-based event broadcaster to skip events.
+        // It also means the latest event the insert reads is the one just before
+        // it, which is what keeps event times in id order.
         // The lock is transaction-scoped and auto-releases on commit/rollback.
         // In autocommit mode (bare pool connection) the lock is harmless: the
         // implicit transaction covers the entire statement, so there is no
-        // interleaving window to begin with.
+        // interleaving window to begin with. It is released before the insert
+        // runs, though, so it does not order the times of concurrent inserts.
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(Self::EVENT_INSERT_LOCK_ID)
             .execute(&mut *con)
             .await?;
         let ret_row: PgRow = sqlx::query_with(&query, values).fetch_one(con).await?;
         let event_id: i64 = ret_row.try_get(EventIden::Id.to_string().as_str())?;
+        let created_at: PlainDateTime =
+            ret_row.try_get(EventIden::CreatedAt.to_string().as_str())?;
+        if created_at - now > Self::EVENT_TIME_AHEAD_OF_CLOCK_WARNING {
+            // Nothing else tells an operator that an earlier event was recorded with
+            // a clock that ran ahead, and that event times stand still until then.
+            tracing::warn!(
+                "Event {event_id} repeats the latest event time {created_at}, which is ahead of the clock ({now})"
+            );
+        }
         Ok(EventEntity {
             id: event_id as u64,
             user_id,
@@ -649,5 +685,101 @@ mod tests {
         assert!(events
             .iter()
             .all(|e| !e.path.path().as_str().starts_with("/priv/")));
+    }
+
+    /// A clock set back, or read before a wait for the insert lock, must not
+    /// give a later event an earlier time.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn event_time_never_precedes_the_latest_event() {
+        let db = SqlDb::test().await;
+        let user_pubkey = Keypair::random().public_key();
+        let user = UserService::new(db.clone())
+            .create(&user_pubkey)
+            .await
+            .unwrap();
+        let path = EntryPath::new(user_pubkey, StoragePath::new("/pub/file").unwrap());
+
+        let first =
+            EventRepository::create(user.id, EventType::Delete, &path, &mut db.pool().into())
+                .await
+                .unwrap();
+        let ahead_of_the_clock = first.created_at + time::Duration::hours(1);
+        sqlx::query("UPDATE events SET created_at = $1 WHERE id = $2")
+            .bind(ahead_of_the_clock)
+            .bind(first.id as i64)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let second =
+            EventRepository::create(user.id, EventType::Delete, &path, &mut db.pool().into())
+                .await
+                .unwrap();
+
+        assert_eq!(second.created_at, ahead_of_the_clock);
+        let stored = EventRepository::get_by_cursor(
+            Some(first.cursor()),
+            None,
+            EventVisibility::All,
+            &mut db.pool().into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored, vec![second]);
+    }
+
+    /// Production inserts run in transactions, where the clock is read before the
+    /// wait for the insert lock and the event before it commits during that wait.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn event_time_follows_an_event_committed_during_the_lock_wait() {
+        let db = SqlDb::test().await;
+        let user_pubkey = Keypair::random().public_key();
+        let user = UserService::new(db.clone())
+            .create(&user_pubkey)
+            .await
+            .unwrap();
+        let path = EntryPath::new(user_pubkey, StoragePath::new("/pub/file").unwrap());
+
+        let mut first_tx = db.pool().begin().await.unwrap();
+        let first = EventRepository::create(
+            user.id,
+            EventType::Delete,
+            &path,
+            &mut UnifiedExecutor::from_tx(&mut first_tx),
+        )
+        .await
+        .unwrap();
+        let ahead_of_the_clock = first.created_at + time::Duration::hours(1);
+        sqlx::query("UPDATE events SET created_at = $1 WHERE id = $2")
+            .bind(ahead_of_the_clock)
+            .bind(first.id as i64)
+            .execute(&mut *first_tx)
+            .await
+            .unwrap();
+
+        let second = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let mut second_tx = db.pool().begin().await.unwrap();
+                let second = EventRepository::create(
+                    user.id,
+                    EventType::Delete,
+                    &path,
+                    &mut UnifiedExecutor::from_tx(&mut second_tx),
+                )
+                .await
+                .unwrap();
+                second_tx.commit().await.unwrap();
+                second
+            }
+        });
+        // Let the second insert reach the lock the first transaction holds.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!second.is_finished());
+        first_tx.commit().await.unwrap();
+
+        assert_eq!(second.await.unwrap().created_at, ahead_of_the_clock);
     }
 }

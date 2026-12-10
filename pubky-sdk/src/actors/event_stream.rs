@@ -85,6 +85,7 @@
 //! ```
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 use std::{io::Cursor, num::NonZeroUsize, pin::Pin};
 
 use crate::PublicKey;
@@ -93,6 +94,7 @@ use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use pubky_common::{StoragePath, constants::storage::PRIVATE_ROOT, crypto::Hash};
 use reqwest::Method;
 use sse_core::{MessageEvent, SseDecoder, SseEvent, SseStream, SseStreamError};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
 pub use pubky_common::events::{EventCursor, EventType};
@@ -106,6 +108,7 @@ use crate::{
 
 /// A single event from the event stream.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Event {
     /// Type of event (PUT with content hash, or DELETE).
     pub event_type: EventType,
@@ -113,6 +116,13 @@ pub struct Event {
     pub resource: PubkyResource,
     /// Cursor for pagination (event ID).
     pub cursor: EventCursor,
+    /// When the homeserver recorded this event.
+    ///
+    /// This is not when the content was authored: rewriting a resource, or moving
+    /// it to another homeserver, produces a new event with a new time. Event times
+    /// never decrease as cursors increase. `None` when the homeserver predates this
+    /// field or sends a value this SDK cannot read.
+    pub event_time: Option<SystemTime>,
 }
 
 /// Builder for creating an event stream subscription.
@@ -647,12 +657,14 @@ mod bounded_tests;
 /// data: pubky://user_pubkey/pub/example.txt
 /// data: cursor: 42
 /// data: content_hash: <base64 of raw 32-byte blake3 digest> (required for PUT events)
+/// data: event_time: <RFC 3339 timestamp> (absent from older homeservers)
 /// ```
 fn parse_sse_event(sse: &MessageEvent) -> Result<Event> {
     // Parse SSE data by prefix
     let mut path: Option<String> = None;
     let mut cursor: Option<EventCursor> = None;
     let mut content_hash_base64: Option<String> = None;
+    let mut event_time: Option<SystemTime> = None;
 
     for (i, line) in sse.data.lines().enumerate() {
         if let Some(cursor_str) = line.strip_prefix("cursor: ") {
@@ -663,6 +675,8 @@ fn parse_sse_event(sse: &MessageEvent) -> Result<Event> {
             })?);
         } else if let Some(hash) = line.strip_prefix("content_hash: ") {
             content_hash_base64 = Some(hash.to_string());
+        } else if let Some(rfc3339) = line.strip_prefix("event_time: ") {
+            event_time = parse_event_time(rfc3339);
         } else if i == 0 {
             // First line without a known prefix is the path
             path = Some(line.to_string());
@@ -705,7 +719,19 @@ fn parse_sse_event(sse: &MessageEvent) -> Result<Event> {
         event_type,
         resource,
         cursor,
+        event_time,
     })
+}
+
+/// Parse an `event_time` value, an RFC 3339 timestamp.
+///
+/// The time is advisory, so a value this SDK cannot read is `None` rather than an
+/// error: an error would make the stream skip an otherwise valid event.
+fn parse_event_time(rfc3339: &str) -> Option<SystemTime> {
+    let event_time = OffsetDateTime::parse(rfc3339, &Rfc3339).ok()?;
+    // `SystemTime::from(OffsetDateTime)` panics on WASM for a time before the epoch.
+    let since_epoch = Duration::try_from(event_time - OffsetDateTime::UNIX_EPOCH).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(since_epoch)
 }
 
 /// Decode a base64-encoded content hash into a Hash.
@@ -800,6 +826,67 @@ mod tests {
         assert_eq!(event.resource.path.as_str(), "/pub/deleted.txt");
         assert_eq!(event.cursor.id(), 100);
         assert_eq!(event.event_type.content_hash(), None);
+    }
+
+    #[test]
+    fn parse_event_time_as_rfc3339() {
+        let cases = [
+            ("2026-10-22T10:11:12.123456+00:00", 1_792_663_872_123_456),
+            ("2026-10-22T10:11:12.123456Z", 1_792_663_872_123_456),
+            ("2026-10-22T10:11:12Z", 1_792_663_872_000_000),
+        ];
+        for (value, unix_micros) in cases {
+            let sse = make_sse(
+                "DEL",
+                &format!(
+                    "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1\nevent_time: {value}"
+                ),
+            );
+
+            let event = parse_sse_event(&sse).unwrap();
+
+            assert_eq!(
+                event.event_time,
+                Some(SystemTime::UNIX_EPOCH + Duration::from_micros(unix_micros)),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_time_is_none_when_homeserver_omits_it() {
+        let sse = make_sse(
+            "DEL",
+            "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1",
+        );
+
+        let event = parse_sse_event(&sse).unwrap();
+
+        assert_eq!(event.event_time, None);
+    }
+
+    #[test]
+    fn unreadable_event_time_keeps_the_event() {
+        for value in [
+            "yesterday",
+            "1792663872123",
+            "2026-10-22T10:11:12",
+            "2026-13-01T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "0000-01-01T00:00:00Z",
+        ] {
+            let sse = make_sse(
+                "DEL",
+                &format!(
+                    "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1\nevent_time: {value}"
+                ),
+            );
+
+            let event = parse_sse_event(&sse).unwrap();
+
+            assert_eq!(event.cursor.id(), 1, "{value}");
+            assert_eq!(event.event_time, None, "{value}");
+        }
     }
 
     #[test]

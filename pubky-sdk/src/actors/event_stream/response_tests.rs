@@ -5,7 +5,6 @@ use crate::{
     util::tests::{ServedConnection, serve_response},
 };
 use pubky_common::storage_path::MAX_STORAGE_PATH_TOTAL_LENGTH;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

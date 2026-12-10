@@ -10,6 +10,7 @@ use crate::wrappers::resource::PubkyResource;
 /// for await (const event of stream) {
 ///   console.log(event.eventType);  // "PUT" or "DEL"
 ///   console.log(event.cursor);     // cursor string for pagination
+///   console.log(event.eventTimeMs); // when the homeserver recorded the event
 ///
 ///   if (event.eventType === "PUT") {
 ///     console.log("Hash:", event.contentHash);
@@ -32,6 +33,8 @@ pub struct Event {
     cursor: String,
     /// Content hash (blake3) in raw 32-byte base64 format (only for PUT events).
     content_hash: Option<String>,
+    /// When the homeserver recorded the event, in Unix epoch milliseconds.
+    event_time_ms: Option<f64>,
 }
 
 #[wasm_bindgen]
@@ -60,6 +63,13 @@ impl Event {
     pub fn content_hash(&self) -> Option<String> {
         self.content_hash.clone()
     }
+
+    /// Get when the homeserver recorded the event, in Unix epoch milliseconds.
+    /// Returns undefined when the homeserver does not send it.
+    #[wasm_bindgen(getter, js_name = "eventTimeMs")]
+    pub fn event_time_ms(&self) -> Option<f64> {
+        self.event_time_ms
+    }
 }
 
 impl From<pubky::Event> for Event {
@@ -72,12 +82,17 @@ impl From<pubky::Event> for Event {
             }
             pubky::EventType::Delete => ("DEL".to_string(), None),
         };
+        let event_time_ms = value
+            .event_time
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since_epoch| since_epoch.as_millis() as f64);
 
         Event {
             event_type,
             resource: PubkyResource::from(value.resource),
             cursor: value.cursor.to_string(),
             content_hash,
+            event_time_ms,
         }
     }
 }

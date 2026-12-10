@@ -1301,7 +1301,16 @@ paths:
         data: pubky://user_pubkey/pub/example.txt
         data: cursor: 42
         data: content_hash: r0NJufX5oaagQE3qNtzJSZvLJcmtwRK3zJqTyuQfMmI=
+        data: event_time: 2026-10-22T10:11:12.123456+00:00
         ```
+
+        `event_time` is when this homeserver recorded the event, as an RFC 3339
+        UTC timestamp. It is not when the content was authored: rewriting a
+        file, or moving it to another homeserver, gives it a new event with a new
+        time. Event times never decrease as cursors increase, so a client reading
+        with `reverse=true` can stop at the first event whose `event_time` is
+        older than the window it wants. Clients must ignore data lines they do not
+        recognise.
       operationId: getClientEventStream
       security:
       - {}
