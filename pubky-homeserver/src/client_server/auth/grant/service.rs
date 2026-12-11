@@ -95,9 +95,9 @@ impl GrantAuthService {
         pop_jws: &JwsCompact,
     ) -> Result<GrantSessionResponse, AuthServiceError> {
         let grant = self.verify_grant_and_pop(grant_jws, pop_jws).await?;
-        let user = self.find_user(&grant).await?;
-        let new_grant = NewGrant::direct(&grant, user.id);
         let mut tx = self.sql_db.pool().begin().await?;
+        let user = self.lock_grant_owner(&grant.iss, &mut tx).await?;
+        let new_grant = NewGrant::direct(&grant, user.id);
         Self::store_grant(&new_grant, uexecutor!(tx)).await?;
         self.mint_session(&grant, tx).await
     }
@@ -153,6 +153,7 @@ impl GrantAuthService {
     ) -> Result<(), AuthServiceError> {
         let user_id = auth.user_id();
         let mut tx = self.sql_db.pool().begin().await?;
+        self.lock_grant_owner(auth.user_key(), &mut tx).await?;
         let stored = GrantRepository::get_by_id(grant_id, uexecutor!(tx)).await;
         match stored {
             Ok(grant) if grant.user_id == user_id => {
@@ -168,7 +169,7 @@ impl GrantAuthService {
         Ok(())
     }
 
-    /// Record the ID and close any stream opened by a concurrent first exchange.
+    /// Record the unseen ID and notify listeners in the same transaction.
     async fn revoke_unseen_grant(
         user_id: i32,
         grant_id: &GrantId,
@@ -454,23 +455,15 @@ impl GrantAuthService {
         Ok(verify_grant(compact)?)
     }
 
-    /// Look up the user identified by the grant's `iss` claim. Returns error if not found.
-    async fn find_user(&self, grant: &GrantClaims) -> Result<UserEntity, AuthServiceError> {
-        map_not_found(
-            self.user_service.get(&grant.iss).await,
-            AuthServiceError::UserNotFound,
-        )
-    }
-
-    /// Child exchange and sign-out can lock the owner even before the parent has a row.
+    /// Serialize first use and revocation even before the grant has a row to lock.
     async fn lock_grant_owner(
         &self,
-        grant: &GrantClaims,
+        owner: &PublicKey,
         tx: &mut Transaction<'static, Postgres>,
     ) -> Result<UserEntity, AuthServiceError> {
         map_not_found(
             self.user_service
-                .get_for_no_key_update(&grant.iss, uexecutor!(*tx))
+                .get_for_no_key_update(owner, uexecutor!(*tx))
                 .await,
             AuthServiceError::UserNotFound,
         )
@@ -1492,7 +1485,7 @@ mod tests {
     #[pubky_test_utils::test]
     async fn proof_logout_accepts_expired_grants_but_session_issuance_does_not() {
         let service = test_service().await;
-        let (user, _) = create_test_user(&service).await;
+        let (user, user_id) = create_test_user(&service).await;
         let client = Keypair::random();
         let (grant_jws, _, grant) = sign_grant_with_client_id(
             &user,
@@ -1501,8 +1494,7 @@ mod tests {
             "test.app",
             0,
         );
-        let stored_user = service.find_user(&grant).await.unwrap();
-        let new_grant = NewGrant::direct(&grant, stored_user.id);
+        let new_grant = NewGrant::direct(&grant, user_id);
         GrantAuthService::store_grant(&new_grant, &mut service.sql_db.pool().into())
             .await
             .unwrap();

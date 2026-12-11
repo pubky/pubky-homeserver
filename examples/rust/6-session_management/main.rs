@@ -143,7 +143,7 @@ async fn delete_session(session: PubkySession, grant_id: &str) -> Result<()> {
     let grant_id = GrantId::parse(grant_id)?;
     GrantManager::new(&session).revoke(&grant_id).await?;
     signout(session).await;
-    println!("Deleted session with grant id {grant_id}.");
+    println!("Recorded revocation for grant ID {grant_id}.");
 
     Ok(())
 }

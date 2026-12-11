@@ -334,6 +334,8 @@ impl ParentGrant {
     /// @throws {PubkyError} `AuthenticationError` with
     /// `data.denial === "insufficient_permissions"` if the request exceeds this
     /// parent. Send the user to `request.declinedUrl(error.data.denial)`.
+    /// @throws {PubkyError} `AuthenticationError` if either capability list is
+    /// empty or exceeds 4,096 bytes.
     /// @throws {PubkyError} `ClientStateError` once `signOut` has started for
     /// this parent, in this tab or another.
     #[wasm_bindgen(js_name = "issueChild")]

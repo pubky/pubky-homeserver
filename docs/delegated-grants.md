@@ -317,7 +317,7 @@ The homeserver accepts a chain only when all of these are true:
 - Each child scope and action is within the parent, compared by path rather than
   by string prefix.
 - Each grant names at least one capability, and its `caps` joined with commas is
-  at most 4,096 bytes.
+  at most 4,096 bytes. The SDK checks this before signing either grant.
 - Each `client_id` is a non-empty string of at most 253 UTF-8 bytes and excludes NUL (U+0000).
 
 Revocation skips the lifetime, clock and capability-list checks, so any chain

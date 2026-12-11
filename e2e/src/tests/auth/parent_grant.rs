@@ -11,8 +11,9 @@ use hpke::{
     Deserializable, Kem, OpModeR, Serializable,
 };
 use pubky_testnet::pubky::{
-    deep_links::ChildGrantRequest, errors::RequestError, FeatureSupport, ParentGrantCredential,
-    PubkySigner,
+    deep_links::ChildGrantRequest,
+    errors::{AuthError, RequestError},
+    FeatureSupport, ParentGrantCredential, PubkySigner,
 };
 use pubky_testnet::pubky_common::{
     auth::{
@@ -98,11 +99,20 @@ async fn signer_approval_gives_the_holder_a_parent_and_its_keys() {
 
 #[tokio::test]
 #[pubky_testnet::test]
-async fn declining_keys_still_approves_storage() {
+async fn parent_approval_checks_the_selected_capabilities() {
     let testnet = build_full_testnet().await;
     let (_, signer) = signed_up_user(&testnet).await;
     let flow = parent_flow(&testnet, Keypair::random());
-    signer
+    let oversized = vec![Capability::read("/pub/chat/").unwrap(); 400].into();
+    for caps in [Capabilities::default(), oversized] {
+        assert!(matches!(
+            signer
+                .approve_auth_with_capabilities(flow.authorization_url(), &caps)
+                .await,
+            Err(Error::Authentication(AuthError::Validation(_)))
+        ));
+    }
+    let approval = signer
         .approve_auth_with_capabilities(
             flow.authorization_url(),
             &"/pub/:rw,/priv/:rw".parse().unwrap(),
@@ -111,6 +121,12 @@ async fn declining_keys_still_approves_storage() {
         .unwrap();
 
     let parent = flow.await_parent_credential().await.unwrap();
+    assert_eq!(approval.grant_id.as_ref(), Some(&parent.claims().jti));
+    assert_eq!(
+        approval.client_id.as_ref(),
+        Some(&parent.claims().client_id)
+    );
+    assert_eq!(approval.capabilities.as_slice(), parent.claims().caps);
     assert_eq!(parent.claims().caps.len(), 2);
     assert_eq!(parent.encryption_keys().scopes().len(), 0);
 }

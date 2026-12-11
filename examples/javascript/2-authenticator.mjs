@@ -61,7 +61,6 @@ if (a.testnet) {
 }
 
 // 4) Approve the auth request URL
-await signer.approveAuthRequest(authUrl);
-console.log(
-  "Auth approval delivered to relay. The 3rd-party app should have a grant-backed session now.",
-);
+const { grantId } = await signer.approveAuthRequest(authUrl);
+console.log("Auth approval delivered to relay.");
+if (grantId) console.log(`Grant ID: ${grantId}`);
