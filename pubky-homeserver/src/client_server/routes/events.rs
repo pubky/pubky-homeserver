@@ -17,7 +17,6 @@ use axum::{
 };
 use futures_util::{Stream, StreamExt};
 use pubky_common::crypto::PublicKey;
-use std::convert::Infallible;
 use tower_cookies::Cookies;
 
 use crate::{
@@ -29,12 +28,9 @@ use crate::{
         query_params::ListQueryParams,
         AppState,
     },
-    constants::{PRIVATE_ROOT, PUBLIC_ROOT},
-    persistence::sql::events::{EventCursor, EventEntity, PathFilter},
-    services::{
-        events_service::{ClientStreamQuery, EventStreamError, UserEventsFilter},
-        user_service::UserService,
-    },
+    constants::{DEFAULT_LIST_LIMIT, PRIVATE_ROOT, PUBLIC_ROOT},
+    persistence::sql::events::{EventEntity, PathFilter},
+    services::events_service::{parse_cursor, EventStreamFilter, EventStreamQuery, Resume},
     shared::{webdav::StoragePath, HttpError, HttpResult},
 };
 
@@ -46,10 +42,7 @@ enum EventStreamTenantScope<'a> {
 }
 
 impl<'a> EventStreamTenantScope<'a> {
-    fn from_query(
-        paths: &[StoragePath],
-        user_cursors: &'a [(PublicKey, Option<EventCursor>)],
-    ) -> Self {
+    fn from_query(paths: &[StoragePath], resume: &'a Resume) -> Self {
         if !paths
             .iter()
             .any(|path| path.as_str().starts_with(PRIVATE_ROOT))
@@ -57,8 +50,9 @@ impl<'a> EventStreamTenantScope<'a> {
             return Self::PublicOnly;
         }
 
-        match user_cursors {
-            [(tenant, _)] => Self::PrivateSingleTenant(tenant),
+        // A private path needs exactly one tenant; an all-users stream has none.
+        match resume.users().as_slice() {
+            [tenant] => Self::PrivateSingleTenant(tenant),
             _ => Self::PrivateUnsupported,
         }
     }
@@ -111,10 +105,7 @@ pub async fn feed(
     State(state): State<AppState>,
     params: ListQueryParams,
 ) -> HttpResult<impl IntoResponse> {
-    let cursor = params.cursor.as_deref().unwrap_or("0");
-    let cursor = cursor
-        .parse::<EventCursor>()
-        .map_err(|_| HttpError::bad_request(format!("Invalid cursor: {cursor}")))?;
+    let cursor = parse_cursor(params.cursor.as_deref().unwrap_or("0"))?;
 
     let events = state
         .context
@@ -165,9 +156,9 @@ pub async fn feed_stream(
     headers: HeaderMap,
     cookies: Cookies,
     raw_query: RawQuery,
-) -> HttpResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    let query = ClientStreamQuery::parse(raw_query.0.as_deref().unwrap_or(""))?;
-    let tenant_scope = EventStreamTenantScope::from_query(&query.paths, &query.user_cursors);
+) -> HttpResult<Sse<impl Stream<Item = Result<Event, sqlx::Error>>>> {
+    let query = EventStreamQuery::parse(raw_query.0.as_deref().unwrap_or(""))?;
+    let tenant_scope = EventStreamTenantScope::from_query(&query.paths, &query.resume);
 
     // A presented Bearer disables both middleware-resolved and
     // homeserver-addressed cookie authentication for this endpoint.
@@ -201,34 +192,37 @@ pub async fn feed_stream(
         .authorize(session, &state.auth_state)
         .await?;
 
-    let user_cursors = resolve_user_ids(&query.user_cursors, &state.context.user_service).await?;
+    let limit = effective_limit(&query);
+    let cursor = query.resume.resolve(&state.context.user_service).await?;
 
     let stream = state
         .context
         .events_service
-        .user_events_stream(
-            UserEventsFilter {
-                user_cursors,
-                allowed_paths,
+        .stream(
+            EventStreamFilter {
+                cursor,
+                paths: allowed_paths,
                 mode: query.mode,
-                limit: query.limit,
+                limit,
             },
             stream_auth,
         )
-        .map(|event| Ok::<_, Infallible>(event.to_sse_event()));
+        // An error item fails the response body; see `EventsService::stream`.
+        .map(|event| event.map(|event| event.to_sse_event()));
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-/// Resolve user public keys to user IDs, keeping each user's cursor.
-async fn resolve_user_ids(
-    user_cursors: &[(PublicKey, Option<EventCursor>)],
-    user_service: &UserService,
-) -> Result<Vec<(i32, Option<EventCursor>)>, EventStreamError> {
-    let pubkeys: Vec<PublicKey> = user_cursors.iter().map(|(pk, _)| pk.clone()).collect();
-    let ids = user_service.get_ids(&pubkeys).await?;
-    let cursors = user_cursors.iter().map(|(_, cursor)| *cursor);
-    Ok(ids.into_iter().zip(cursors).collect())
+/// The request's `limit`, defaulting to one page for a batch request over every
+/// user, the page size of the legacy `GET /events/` feed. A live stream has no
+/// default and replays the whole history before tailing.
+fn effective_limit(query: &EventStreamQuery) -> Option<u16> {
+    let all_users = query.resume.users().is_empty();
+    if all_users && !query.mode.live() {
+        query.limit.or(Some(DEFAULT_LIST_LIMIT))
+    } else {
+        query.limit
+    }
 }
 
 fn has_bearer_auth(headers: &HeaderMap) -> bool {
@@ -311,8 +305,8 @@ mod tests {
         })
     }
 
-    fn cursors(keys: &[&PublicKey]) -> Vec<(PublicKey, Option<EventCursor>)> {
-        keys.iter().map(|k| ((*k).clone(), None)).collect()
+    fn users(keys: &[&PublicKey]) -> Resume {
+        Resume::PerUser(keys.iter().map(|k| ((*k).clone(), None)).collect())
     }
 
     fn reject_status(result: Result<Vec<PathFilter>, HttpError>) -> StatusCode {
@@ -324,12 +318,12 @@ mod tests {
 
     fn authorize(
         paths: &[StoragePath],
-        user_cursors: &[(PublicKey, Option<EventCursor>)],
+        resume: &Resume,
         session: Option<&AuthSession>,
     ) -> Result<Vec<PathFilter>, HttpError> {
         authorized_paths(
             paths,
-            EventStreamTenantScope::from_query(paths, user_cursors),
+            EventStreamTenantScope::from_query(paths, resume),
             session,
         )
     }
@@ -359,14 +353,14 @@ mod tests {
     #[test]
     fn authorized_paths_defaults_to_public_dir_filter() {
         let u = pk();
-        let filters = authorize(&[], &cursors(&[&u]), None).unwrap();
+        let filters = authorize(&[], &users(&[&u]), None).unwrap();
         assert_eq!(filters, vec![pf("/pub/")]);
     }
 
     #[test]
     fn authorized_paths_rejects_anonymous_private_path() {
         let u = pk();
-        let status = reject_status(authorize(&[wd("/priv/app/")], &cursors(&[&u]), None));
+        let status = reject_status(authorize(&[wd("/priv/app/")], &users(&[&u]), None));
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
@@ -374,7 +368,7 @@ mod tests {
     fn authorized_paths_allows_cookie_session_own_private_path() {
         let owner = pk();
         let session = cookie_session(owner.clone(), Capabilities::from(vec![Capability::root()]));
-        let filters = authorize(&[wd("/priv/app/")], &cursors(&[&owner]), Some(&session)).unwrap();
+        let filters = authorize(&[wd("/priv/app/")], &users(&[&owner]), Some(&session)).unwrap();
         assert_eq!(filters, vec![pf("/priv/app/")]);
     }
 
@@ -384,10 +378,41 @@ mod tests {
         let session = cookie_session(a, Capabilities::from(vec![Capability::root()]));
         let status = reject_status(authorize(
             &[wd("/priv/app/")],
-            &cursors(&[&b]),
+            &users(&[&b]),
             Some(&session),
         ));
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn authorized_paths_rejects_private_path_without_users() {
+        let owner = pk();
+        let session = grant_session(owner, Capabilities::from(vec![Capability::root()]));
+        let all_users = Resume::Global { cursor: None };
+        let status = reject_status(authorize(&[wd("/priv/app/")], &all_users, Some(&session)));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let status = reject_status(authorize(&[wd("/priv/app/")], &all_users, None));
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn all_users_batch_requests_default_the_limit() {
+        let limit = |query: &str| effective_limit(&EventStreamQuery::parse(query).unwrap());
+        assert_eq!(limit(""), Some(DEFAULT_LIST_LIMIT));
+        assert_eq!(limit("cursor=42&reverse=true"), Some(DEFAULT_LIST_LIMIT));
+        assert_eq!(limit("limit=7"), Some(7));
+        // A live stream and a request that names users have no default.
+        assert_eq!(limit("live=true"), None);
+        assert_eq!(limit(&format!("user={}", pk().z32())), None);
+        assert_eq!(limit(&format!("user={}:1", pk().z32())), None);
+    }
+
+    #[test]
+    fn authorized_paths_defaults_to_public_dir_filter_without_users() {
+        assert_eq!(
+            authorize(&[], &Resume::Global { cursor: None }, None).unwrap(),
+            vec![pf("/pub/")]
+        );
     }
 
     #[test]
@@ -396,7 +421,7 @@ mod tests {
         let session = grant_session(a.clone(), Capabilities::from(vec![Capability::root()]));
         let status = reject_status(authorize(
             &[wd("/priv/app/")],
-            &cursors(&[&a, &b]),
+            &users(&[&a, &b]),
             Some(&session),
         ));
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -411,7 +436,7 @@ mod tests {
         );
         let status = reject_status(authorize(
             &[wd("/priv/other/")],
-            &cursors(&[&owner]),
+            &users(&[&owner]),
             Some(&session),
         ));
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -426,7 +451,7 @@ mod tests {
         );
         let filters = authorize(
             &[wd("/pub/"), wd("/priv/app/")],
-            &cursors(&[&owner]),
+            &users(&[&owner]),
             Some(&session),
         )
         .unwrap();
@@ -436,7 +461,7 @@ mod tests {
     #[test]
     fn authorized_paths_allows_public_paths_with_multiple_users() {
         let (a, b) = (pk(), pk());
-        let filters = authorize(&[wd("/pub/")], &cursors(&[&a, &b]), None).unwrap();
+        let filters = authorize(&[wd("/pub/")], &users(&[&a, &b]), None).unwrap();
         assert_eq!(filters, vec![pf("/pub/")]);
     }
 }

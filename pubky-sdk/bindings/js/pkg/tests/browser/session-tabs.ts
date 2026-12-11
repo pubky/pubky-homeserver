@@ -1,6 +1,5 @@
 // Each Electron window loads its own SDK instance against shared browser storage.
 import { Pubky, Keypair, PublicKey, Session, Signer, GrantManager, AuthFlowKind } from "../../index.js";
-import { createSignupToken } from "../utils.js";
 
 const sdk = Pubky.testnet();
 const store = sdk.browserSessionStore;
@@ -16,6 +15,7 @@ let failPersist = false;
 let holdWrite = false;
 let holdExchange = false;
 let releaseFetch: (() => void) | undefined;
+let streamReader: ReadableStreamDefaultReader<unknown> | undefined;
 const changes: unknown[] = [];
 addEventListener("pubky-session-changed", event => changes.push((event as CustomEvent).detail));
 
@@ -97,7 +97,7 @@ async function identity() { return current.grant!.grantId(); }
 const tabs = {
   async create(delegated = false) {
     signer = sdk.signer(Keypair.random());
-    await signer.signup(PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"), await createSignupToken());
+    await signer.signup(PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"));
     if (delegated) {
       const flow = await sdk.startGrantAuthFlow("/pub/tabs.test/:rw", AuthFlowKind.signin(), {
         clientId: "tabs.test", relay: "http://localhost:15412/inbox",
@@ -181,6 +181,19 @@ const tabs = {
   holdWrite() { holdWrite = true; },
   holdExchange() { holdExchange = true; },
   held() { return !!releaseFetch; },
+  /** The SDK's Web Locks across every tab of this origin. */
+  async sessionLocks() {
+    const names = (locks: LockInfo[] = []) =>
+      locks.map(lock => lock.name ?? "").filter(name => name.startsWith("pubky-"));
+    const { held, pending } = await navigator.locks.query();
+    return { held: names(held), pending: names(pending) };
+  },
+  async openStream() {
+    const events = await sdk.eventStreamForUser(current.info.publicKey, null)
+      .session(current).path("/pub/tabs.test/").live().subscribe();
+    streamReader = events.getReader();
+  },
+  async closeStream() { await streamReader?.cancel(); streamReader = undefined; },
   release() { releaseFetch?.(); releaseFetch = undefined; },
   exchangeCount() { return exchanges; },
   changes() { return changes; },

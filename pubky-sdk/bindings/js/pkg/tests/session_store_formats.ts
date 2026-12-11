@@ -1,6 +1,5 @@
 import test from "tape";
 import { AuthFlowKind, Keypair, Pubky, PublicKey, type Capabilities } from "../index.js";
-import { createSignupToken } from "./utils.js";
 
 // Check the persisted layout as well as the public list API.
 async function storedSessionIds(): Promise<string[]> {
@@ -36,10 +35,7 @@ for (const delegated of [false, true]) {
     Reflect.set(globalThis, "__pubkyGrantCanUseDelegationOverride", delegated);
     try {
       const signer = sdk.signer(Keypair.random());
-      await signer.signup(
-        PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"),
-        await createSignupToken(),
-      );
+      await signer.signup(PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"));
       const clientId = "session-store-formats.test";
       async function authorize(approvalFormat: "bareGrant" | "signedApprovalV1", capabilities: Capabilities = "/pub/compat/:rw") {
         const flow = await sdk.startGrantAuthFlow(capabilities, AuthFlowKind.signin(), {

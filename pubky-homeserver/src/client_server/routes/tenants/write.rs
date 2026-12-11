@@ -103,7 +103,7 @@ mod tests {
         convert::Infallible,
         fs, future,
         num::{NonZeroU32, NonZeroUsize},
-        time::Duration,
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     use axum::{
@@ -113,7 +113,17 @@ mod tests {
     };
     use axum_test::TestServer;
     use futures_util::{stream, StreamExt};
-    use pubky_common::{capabilities::Capability, crypto::Keypair};
+    use pubky_common::{
+        auth::{
+            grant::GrantClaims,
+            grant_session_responses::GrantSessionResponse,
+            jws::{sign_jws, ClientId, GrantId, PopNonce, GRANT_JWS_TYP, POP_JWS_TYP},
+            pop::PopProofClaims,
+        },
+        capabilities::Capability,
+        crypto::Keypair,
+    };
+    use serde_json::json;
     use tokio::{
         sync::oneshot,
         time::{self, timeout},
@@ -321,5 +331,144 @@ mod tests {
                 .await
                 .assert_status(StatusCode::CREATED);
         }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn accepted_grant_upload_completes_after_bearer_rotation_and_signout() {
+        let context = AppContext::test().await;
+        let homeserver = context.keypair.public_key();
+        let router = ClientServer::create_router(context).unwrap();
+        let server = TestServer::new(router.clone());
+        let owner = Keypair::random();
+        let client = Keypair::random();
+        signup_cookie(&server, &owner, vec![Capability::root()]).await;
+        let owner_id = owner.public_key().z32();
+
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let issued_at = now();
+        let grant_id = GrantId::generate();
+        let grant_jws = sign_jws(
+            &owner,
+            GRANT_JWS_TYP,
+            &GrantClaims {
+                iss: owner.public_key(),
+                client_id: ClientId::new("upload-race.test").unwrap(),
+                caps: vec![Capability::root()],
+                cnf: client.public_key(),
+                jti: grant_id.clone(),
+                iat: issued_at,
+                exp: issued_at + 3600,
+            },
+        );
+        let exchange = || {
+            let pop = sign_jws(
+                &client,
+                POP_JWS_TYP,
+                &PopProofClaims {
+                    aud: homeserver.clone(),
+                    gid: grant_id.clone(),
+                    nonce: PopNonce::generate(),
+                    iat: now(),
+                },
+            );
+            server
+                .post("/auth/grant/session")
+                .json(&json!({ "grant": &grant_jws, "pop": pop }))
+        };
+
+        // Case 1: another tab rotates the bearer while an accepted upload streams its body.
+        let initial_bearer = exchange().await.json::<GrantSessionResponse>().token;
+        let rotated_path = format!("/storage/{owner_id}/pub/after-rotation");
+        let (upload, finish) =
+            start_paused_grant_upload(&router, &rotated_path, &initial_bearer).await;
+        let rotated_bearer = exchange().await.json::<GrantSessionResponse>().token;
+        assert_ne!(rotated_bearer, initial_bearer);
+        finish
+            .send(Bytes::from_static(b"uploaded across rotation"))
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), upload)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        server
+            .get(&rotated_path)
+            .await
+            .assert_text("uploaded across rotation");
+        server
+            .put(&rotated_path)
+            .add_header(header::AUTHORIZATION, format!("Bearer {initial_bearer}"))
+            .text("stale bearer")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+
+        // Case 2: another tab signs out while an accepted upload streams its body.
+        let signout_path = format!("/storage/{owner_id}/pub/after-signout");
+        let (upload, finish) =
+            start_paused_grant_upload(&router, &signout_path, &rotated_bearer).await;
+        server
+            .delete("/auth/grant/session")
+            .add_header(header::AUTHORIZATION, format!("Bearer {rotated_bearer}"))
+            .await
+            .assert_status(StatusCode::OK);
+        finish
+            .send(Bytes::from_static(b"uploaded across signout"))
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), upload)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        server
+            .get(&signout_path)
+            .await
+            .assert_text("uploaded across signout");
+        server
+            .put(&signout_path)
+            .add_header(header::AUTHORIZATION, format!("Bearer {rotated_bearer}"))
+            .text("revoked bearer")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    async fn start_paused_grant_upload(
+        router: &Router,
+        path: &str,
+        bearer: &str,
+    ) -> (
+        tokio::task::JoinHandle<Result<axum::response::Response, Infallible>>,
+        oneshot::Sender<Bytes>,
+    ) {
+        let (started, wait_for_start) = oneshot::channel();
+        let (finish, wait_for_body) = oneshot::channel();
+        // The router polls this stream only after authenticating and opening the writer.
+        let body = Body::from_stream(stream::once(async move {
+            started.send(()).unwrap();
+            Ok::<_, Infallible>(wait_for_body.await.unwrap())
+        }));
+        let request = Request::put(path)
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(body)
+            .unwrap();
+        let upload = tokio::spawn(router.clone().oneshot(request));
+        timeout(Duration::from_secs(5), wait_for_start)
+            .await
+            .expect("upload should pass auth and start reading its body")
+            .unwrap();
+        (upload, finish)
     }
 }

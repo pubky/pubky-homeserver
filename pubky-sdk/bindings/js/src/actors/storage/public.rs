@@ -47,6 +47,9 @@ impl PublicStorage {
 
     /// Perform a streaming `GET` and expose the raw `Response` object.
     ///
+    /// Reading the body can still fail after this resolves, with a `PubkyError` such as
+    /// reason `Timeout` (see the README for browser `text()` and `json()`).
+    ///
     /// @param {Address} address
     /// @returns {Promise<Response>}
     #[wasm_bindgen]

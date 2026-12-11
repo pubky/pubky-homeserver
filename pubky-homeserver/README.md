@@ -31,6 +31,7 @@ ignore unknown identifiers.
 - [PKARR republishing](../docs/REPUBLISHING.md) — cache-first resolution, network fallback, and retry behavior.
 - [Storage-addressing migration](../docs/STORAGE_ADDRESSING_MIGRATION.md) — adoption metrics, migration clock, and legacy-removal review.
 - [Websites](../docs/WEBSITES.md) — static sites served from `/pub/website/` by `Host`.
+- [CORS](../docs/deploy/cors.md) — CORS headers from the homeserver or a reverse proxy.
 
 ## Library Usage
 
@@ -61,6 +62,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tokio::signal::ctrl_c().await?;
+    // Let the requests in flight finish before the process exits.
+    app.shutdown().await;
     Ok(())
 }
 ```
@@ -125,5 +128,5 @@ machine until the browser evicts it. Clients that care can clear the browser
 cache themselves, or read private files with `cache: 'no-store'` and forgo
 the saving.
 
-Note: CORS preflight `OPTIONS` is
-handled upstream by the CORS layer and carries no private body.
+Note: CORS preflight `OPTIONS` is handled upstream by the CORS layer or the
+reverse proxy (see [CORS](../docs/deploy/cors.md)) and carries no private body.

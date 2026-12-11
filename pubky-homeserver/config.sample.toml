@@ -51,6 +51,12 @@ pubky_client_identity = { mode = "direct" }
 # protocol modes ignore HTTP client identity headers. User-based limits
 # remain separate. See docs/DEPLOY.md for setup details.
 
+# Answer CORS preflights and add CORS headers to responses, so browser apps
+# on any origin can call the homeserver. Set it to false only when a reverse
+# proxy handles CORS; otherwise browsers receive the headers twice and reject
+# the response. See docs/deploy/cors.md.
+cors_headers = true
+
 # Rate limit endpoints by request count.
 # `path` is a glob pattern of the path. See syntax in https://crates.io/crates/fast-glob
 #  Storage requests match their decoded, normalized, owner-relative storage

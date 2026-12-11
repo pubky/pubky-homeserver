@@ -1,13 +1,6 @@
-/**
- * Request a signup token from the homeserver admin endpoint.
- *
- * @param {string} [homeserverAddress="127.0.0.1:6288"]
- *   Host:port of the homeserver admin HTTP endpoint (testnet default).
- * @param {string} [adminPassword="admin"]
- *   Admin password sent as `X-Admin-Password`.
- * @returns {Promise<string>} The signup token.
- */
 import type { PubkyError } from "../index.js";
+import type { RequestListener } from "node:http";
+import type { AddressInfo } from "node:net";
 import type { Test } from "tape";
 
 export type PubkyErrorInstance = Error & PubkyError;
@@ -18,28 +11,14 @@ export type IsExact<A, B> =
     ? true
     : false;
 
-export async function createSignupToken(
-  homeserverAddress = "127.0.0.1:6288",
-  adminPassword = "admin",
-): Promise<string> {
-  const url = `http://${homeserverAddress}/generate_signup_token`;
-
-  const res = await fetch(url, {
-    method: "GET",
-    headers: { "X-Admin-Password": adminPassword },
-  });
-
-  const body = await res.text().catch(() => "");
-  if (!res.ok) {
-    throw new Error(
-      `Failed to get signup token: ${res.status} ${res.statusText}${
-        body ? ` - ${body}` : ""
-      }`,
-    );
-  }
-
-  return body;
-}
+/**
+ * Stands in for a signup token where a test carries one in a link.
+ *
+ * The testnet's signups are open, so the homeserver never checks it. A real
+ * one comes from the homeserver's admin endpoint, which refuses requests from
+ * web pages, and these tests also run in a browser.
+ */
+export const UNCHECKED_SIGNUP_TOKEN = "AAAA-BBBB-CCCC";
 
 // Quick probe to avoid failing when offline in CI/dev
 export async function hasNetwork() {
@@ -75,6 +54,51 @@ export function assertPubkyError(
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export const IS_BROWSER = typeof window !== "undefined";
+
+/**
+ * Serve `handler` on a random local port until the test ends, and return its base URL.
+ * Node only: skip tests that use it when `IS_BROWSER`.
+ */
+export async function serve(t: Test, handler: RequestListener): Promise<string> {
+  const server = process.getBuiltinModule("node:http").createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  t.teardown(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return `http://localhost:${(server.address() as AddressInfo).port}`;
+}
+
+/**
+ * Answer requests with `handler` until the test ends, even when it ends by timing out.
+ * Requests the handler returns `undefined` for go to the real `fetch`, which the handler
+ * also gets so it can send a request elsewhere.
+ *
+ * Like Node's `fetch`, the handler only gets the signal the call holds strongly: the
+ * init's own signal for `fetch(request, { signal })`, but the `Request`'s derived signal
+ * for `fetch(request)`. Node holds that one weakly once the response arrives; this mock
+ * holds it weakly throughout, so `putBlob` must not set its deadline on a `Request`.
+ */
+export function mockFetch(
+  t: Test,
+  handler: (
+    request: Request,
+    signal: AbortSignal,
+    realFetch: typeof fetch,
+  ) => Promise<Response | undefined> | Response | undefined,
+) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const signal = init?.signal ?? request.signal;
+    return Promise.resolve(handler(request, signal, originalFetch)).then(
+      (response) => response ?? originalFetch(input, init),
+    );
+  };
+  t.teardown(() => { globalThis.fetch = originalFetch; });
 }
 
 export function mockStreamingResponse(

@@ -4,10 +4,12 @@ import { Client, Keypair, Pubky, PublicKey, type Path, type StorageLock } from "
 import {
   type Assert,
   type IsExact,
+  IS_BROWSER,
   assertPubkyError,
-  createSignupToken,
   getStatusCode,
+  mockFetch,
   mockStreamingResponse,
+  serve,
 } from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
@@ -17,7 +19,7 @@ for (const locked of [false, true]) {
   test(`putBlob recovers a locally restored grant bearer: locked ${locked}`, async (t) => {
     const sdk = Pubky.testnet();
     const signer = sdk.signer(Keypair.random());
-    await signer.signup(HOMESERVER, await createSignupToken());
+    await signer.signup(HOMESERVER);
     const session = await signer.signinBlocking("blob-recovery.test");
     const lock = locked ? await session.storage.lock(PATH, 30) : undefined;
     const exported = await session.exportLocalSecret();
@@ -71,7 +73,7 @@ for (const rejection of [401, 403, 423, 503, "transport"] as const) {
   test(`putBlob bounds replay after ${rejection}`, async (t) => {
     const sdk = Pubky.testnet();
     const signer = sdk.signer(Keypair.random());
-    await signer.signup(HOMESERVER, await createSignupToken());
+    await signer.signup(HOMESERVER);
     const session = await signer.signin("blob-recovery.test");
     const originalFetch = globalThis.fetch;
     let puts = 0;
@@ -111,7 +113,7 @@ for (const refreshStatus of [401, 503]) {
   test(`putBlob does not replay after grant refresh rejects with ${refreshStatus}`, async (t) => {
     const sdk = Pubky.testnet();
     const signer = sdk.signer(Keypair.random());
-    await signer.signup(HOMESERVER, await createSignupToken());
+    await signer.signup(HOMESERVER);
     const session = await signer.signin("blob-recovery.test");
     const originalFetch = globalThis.fetch;
     let puts = 0;
@@ -157,9 +159,8 @@ for (const credential of ["cookie", "grant"]) {
   test(`putBlob uploads Blob and File with ${credential} authentication`, async (t) => {
     const sdk = Pubky.testnet();
     const signer = sdk.signer(Keypair.random());
-    const token = await createSignupToken();
-    const cookie = credential === "cookie" ? await restoreLegacyCookie(sdk, signer, HOMESERVER, token) : undefined;
-    if (credential === "grant") await signer.signup(HOMESERVER, token);
+    const cookie = credential === "cookie" ? await restoreLegacyCookie(sdk, signer, HOMESERVER) : undefined;
+    if (credential === "grant") await signer.signup(HOMESERVER);
     const originalFetch = globalThis.fetch;
     let uploads = 0;
     let exchanges = 0;
@@ -234,9 +235,8 @@ for (const credential of ["cookie", "grant"]) {
   test(`putBlobLocked uploads under a file lock with ${credential} authentication`, async (t) => {
     const sdk = Pubky.testnet();
     const signer = sdk.signer(Keypair.random());
-    const token = await createSignupToken();
-    const cookie = credential === "cookie" ? await restoreLegacyCookie(sdk, signer, HOMESERVER, token) : undefined;
-    if (credential === "grant") await signer.signup(HOMESERVER, token);
+    const cookie = credential === "cookie" ? await restoreLegacyCookie(sdk, signer, HOMESERVER) : undefined;
+    if (credential === "grant") await signer.signup(HOMESERVER);
     const session = cookie ?? await signer.signin("blob-upload.test");
     const storage = session.storage;
     const lock = await storage.lock(PATH, 30);
@@ -295,7 +295,7 @@ for (const limit of [0, 16]) {
       pkarr: { relays: ["http://localhost:15411/"] },
     }));
     const signer = sdk.signer(Keypair.random());
-    await signer.signup(HOMESERVER, await createSignupToken());
+    await signer.signup(HOMESERVER);
     const session = await signer.signin("blob-upload.test");
     await session.storage.exists(PATH);
     let puts = 0;
@@ -330,6 +330,42 @@ for (const limit of [0, 16]) {
     } finally {
       response.restore();
     }
+    t.end();
+  });
+}
+
+for (const requestTimeout of [undefined, 30_000]) {
+  test(`a redirected putBlob does not leak its bearer (the upload is lost in Node): requestTimeout ${requestTimeout}`, { skip: IS_BROWSER }, async (t) => {
+    // In Node, fetch-cookie follows the 307 as a GET without the body, so the upload is
+    // lost yet `putBlob` resolves. That is a separate bug; this test only checks the bearer
+    // stays behind.
+    const received: (string | undefined)[] = [];
+    const other = await serve(t, (request, response) => {
+      received.push(request.headers.authorization);
+      response.end();
+    });
+    let uploadAuthorization: string | undefined;
+    const server = await serve(t, (request, response) => {
+      uploadAuthorization = request.headers.authorization;
+      response.writeHead(307, { location: other });
+      response.end();
+    });
+
+    const client = new Client({ requestTimeout, pkarr: { relays: ["http://localhost:15411/"] } });
+    const signer = Pubky.withClient(client).signer(Keypair.random());
+    await signer.signup(HOMESERVER);
+    const session = await signer.signin("blob-redirect.test");
+
+    // Send the upload to the redirecting server, keeping its headers, body and deadline.
+    mockFetch(t, async (request, signal, realFetch) => {
+      if (request.method !== "PUT") return undefined;
+      const body = await request.arrayBuffer();
+      return realFetch(new Request(server, { method: "PUT", headers: request.headers, body }), { signal });
+    });
+    await session.storage.putBlob(PATH, new Blob(["contents"]));
+
+    t.ok(uploadAuthorization?.startsWith("Bearer "), "the upload carries the bearer");
+    t.deepEqual(received, [undefined], "the redirect target does not receive it");
     t.end();
   });
 }

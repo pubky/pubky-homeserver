@@ -12,7 +12,7 @@ import {
   PublicKey,
   type Capabilities,
 } from "../index.js";
-import { Assert, IsExact, assertPubkyError, createSignupToken } from "./utils.js";
+import { Assert, IsExact, assertPubkyError } from "./utils.js";
 
 const HOMESERVER_PUBLICKEY = PublicKey.from(
   "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo",
@@ -74,7 +74,7 @@ async function userWithParent(capabilities?: string) {
   const sdk = Pubky.testnet();
   const user = Keypair.random();
   const signer = sdk.signer(user);
-  await signer.signup(HOMESERVER_PUBLICKEY, await createSignupToken());
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const flow = await sdk.startGrantAuthFlow(
     "/pub/:rwe,/priv/:rwe" as Capabilities,
     AuthFlowKind.signin(),
@@ -191,7 +191,7 @@ test("parent grant: the standalone local flow refuses to hold one", (t) => {
 test("grantDelegationSupport: tells supported homeservers from unknown ones", async (t) => {
   const sdk = Pubky.testnet();
   const user = Keypair.random();
-  await sdk.signer(user).signup(HOMESERVER_PUBLICKEY, await createSignupToken());
+  await sdk.signer(user).signup(HOMESERVER_PUBLICKEY);
   t.equal(await sdk.grantDelegationSupport(user.publicKey), "supported");
   t.equal(await sdk.grantDelegationSupport(Keypair.random().publicKey), "unknown");
   t.end();

@@ -26,8 +26,6 @@ use reqwest::{Method, RequestBuilder, StatusCode};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-#[cfg(target_arch = "wasm32")]
-use super::shared_session::GrantSessionLease;
 use super::{
     approval::{
         ChildApproval, GrantApproval, SignedApproval, VerifiedApproval, require_direct_grant,
@@ -844,22 +842,14 @@ impl SessionCredential for GrantCredential {
     }
 
     async fn attach(&self, rb: RequestBuilder, client: &PubkyHttpClient) -> Result<RequestBuilder> {
-        Ok(rb.bearer_auth(self.bearer_for_request(client).await?))
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    async fn prepare_external(
-        &self,
-        rb: RequestBuilder,
-        client: &PubkyHttpClient,
-    ) -> Result<(RequestBuilder, Option<Box<dyn GrantSessionLease>>)> {
-        if let Some(coordinator) = self.coordinator().await {
-            let (request, lease, _) = self
-                .prepare_shared(rb, client, coordinator.as_ref())
-                .await?;
-            return Ok((request, Some(lease)));
-        }
-        Ok((self.attach(rb, client).await?, None))
+        let bearer = match self.coordinator().await {
+            Some(coordinator) => {
+                self.shared_bearer_for_request(client, coordinator.as_ref())
+                    .await?
+            }
+            None => self.bearer_for_request(client).await?,
+        };
+        Ok(rb.bearer_auth(bearer))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1671,13 +1661,7 @@ mod tests {
         ))
         .await;
         let credential = fixture.grant_credential(true);
-        let coordinator = TestCoordinator {
-            shared: Arc::new(tokio::sync::Mutex::new(Some(SharedGrantSession {
-                response: credential.state.lock().await.response(),
-                refresh_pending: false,
-                logout_pending: false,
-            }))),
-        };
+        let coordinator = TestCoordinator::for_credential(&credential).await;
 
         let error = credential
             .refresh_shared(&fixture.client, &coordinator, None)
@@ -1738,6 +1722,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_in_flight_does_not_hold_the_shared_lease() {
+        let fixture = RequestFailureFixture::new(TestServerBehavior::Stall).await;
+        let credential = fixture.grant_credential(false);
+        let coordinator = Arc::new(TestCoordinator::for_credential(&credential).await);
+        let shared: Arc<dyn GrantSessionCoordinator> = Arc::<TestCoordinator>::clone(&coordinator);
+        credential.state.lock().await.coordinator = Some(shared);
+
+        // This server reads the request and never answers it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/resource", listener.local_addr().unwrap());
+        let client = fixture.client.clone();
+        let request = tokio::spawn(async move {
+            credential
+                .send(reqwest::Client::new().get(url), &client)
+                .await
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request_head(&mut stream).await.unwrap();
+
+        // Refresh and sign-out take the lease exclusively.
+        tokio::time::timeout(Duration::from_secs(1), coordinator.acquire(true))
+            .await
+            .expect("an exclusive lease must not wait for a request in flight")
+            .unwrap();
+        request.abort();
+    }
+
+    #[tokio::test]
+    async fn bearer_replaced_while_a_request_is_in_flight_is_replayed_without_an_exchange() {
+        // An exchange would reach this stalled homeserver and fail the request.
+        let fixture = RequestFailureFixture::new(TestServerBehavior::Stall).await;
+        let credential = fixture.grant_credential(false);
+        let coordinator = Arc::new(TestCoordinator::for_credential(&credential).await);
+        let shared: Arc<dyn GrantSessionCoordinator> = Arc::<TestCoordinator>::clone(&coordinator);
+        credential.state.lock().await.coordinator = Some(shared);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/resource", listener.local_addr().unwrap());
+        let client = fixture.client.clone();
+        let request = tokio::spawn(async move {
+            credential
+                .send(reqwest::Client::new().get(url), &client)
+                .await
+        });
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let head = read_request_head(&mut stream).await.unwrap();
+        assert!(head.contains("authorization: bearer test-bearer\r\n"));
+        // Another tab refreshes and saves its bearer before the answer arrives.
+        coordinator
+            .shared
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .response
+            .token = "other-tab-bearer".into();
+        let rejection =
+            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        stream.write_all(rejection).await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("expected a replayed request without an exchange")
+            .unwrap();
+        let head = read_request_head(&mut stream).await.unwrap();
+        assert!(head.contains("authorization: bearer other-tab-bearer\r\n"));
+        let accepted = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        stream.write_all(accepted).await.unwrap();
+
+        assert_eq!(request.await.unwrap().unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn revalidation_distinguishes_missing_grants_from_refresh_failures() {
         for shared in [false, true] {
             for (status, reason) in [
@@ -1753,14 +1812,8 @@ mod tests {
                         .await;
                 let credential = fixture.grant_credential(true);
                 if shared {
-                    let session = SharedGrantSession {
-                        response: credential.state.lock().await.response(),
-                        refresh_pending: false,
-                        logout_pending: false,
-                    };
-                    credential.state.lock().await.coordinator = Some(Arc::new(TestCoordinator {
-                        shared: Arc::new(tokio::sync::Mutex::new(Some(session))),
-                    }));
+                    let coordinator = TestCoordinator::for_credential(&credential).await;
+                    credential.state.lock().await.coordinator = Some(Arc::new(coordinator));
                 }
 
                 let result = credential
@@ -2031,9 +2084,27 @@ mod tests {
         Cookie,
     }
 
+    /// Stands in for the browser's Web Lock: an exclusive lease waits for
+    /// every other lease to be dropped.
     #[derive(Debug)]
     struct TestCoordinator {
         shared: Arc<tokio::sync::Mutex<Option<SharedGrantSession>>>,
+        lock: Arc<tokio::sync::RwLock<()>>,
+    }
+
+    impl TestCoordinator {
+        /// A coordinator whose saved session holds `credential`'s current bearer.
+        async fn for_credential(credential: &GrantCredential) -> Self {
+            let session = SharedGrantSession {
+                response: credential.state.lock().await.response(),
+                refresh_pending: false,
+                logout_pending: false,
+            };
+            Self {
+                shared: Arc::new(tokio::sync::Mutex::new(Some(session))),
+                lock: Arc::default(),
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -2052,13 +2123,21 @@ mod tests {
     #[derive(Debug)]
     struct TestLease {
         shared: Arc<tokio::sync::Mutex<Option<SharedGrantSession>>>,
+        _guard: Box<dyn fmt::Debug + Send + Sync>,
     }
 
     #[async_trait]
     impl GrantSessionCoordinator for TestCoordinator {
-        async fn acquire(&self, _: bool) -> Result<Box<dyn GrantSessionLease>> {
+        async fn acquire(&self, exclusive: bool) -> Result<Box<dyn GrantSessionLease>> {
+            let lock = Arc::clone(&self.lock);
+            let guard: Box<dyn fmt::Debug + Send + Sync> = if exclusive {
+                Box::new(lock.write_owned().await)
+            } else {
+                Box::new(lock.read_owned().await)
+            };
             Ok(Box::new(TestLease {
                 shared: Arc::clone(&self.shared),
+                _guard: guard,
             }))
         }
     }
@@ -2214,7 +2293,7 @@ mod tests {
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = acceptor.accept(stream).await.unwrap();
-            if !read_request_headers(&mut stream).await {
+            if read_request_head(&mut stream).await.is_none() {
                 return;
             }
             match behavior {
@@ -2252,18 +2331,19 @@ mod tests {
         .unwrap()
     }
 
-    /// Returns `false` when the client hung up before sending its headers.
-    async fn read_request_headers(stream: &mut (impl AsyncRead + Unpin)) -> bool {
+    /// The request line and headers, lowercased. `None` when the client hung
+    /// up before sending them.
+    async fn read_request_head(stream: &mut (impl AsyncRead + Unpin)) -> Option<String> {
         let mut request = Vec::new();
         let mut buffer = [0; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
             let read = stream.read(&mut buffer).await.unwrap();
             if read == 0 {
-                return false;
+                return None;
             }
             request.extend_from_slice(&buffer[..read]);
         }
-        true
+        Some(String::from_utf8_lossy(&request).to_ascii_lowercase())
     }
 
     /// Pkarr cache that points `user` at `homeserver` and `homeserver` at

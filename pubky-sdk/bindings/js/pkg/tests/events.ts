@@ -1,7 +1,7 @@
 import test from "tape";
 
 import { Keypair, Pubky, PublicKey, type Path } from "../index.js";
-import { assertPubkyError, createSignupToken, sleep } from "./utils.js";
+import { assertPubkyError, sleep } from "./utils.js";
 
 const HOMESERVER_PUBLICKEY = PublicKey.from(
   "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo",
@@ -15,8 +15,7 @@ test("eventStreamForUser: single-user convenience", async (t) => {
 
   // Setup: create a user with some events
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("events.test");
   const userPk = session.info.publicKey;
 
@@ -143,8 +142,7 @@ test("eventStreamFor: homeserver-direct subscription", async (t) => {
 
   // Setup: create a user
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const session = await signer.signin("events.test");
   const userPk = session.info.publicKey;
 
@@ -214,6 +212,114 @@ test("eventStreamFor: homeserver-direct subscription", async (t) => {
 });
 
 /**
+ * Test allUsers() — every user's public events on the homeserver.
+ */
+test("allUsers: homeserver-wide subscription", async (t) => {
+  const sdk = Pubky.testnet();
+
+  const signer = sdk.signer(Keypair.random());
+  await signer.signup(HOMESERVER_PUBLICKEY);
+  const session = await signer.signin("events.test");
+  const userPk = session.info.publicKey;
+
+  // A directory only this run writes to. The stream covers every user on a
+  // testnet other tests share, so each subscription below filters by it.
+  const dir = `/pub/all-${userPk.z32()}/`;
+  await session.storage.putText(`${dir}first.txt` as Path, "1");
+  await session.storage.putText(`${dir}second.txt` as Path, "2");
+
+  await sleep(500);
+
+  // === Test 1: newest events under the directory, across every user ===
+  t.comment("allUsers: reverse batch over every user");
+
+  const stream1 = await sdk
+    .eventStreamFor(HOMESERVER_PUBLICKEY)
+    .allUsers(null)
+    .path(dir)
+    .reverse()
+    .limit(2)
+    .subscribe();
+
+  const events1 = [];
+  const reader1 = stream1.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader1.read();
+      if (done) break;
+      events1.push(value);
+    }
+  } finally {
+    reader1.releaseLock();
+  }
+
+  t.deepEqual(
+    events1.map((event) => event.resource.path),
+    [`${dir}second.txt`, `${dir}first.txt`],
+    "should receive the two newest events under the directory",
+  );
+  for (const event of events1) {
+    t.equal(event.resource.owner.z32(), userPk.z32(), "owner should match user");
+  }
+
+  // === Test 2: resume after a global cursor ===
+  t.comment("allUsers: resume after a cursor");
+
+  const stream2 = await sdk
+    .eventStreamFor(HOMESERVER_PUBLICKEY)
+    .allUsers(events1[1].cursor)
+    .path(dir)
+    .subscribe();
+
+  const events2 = [];
+  const reader2 = stream2.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader2.read();
+      if (done) break;
+      events2.push(value);
+    }
+  } finally {
+    reader2.releaseLock();
+  }
+
+  t.deepEqual(
+    events2.map((event) => event.resource.path),
+    [`${dir}second.txt`],
+    "should receive only the event after the cursor",
+  );
+
+  // === Test 3: invalid input ===
+  t.comment("allUsers: invalid cursor and combination with addUsers");
+
+  try {
+    sdk.eventStreamFor(HOMESERVER_PUBLICKEY).allUsers("notanumber");
+    t.fail("non-numeric cursor should throw");
+  } catch (error) {
+    assertPubkyError(t, error);
+    t.equal(error.name, "InvalidInput", "invalid cursor -> InvalidInput");
+    t.ok(error.message.includes("Invalid cursor"), error.message);
+  }
+
+  try {
+    await sdk
+      .eventStreamFor(HOMESERVER_PUBLICKEY)
+      .addUsers([[userPk.z32(), null]])
+      .allUsers(null)
+      .subscribe();
+    t.fail("allUsers combined with addUsers should be rejected");
+  } catch (error) {
+    assertPubkyError(t, error);
+    t.ok(
+      error.message.includes("Cannot combine all_users with specific users"),
+      `error should name the conflict: ${error.message}`,
+    );
+  }
+
+  t.end();
+});
+
+/**
  * Test addUsers() — batch multi-user API.
  */
 test("addUsers: batch multi-user subscription", async (t) => {
@@ -221,14 +327,12 @@ test("addUsers: batch multi-user subscription", async (t) => {
 
   // Create two users
   const signer1 = sdk.signer(Keypair.random());
-  const token1 = await createSignupToken();
-  await signer1.signup(HOMESERVER_PUBLICKEY, token1);
+  await signer1.signup(HOMESERVER_PUBLICKEY);
   const session1 = await signer1.signin("events.test");
   const user1Pk = session1.info.publicKey;
 
   const signer2 = sdk.signer(Keypair.random());
-  const token2 = await createSignupToken();
-  await signer2.signup(HOMESERVER_PUBLICKEY, token2);
+  await signer2.signup(HOMESERVER_PUBLICKEY);
   const session2 = await signer2.signin("events.test");
   const user2Pk = session2.info.publicKey;
 
@@ -330,8 +434,7 @@ test("getHomeserverOf: resolve user homeserver", async (t) => {
 
   // Create a user on the known homeserver
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   const userPk = signer.publicKey;
 
   // Resolve the homeserver
