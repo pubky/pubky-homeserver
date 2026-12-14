@@ -16,7 +16,7 @@ use crate::{
     storage_config::{StorageConfigToml, StorageToml},
 };
 use bytes::Bytes;
-use futures_util::{stream::StreamExt, Stream};
+use futures_util::{stream::StreamExt, Stream, TryStreamExt};
 #[cfg(test)]
 use opendal::Buffer;
 use opendal::{Operator, Writer};
@@ -264,6 +264,32 @@ impl OpendalService {
         }
         let stream = reader.await?.into_bytes_stream(0..length).await?;
         Ok((length, Box::new(stream)))
+    }
+
+    /// The whole stored blob, or `None` when it is longer than `max_length`.
+    ///
+    /// One read of the backend, with no `stat` before it: the read stops as
+    /// soon as it has passed `max_length`, so a large blob costs little more
+    /// than a small one.
+    pub async fn read_up_to(
+        &self,
+        path: &EntryPath,
+        max_length: u64,
+    ) -> Result<Option<Bytes>, FileIoError> {
+        let mut chunks = self
+            .operator
+            .reader(path.as_str())
+            .await?
+            .into_stream(..)
+            .await?;
+        let mut content = Vec::new();
+        while let Some(chunk) = chunks.try_next().await? {
+            content.extend_from_slice(&chunk.to_bytes());
+            if content.len() as u64 > max_length {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Bytes::from(content)))
     }
 
     /// The size of the stored blob.

@@ -63,6 +63,7 @@ mod storage_repair;
 pub(crate) mod write_finalization_layer;
 pub(crate) mod write_path_layer;
 
+pub use file::batch_read::BatchReadOutcome;
 pub use file::file_io_error::{FileIoError, WriteStreamError};
 pub(crate) use file::file_metadata::{FileMetadata, FileMetadataBuilder};
 pub use file::file_service::FileService;

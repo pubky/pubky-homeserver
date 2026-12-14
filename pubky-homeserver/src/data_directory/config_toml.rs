@@ -82,6 +82,17 @@ pub struct DriveToml {
     /// when a reverse proxy handles CORS, so browsers don't receive the
     /// headers twice.
     pub cors_headers: bool,
+    /// Limits of the batch read, `QUERY /storage`.
+    pub batch_read: BatchReadToml,
+}
+
+/// Limits of one batch read. An item over a limit is reported, not served.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct BatchReadToml {
+    /// How many files one request looks up.
+    pub max_items: usize,
+    /// The largest file a batch returns, in bytes.
+    pub max_item_bytes: u64,
 }
 
 fn deserialize_path_limits<'de, D>(deserializer: D) -> Result<Vec<PathLimit>, D::Error>
@@ -559,10 +570,19 @@ mod tests {
         assert_eq!(c.pkdns.dht_bootstrap_nodes, None);
         assert_eq!(c.pkdns.dht_request_timeout_ms, None);
         assert_eq!(c.pkdns.relay_request_timeout_ms, None);
-        assert_eq!(c.drive.rate_limits.len(), 2);
+        assert_eq!(c.drive.rate_limits.len(), 3);
         assert_eq!(c.drive.rate_limits[0].path.0, "/signup_tokens/*");
         assert_eq!(c.drive.rate_limits[1].path.0, "/account");
         assert_eq!(c.drive.rate_limits[1].method.0, Method::GET);
+        assert_eq!(c.drive.rate_limits[2].path.0, "/storage");
+        assert_eq!(c.drive.rate_limits[2].method.0, Method::QUERY);
+        assert_eq!(
+            c.drive.batch_read,
+            BatchReadToml {
+                max_items: 100,
+                max_item_bytes: 4096,
+            }
+        );
         assert_eq!(c.default_quotas, DefaultQuotasToml::default());
         assert_eq!(c.storage.default_quota_mb, None);
         assert_eq!(c.storage.backend, StorageConfigToml::FileSystem);
@@ -710,7 +730,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
         let s = "[logging]\nlevel=\"trace\"\nmodule_levels = [ ]";
         let merged: ConfigToml = ConfigToml::from_str_with_defaults(s).unwrap();
         // Default rate limits should be preserved from defaults
-        assert_eq!(merged.drive.rate_limits.len(), 2);
+        assert_eq!(merged.drive.rate_limits.len(), 3);
         assert_eq!(merged.drive.rate_limits[0].path.0, "/signup_tokens/*");
         let expected_logging = Some(LoggingToml {
             level: LogLevel::from_str("trace").unwrap(),
@@ -754,6 +774,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
             [
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
                 rate_limit("GET", "/account", "60r/m"),
+                rate_limit("QUERY", "/storage", "2r/s"),
                 rate_limit("POST", "/session", "20r/m"),
             ]
         );
@@ -785,6 +806,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
             merged_rate_limits(raw),
             [
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
+                rate_limit("QUERY", "/storage", "2r/s"),
                 rate_limit("GET", "/account", "120r/m"),
                 rate_limit("GET", "/account", "5r/s"),
                 rate_limit("DELETE", "/account", "1r/m"),

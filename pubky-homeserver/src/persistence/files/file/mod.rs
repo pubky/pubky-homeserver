@@ -4,6 +4,7 @@
 //! reading, writing, deleting, and listing files. It composes the layered OpenDAL
 //! stack and provides streaming I/O with 16KB chunks.
 
+pub mod batch_read;
 pub mod file_io_error;
 pub mod file_metadata;
 pub mod file_service;

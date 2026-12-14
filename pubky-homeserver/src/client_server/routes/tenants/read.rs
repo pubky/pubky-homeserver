@@ -1089,7 +1089,6 @@ mod tests {
         let (_, _, server, public_key, _) = create_environment().await.unwrap();
 
         let malformed = [
-            "/storage".to_string(),
             "/storage/".to_string(),
             "/storage/short/pub/file.txt".to_string(),
             format!("/storage/pubky{}/pub/file.txt", public_key.z32()),

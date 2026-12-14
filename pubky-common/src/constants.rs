@@ -30,6 +30,9 @@ pub mod features {
     /// Homeserver serves each user's static websites from `/pub/website/`
     /// when the `Host` is `<user-key>` or `<label>.<user-key>`.
     pub const WEBSITES: &str = "websites";
+    /// Homeserver returns many small public files in one `QUERY /storage`
+    /// request.
+    pub const BATCH_READ: &str = "batch-read";
 }
 
 /// Local test network's hardcoded port numbers for local development.
