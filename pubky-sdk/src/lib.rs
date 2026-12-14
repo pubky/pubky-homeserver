@@ -108,6 +108,7 @@ pub use pubky_common::{
     },
     capabilities::{Capabilities, Capability},
     crypto::{Keypair, PublicKey},
+    homeserver::{InvalidHomeserverTarget, homeserver_key_from_packet},
     recovery_file,
 };
 pub use reqwest::{Method, StatusCode};
