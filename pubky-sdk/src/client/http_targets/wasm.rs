@@ -3,6 +3,7 @@
 use super::{TransportHost, classify_transport_host, homeserver_url};
 use crate::PublicKey;
 use crate::errors::{PkarrError, Result};
+use crate::util::diagnostic_url;
 use crate::{PubkyHttpClient, cross_log};
 use futures_lite::StreamExt;
 use pkarr::dns::rdata::SVCParam;
@@ -113,21 +114,18 @@ impl PubkyHttpClient {
     }
 
     async fn transform_url(&self, url: &mut Url) -> Result<()> {
-        let original_url = url.clone();
-        let qname = original_url.host_str().unwrap_or("").to_string();
-        cross_log!(debug, "Prepare WASM request {}", url.as_str());
+        let qname = url.host_str().unwrap_or_default().to_owned();
+        cross_log!(debug, "Prepare WASM request {}", diagnostic_url(url));
 
         let stream = self.pkarr.resolve_https_endpoints(&qname);
 
-        self.transform_url_with_stream(url, &qname, &original_url, stream)
-            .await
+        self.transform_url_with_stream(url, &qname, stream).await
     }
 
     async fn transform_url_with_stream<S>(
         &self,
         url: &mut Url,
         qname: &str,
-        original_url: &Url,
         mut stream: S,
     ) -> Result<()>
     where
@@ -143,14 +141,14 @@ impl PubkyHttpClient {
             return Err(PkarrError::InvalidRecord(format!(
                 "No HTTPS endpoints found in PKARR record for `{host}` (original URL: {url})",
                 host = host_display,
-                url = original_url.as_str()
+                url = diagnostic_url(url)
             ))
             .into());
         };
 
         self.apply_endpoint_to_url(url, &endpoint)?;
 
-        cross_log!(debug, "Transformed URL to {}", url.as_str());
+        cross_log!(debug, "Transformed URL to {}", diagnostic_url(url));
 
         Ok(())
     }
@@ -227,16 +225,11 @@ mod tests {
     async fn transform_url_errors_when_no_domain_is_found() {
         let client = PubkyHttpClient::new().unwrap();
         let pk = Keypair::random().public_key().z32();
-        let mut url = Url::parse(&format!("https://_pubky.{pk}/pub/app/file.txt")).unwrap();
-        let original = url.clone();
+        let endpoint = format!("https://{pk}/auth/grant/signup");
+        let mut url = Url::parse(&format!("{endpoint}?signup_token=private-invite")).unwrap();
 
         let result = client
-            .transform_url_with_stream(
-                &mut url,
-                url.host_str().unwrap(),
-                &original,
-                stream::empty(),
-            )
+            .transform_url_with_stream(&mut url, &pk, stream::empty())
             .await;
 
         let err = result.expect_err("transform_url should fail when no endpoint is resolved");
@@ -246,6 +239,9 @@ mod tests {
         };
 
         assert!(message.contains("No HTTPS endpoints found"));
+        assert!(message.contains(&format!("{endpoint}?signup_token=REDACTED")));
+        assert!(!message.contains("private-invite"));
+        assert_eq!(url.query(), Some("signup_token=private-invite"));
     }
 
     #[wasm_bindgen_test(async)]

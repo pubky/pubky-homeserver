@@ -21,7 +21,7 @@ use super::{
 };
 use crate::PubkyHttpClient;
 use crate::errors::{CredentialRefreshError, Error, RequestError, Result};
-use crate::util::read_json_body;
+use crate::util::{diagnostic_url, read_json_body};
 
 /// Maximum size, inclusive, of a `/auth/grant/session` response body: a
 /// session id, expiry and capabilities, the same shape as a cookie session
@@ -136,7 +136,13 @@ pub(crate) async fn signup_account_from_grant(
         .await?
         .json(&body)
         .send()
-        .await?;
+        .await
+        .map_err(|mut error| {
+            if let Some(url) = error.url_mut() {
+                *url = diagnostic_url(url);
+            }
+            error
+        })?;
     client.check_http_status(resp).await?;
     Ok(())
 }

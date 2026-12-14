@@ -5,12 +5,23 @@ use reqwest::{
     Response, StatusCode,
     header::{HeaderMap, RETRY_AFTER},
 };
+use url::Url;
 
 use crate::{
     PubkyHttpClient,
     client::core::DEFAULT_MAX_ERROR_BODY_BYTES,
     errors::{Error, RequestError, Result},
 };
+
+/// Keep the endpoint and whether an invite was supplied, without exposing
+/// query values or fragments in logs and errors.
+pub(crate) fn diagnostic_url(url: &Url) -> Url {
+    let has_signup_token = url.query_pairs().any(|(key, _)| key == "signup_token");
+    let mut diagnostic = url.clone();
+    diagnostic.set_query(has_signup_token.then_some("signup_token=REDACTED"));
+    diagnostic.set_fragment(None);
+    diagnostic
+}
 
 /// Read a complete response of at most `max_bytes` (inclusive), rejecting
 /// oversized declarations and enforcing the limit incrementally. An overflow
