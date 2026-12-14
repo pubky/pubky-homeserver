@@ -1,4 +1,4 @@
-use super::{parse_retry_after, read_json_body, read_response_body};
+use super::{diagnostic_url, parse_retry_after, read_json_body, read_response_body};
 use crate::{
     Error, PubkyHttpClient,
     errors::{RequestError, RequestErrorKind},
@@ -10,6 +10,19 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     task::JoinHandle,
 };
+use url::Url;
+
+#[test]
+fn diagnostic_url_only_keeps_the_masked_signup_parameter() {
+    let mut url = Url::parse("https://example.com/path?other=secret#fragment").unwrap();
+    assert_eq!(diagnostic_url(&url).as_str(), "https://example.com/path");
+
+    url.query_pairs_mut().append_pair("signup_token", "a&b=c");
+    assert_eq!(
+        diagnostic_url(&url).as_str(),
+        "https://example.com/path?signup_token=REDACTED"
+    );
+}
 
 fn client(limit: Option<usize>) -> PubkyHttpClient {
     let mut builder = PubkyHttpClient::builder();

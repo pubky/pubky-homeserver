@@ -1636,6 +1636,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signup_transport_error_masks_the_invite_token() {
+        let fixture = RequestFailureFixture::new(TestServerBehavior::Stall).await;
+        let homeserver = fixture.homeserver_pk();
+        let signer = crate::Pubky::with_client(fixture.client).signer(fixture.user);
+        let token = "private-invite";
+
+        let error = signer.signup(&homeserver, Some(token)).await.unwrap_err();
+
+        for message in [error.to_string(), format!("{error:?}")] {
+            assert!(message.contains("/auth/grant/signup?signup_token=REDACTED"));
+            assert!(!message.contains(token));
+        }
+    }
+
+    #[tokio::test]
     async fn refresh_timeout_has_typed_secret_safe_provenance() {
         let fixture = RequestFailureFixture::new(TestServerBehavior::Stall).await;
         let credential = fixture.grant_credential(true);
