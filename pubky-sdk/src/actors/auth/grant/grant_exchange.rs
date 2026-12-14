@@ -75,9 +75,7 @@ pub(crate) async fn credential_from_grant_exchange(
         &homeserver_pubkey,
     )
     .await?;
-    if matches!(chain, GrantChain::Child { .. }) {
-        check_session_matches_grant(&response, &grant_claims, &homeserver_pubkey)?;
-    }
+    chain.validate_exchange(&response.session, &grant_claims, &homeserver_pubkey)?;
     Ok(GrantCredential::from_response(
         response,
         grant_jws,
@@ -86,28 +84,6 @@ pub(crate) async fn credential_from_grant_exchange(
         homeserver_pubkey,
         chain,
     ))
-}
-
-/// Reject a session response that doesn't describe exactly this grant.
-pub(crate) fn check_session_matches_grant(
-    response: &GrantSessionResponse,
-    claims: &GrantClaims,
-    homeserver: &PublicKey,
-) -> Result<()> {
-    let session = &response.session;
-    if &session.homeserver != homeserver
-        || session.pubky != claims.iss
-        || session.grant_id != claims.jti
-        || session.client_id != claims.client_id
-        || session.capabilities != claims.caps
-        || session.grant_expires_at != claims.exp
-    {
-        return Err(crate::errors::AuthError::Validation(
-            "session does not match its grant".into(),
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Create a user via `POST /auth/grant/signup` without minting a session.

@@ -8,7 +8,7 @@ use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    credential::{GrantCredential, GrantCredentialState, REFRESH_SLACK_SECS, now_unix},
+    credential::{GrantCredential, REFRESH_SLACK_SECS, now_unix},
     grant_exchange::refresh_grant_session,
 };
 use crate::{PubkyHttpClient, Result, errors::AuthError};
@@ -48,33 +48,6 @@ pub trait GrantSessionLease: fmt::Debug + Send + Sync {
     async fn load(&self) -> Result<Option<SharedGrantSession>>;
     async fn store(&self, session: &SharedGrantSession) -> Result<()>;
     async fn remove(&self) -> Result<()>;
-}
-
-impl GrantCredentialState {
-    pub(super) fn response(&self) -> GrantSessionResponse {
-        GrantSessionResponse {
-            token: self.bearer.clone(),
-            session: self.session.clone(),
-        }
-    }
-
-    pub(super) fn adopt(&mut self, response: GrantSessionResponse) -> Result<()> {
-        let session = &response.session;
-        if session.homeserver != self.homeserver_pk
-            || session.pubky != self.grant_claims.iss
-            || session.grant_id != self.grant_claims.jti
-            || session.client_id != self.grant_claims.client_id
-            || session.capabilities != self.grant_claims.caps
-            || session.grant_expires_at != self.grant_claims.exp
-        {
-            return Err(
-                AuthError::Validation("Shared session does not match its grant".into()).into(),
-            );
-        }
-        self.bearer = response.token;
-        self.session = response.session;
-        Ok(())
-    }
 }
 
 impl GrantCredential {

@@ -31,8 +31,8 @@ use super::{
         ChildApproval, GrantApproval, SignedApproval, VerifiedApproval, require_direct_grant,
     },
     grant_exchange::{
-        MAX_GRANT_SESSION_BYTES, check_session_matches_grant, credential_from_grant_exchange,
-        grant_proof_body, refresh_grant_session,
+        MAX_GRANT_SESSION_BYTES, credential_from_grant_exchange, grant_proof_body,
+        refresh_grant_session,
     },
     pop_signer::{DelegatedSignFn, GrantPopSigner},
     shared_session::GrantSessionCoordinator,
@@ -87,6 +87,34 @@ impl GrantChain {
             Self::Child { parent_jws } => Some(parent_jws),
         }
     }
+
+    /// Child exchanges and refreshes must describe the approved child grant.
+    pub(super) fn validate_exchange(
+        &self,
+        session: &GrantSessionInfo,
+        claims: &GrantClaims,
+        homeserver: &PublicKey,
+    ) -> Result<()> {
+        if matches!(self, Self::Child { .. }) && !session_matches_grant(session, claims, homeserver)
+        {
+            return Err(AuthError::Validation("session does not match its grant".into()).into());
+        }
+        Ok(())
+    }
+}
+
+/// The bearer and its lifetime can change on refresh. The grant fields cannot.
+fn session_matches_grant(
+    session: &GrantSessionInfo,
+    claims: &GrantClaims,
+    homeserver: &PublicKey,
+) -> bool {
+    &session.homeserver == homeserver
+        && session.pubky == claims.iss
+        && session.grant_id == claims.jti
+        && session.client_id == claims.client_id
+        && session.capabilities == claims.caps
+        && session.grant_expires_at == claims.exp
 }
 
 /// Mutable grant credential state. Always wrapped in `Arc<Mutex<...>>`.
@@ -110,6 +138,29 @@ pub(crate) struct GrantCredentialState {
 }
 
 impl GrantCredentialState {
+    pub(super) fn response(&self) -> GrantSessionResponse {
+        GrantSessionResponse {
+            token: self.bearer.clone(),
+            session: self.session.clone(),
+        }
+    }
+
+    /// Shared sessions must match the stored grant for both direct and child grants.
+    pub(super) fn adopt(&mut self, response: GrantSessionResponse) -> Result<()> {
+        if !session_matches_grant(&response.session, &self.grant_claims, &self.homeserver_pk) {
+            return Err(
+                AuthError::Validation("Shared session does not match its grant".into()).into(),
+            );
+        }
+        self.replace_session(response);
+        Ok(())
+    }
+
+    fn replace_session(&mut self, response: GrantSessionResponse) {
+        self.bearer = response.token;
+        self.session = response.session;
+    }
+
     pub(super) fn needs_refresh(&self, now: u64, slack: u64) -> bool {
         // Refresh cannot extend a valid bearer that already reaches grant expiry.
         self.session.token_expires_at <= now
@@ -711,12 +762,9 @@ impl GrantCredential {
             &state.homeserver_pk,
         )
         .await?;
-        if matches!(self.chain, GrantChain::Child { .. }) {
-            check_session_matches_grant(&parsed, &state.grant_claims, &state.homeserver_pk)?;
-        }
-
-        state.bearer = parsed.token;
-        state.session = parsed.session;
+        self.chain
+            .validate_exchange(&parsed.session, &state.grant_claims, &state.homeserver_pk)?;
+        state.replace_session(parsed);
         Ok(())
     }
 
@@ -1223,6 +1271,24 @@ mod tests {
             assert!(!output.contains(TEST_BEARER));
             assert!(!output.contains(&signed_grant));
         }
+    }
+
+    #[test]
+    fn shared_session_mismatch_preserves_the_current_bearer_and_session() {
+        let (stored, claims) = stored_credential(now_unix() + 3600);
+        let signer = GrantPopSigner::local(Keypair::from_secret(&stored.client_key_secret));
+        let credential = test_credential(stored, claims, signer);
+        let mut state = credential.state.blocking_lock();
+        let original = state.response();
+        let mut other = original.clone();
+        other.token = "other-bearer".into();
+        other.session.pubky = Keypair::random().public_key();
+
+        assert!(matches!(
+            state.adopt(other),
+            Err(Error::Authentication(AuthError::Validation(_)))
+        ));
+        assert_eq!(state.response(), original);
     }
 
     #[test]
