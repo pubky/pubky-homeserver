@@ -31,8 +31,8 @@ use super::{
         ChildApproval, GrantApproval, SignedApproval, VerifiedApproval, require_direct_grant,
     },
     grant_exchange::{
-        MAX_GRANT_SESSION_BYTES, check_session_matches_grant, credential_from_grant_exchange,
-        grant_proof_body, refresh_grant_session,
+        MAX_GRANT_SESSION_BYTES, credential_from_grant_exchange, grant_proof_body,
+        refresh_grant_session,
     },
     pop_signer::{DelegatedSignFn, GrantPopSigner},
     shared_session::GrantSessionCoordinator,
@@ -89,6 +89,24 @@ impl GrantChain {
     }
 }
 
+/// The bearer and its lifetime can change on refresh. The grant fields cannot.
+fn validate_grant_session(
+    session: &GrantSessionInfo,
+    claims: &GrantClaims,
+    homeserver: &PublicKey,
+) -> Result<()> {
+    if &session.homeserver != homeserver
+        || session.pubky != claims.iss
+        || session.grant_id != claims.jti
+        || session.client_id != claims.client_id
+        || session.capabilities != claims.caps
+        || session.grant_expires_at != claims.exp
+    {
+        return Err(AuthError::Validation("session does not match its grant".into()).into());
+    }
+    Ok(())
+}
+
 /// Mutable grant credential state. Always wrapped in `Arc<Mutex<...>>`.
 ///
 /// Refresh paths take the mutex and hold it across the HTTP call so
@@ -110,6 +128,24 @@ pub(crate) struct GrantCredentialState {
 }
 
 impl GrantCredentialState {
+    pub(super) fn response(&self) -> GrantSessionResponse {
+        GrantSessionResponse {
+            token: self.bearer.clone(),
+            session: self.session.clone(),
+        }
+    }
+
+    pub(super) fn validate_session(&self, session: &GrantSessionInfo) -> Result<()> {
+        validate_grant_session(session, &self.grant_claims, &self.homeserver_pk)
+    }
+
+    pub(super) fn adopt(&mut self, response: GrantSessionResponse) -> Result<()> {
+        self.validate_session(&response.session)?;
+        self.bearer = response.token;
+        self.session = response.session;
+        Ok(())
+    }
+
     pub(super) fn needs_refresh(&self, now: u64, slack: u64) -> bool {
         // Refresh cannot extend a valid bearer that already reaches grant expiry.
         self.session.token_expires_at <= now
@@ -315,17 +351,17 @@ impl StoredGrantCredential {
 }
 
 impl GrantCredential {
-    /// Build a grant credential from a `GrantSessionResponse` returned by
-    /// `POST /auth/grant/session` or `POST /auth/grant/signup`.
-    pub(crate) fn from_response(
+    /// Bind the session to the grant before exposing its bearer or metadata.
+    pub(super) fn from_response(
         response: GrantSessionResponse,
         grant_jws: String,
         grant_claims: GrantClaims,
         client_signer: GrantPopSigner,
         homeserver_pk: PublicKey,
         chain: GrantChain,
-    ) -> Self {
-        let info = to_session_info(&response.session);
+    ) -> Result<Self> {
+        validate_grant_session(&response.session, &grant_claims, &homeserver_pk)?;
+        let info = SessionInfo::new(grant_claims.iss.clone(), grant_claims.caps.clone());
         let state = GrantCredentialState {
             bearer: response.token,
             grant_jws,
@@ -335,12 +371,12 @@ impl GrantCredential {
             session: response.session,
             coordinator: None,
         };
-        Self {
+        Ok(Self {
             state: Arc::new(Mutex::new(state)),
             info,
             chain,
             verified_approval: None,
-        }
+        })
     }
 
     /// Read browser restore material without issuing a bearer.
@@ -348,7 +384,7 @@ impl GrantCredential {
     #[doc(hidden)]
     pub fn from_shared_secret(token: &str) -> Result<Self> {
         let material = restore_material(StoredGrantCredential::decode(token)?, true)?;
-        Ok(Self::from_shared_material(material))
+        Self::from_shared_material(material)
     }
 
     /// Read browser-held restore material and verify its confidential approval.
@@ -360,12 +396,8 @@ impl GrantCredential {
         sign: DelegatedSignFn,
         signed_approval: Option<&str>,
     ) -> Result<Self> {
-        Ok(Self::from_shared_material(restore_delegated_material(
-            state,
-            sign,
-            true,
-            signed_approval,
-        )?))
+        let material = restore_delegated_material(state, sign, true, signed_approval)?;
+        Self::from_shared_material(material)
     }
 
     /// Read browser-held restore material for a child grant and verify its
@@ -398,7 +430,7 @@ impl GrantCredential {
                 signed_approval: approval.signed_approval,
             }),
         )?;
-        Ok(Self::from_shared_material(material))
+        Self::from_shared_material(material)
     }
 
     /// Read a child grant whose approval and keys were deleted at sign-out, so the
@@ -414,7 +446,7 @@ impl GrantCredential {
             parent_jws: parent_jws.to_owned(),
         };
         let material = delegated_material(state, sign, true, claims, chain, None)?;
-        Ok(Self::from_shared_material(material))
+        Self::from_shared_material(material)
     }
 
     /// The public parent grant JWS of a child grant, or `None` for a direct grant.
@@ -424,7 +456,7 @@ impl GrantCredential {
         self.chain.parent_jws()
     }
 
-    fn from_shared_material(material: GrantRestoreMaterial) -> Self {
+    fn from_shared_material(material: GrantRestoreMaterial) -> Result<Self> {
         let GrantRestoreMaterial {
             grant_jws,
             grant_claims: claims,
@@ -447,9 +479,9 @@ impl GrantCredential {
             },
         };
         let mut credential =
-            Self::from_response(response, grant_jws, claims, signer, homeserver, chain);
+            Self::from_response(response, grant_jws, claims, signer, homeserver, chain)?;
         credential.retain_verified_approval(verified_approval);
-        credential
+        Ok(credential)
     }
 
     async fn exchange_restored_material(
@@ -711,13 +743,7 @@ impl GrantCredential {
             &state.homeserver_pk,
         )
         .await?;
-        if matches!(self.chain, GrantChain::Child { .. }) {
-            check_session_matches_grant(&parsed, &state.grant_claims, &state.homeserver_pk)?;
-        }
-
-        state.bearer = parsed.token;
-        state.session = parsed.session;
-        Ok(())
+        state.adopt(parsed)
     }
 
     async fn bearer_for_request(&self, client: &PubkyHttpClient) -> Result<String> {
@@ -895,7 +921,8 @@ impl SessionCredential for GrantCredential {
             "/auth/grant/session response",
         )
         .await?;
-        Ok(Some(to_session_info(&session)))
+        self.state.lock().await.validate_session(&session)?;
+        Ok(Some(self.info()))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -932,11 +959,6 @@ impl PubkySession {
         let credential = GrantCredential::import_secret(token, &client).await?;
         Ok(Self::from_grant_credential(client, credential))
     }
-}
-
-/// Build a minimal [`SessionInfo`] from a [`GrantSessionInfo`].
-fn to_session_info(session: &GrantSessionInfo) -> SessionInfo {
-    SessionInfo::new(session.pubky.clone(), session.capabilities.clone())
 }
 
 fn restore_material(
@@ -1223,6 +1245,24 @@ mod tests {
             assert!(!output.contains(TEST_BEARER));
             assert!(!output.contains(&signed_grant));
         }
+    }
+
+    #[test]
+    fn shared_session_mismatch_preserves_the_current_bearer_and_session() {
+        let (stored, claims) = stored_credential(now_unix() + 3600);
+        let signer = GrantPopSigner::local(Keypair::from_secret(&stored.client_key_secret));
+        let credential = test_credential(stored, claims, signer);
+        let mut state = credential.state.blocking_lock();
+        let original = state.response();
+        let mut other = original.clone();
+        other.token = "other-bearer".into();
+        other.session.pubky = Keypair::random().public_key();
+
+        assert!(matches!(
+            state.adopt(other),
+            Err(Error::Authentication(AuthError::Validation(_)))
+        ));
+        assert_eq!(state.response(), original);
     }
 
     #[test]
@@ -1812,6 +1852,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_exchange_and_restore_reject_another_user() {
+        for restore in [false, true] {
+            let (fixture, reply) = RequestFailureFixture::with_deferred_reply().await;
+            let credential = fixture.grant_credential(false);
+            let mut response = credential.state.lock().await.response();
+            response.session.pubky = Keypair::random().public_key();
+            reply
+                .send(ok_response(&serde_json::to_vec(&response).unwrap()))
+                .unwrap();
+
+            let result = if restore {
+                let secret = credential.export_local_secret().await.unwrap();
+                GrantCredential::import_secret(&secret, &fixture.client).await
+            } else {
+                let state = credential.state.lock().await;
+                credential_from_grant_exchange(
+                    &fixture.client,
+                    state.grant_jws.clone(),
+                    state.grant_claims.clone(),
+                    state.client_signer.clone(),
+                    state.homeserver_pk.clone(),
+                    GrantChain::Direct,
+                )
+                .await
+            };
+            assert!(matches!(
+                result,
+                Err(Error::Authentication(AuthError::Validation(_)))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_another_user_before_replacing_or_saving_the_bearer() {
+        for shared in [false, true] {
+            let (fixture, reply) = RequestFailureFixture::with_deferred_reply().await;
+            let credential = fixture.grant_credential(true);
+            let original = credential.state.lock().await.response();
+            let mut response = original.clone();
+            response.token = "other-bearer".into();
+            response.session.pubky = Keypair::random().public_key();
+            reply
+                .send(ok_response(&serde_json::to_vec(&response).unwrap()))
+                .unwrap();
+
+            let coordinator = Arc::new(TestCoordinator::for_credential(&credential).await);
+            if shared {
+                credential.state.lock().await.coordinator =
+                    Some(Arc::<TestCoordinator>::clone(&coordinator));
+            }
+            assert!(matches!(
+                credential.refresh(&fixture.client).await,
+                Err(Error::Authentication(AuthError::Validation(_)))
+            ));
+            assert_eq!(credential.state.lock().await.response(), original);
+            if shared {
+                let saved = coordinator.shared.lock().await;
+                let saved = saved.as_ref().unwrap();
+                assert_eq!(saved.response, original);
+                assert!(saved.refresh_pending);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn revalidation_rejects_another_user_or_broader_capabilities() {
+        for change_user in [true, false] {
+            let (fixture, reply) = RequestFailureFixture::with_deferred_reply().await;
+            let credential = fixture
+                .grant_credential_with_caps(false, vec![Capability::read("/pub/test/").unwrap()]);
+            let mut session = credential.state.lock().await.session.clone();
+            if change_user {
+                session.pubky = Keypair::random().public_key();
+            } else {
+                session.capabilities = vec![Capability::root()];
+            }
+            reply
+                .send(ok_response(&serde_json::to_vec(&session).unwrap()))
+                .unwrap();
+
+            let session = PubkySession::from_grant_credential(fixture.client, credential);
+            let original = session.info();
+            assert!(matches!(
+                session.revalidate().await,
+                Err(Error::Authentication(AuthError::Validation(_)))
+            ));
+            assert_eq!(session.info(), original);
+        }
+    }
+
+    #[tokio::test]
     async fn revalidation_distinguishes_missing_grants_from_refresh_failures() {
         for shared in [false, true] {
             for (status, reason) in [
@@ -1954,24 +2085,12 @@ mod tests {
     #[tokio::test]
     async fn rejected_native_bearer_refreshes_once_across_concurrent_requests() {
         for (retry_status, request_count) in [(200, 8), (401, 1)] {
-            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-            let fixture = RequestFailureFixture::new_with_timeout(
-                TestServerBehavior::DeferredReply(response_rx),
-                Duration::from_secs(5),
-            )
-            .await;
+            let (fixture, response_tx) = RequestFailureFixture::with_deferred_reply().await;
             let credential = fixture.grant_credential(false);
             let mut refreshed = credential.state.lock().await.response();
             refreshed.token = "refreshed-bearer".into();
-            let body = serde_json::to_string(&refreshed).unwrap();
             response_tx
-                .send(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .into_bytes(),
-                )
+                .send(ok_response(&serde_json::to_vec(&refreshed).unwrap()))
                 .unwrap();
 
             let server = MockServer::start_async().await;
@@ -2174,6 +2293,13 @@ mod tests {
         }
     }
 
+    fn ok_response(body: &[u8]) -> Vec<u8> {
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
     /// A client whose homeserver resolves to a one-shot TLS server.
     struct RequestFailureFixture {
         client: PubkyHttpClient,
@@ -2184,6 +2310,17 @@ mod tests {
     impl RequestFailureFixture {
         async fn new(behavior: TestServerBehavior) -> Self {
             Self::new_with_timeout(behavior, Duration::from_millis(100)).await
+        }
+
+        /// Let the test build a response using the fixture's generated identities.
+        async fn with_deferred_reply() -> (Self, tokio::sync::oneshot::Sender<Vec<u8>>) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let fixture = Self::new_with_timeout(
+                TestServerBehavior::DeferredReply(rx),
+                Duration::from_secs(5),
+            )
+            .await;
+            (fixture, tx)
         }
 
         async fn new_with_timeout(behavior: TestServerBehavior, timeout: Duration) -> Self {
@@ -2235,12 +2372,20 @@ mod tests {
         /// A credential whose bearer is either already due for refresh or
         /// valid for an hour.
         fn grant_credential(&self, refresh: bool) -> GrantCredential {
+            self.grant_credential_with_caps(refresh, vec![Capability::root()])
+        }
+
+        fn grant_credential_with_caps(
+            &self,
+            refresh: bool,
+            caps: Vec<Capability>,
+        ) -> GrantCredential {
             let client_keypair = Keypair::random();
             let now = now_unix();
             let claims = GrantClaims {
                 iss: self.user.public_key(),
                 client_id: ClientId::new("refresh-errors.test").unwrap(),
-                caps: vec![Capability::root()],
+                caps,
                 cnf: client_keypair.public_key(),
                 jti: GrantId::generate(),
                 iat: now,
@@ -2267,6 +2412,7 @@ mod tests {
                 homeserver,
                 GrantChain::Direct,
             )
+            .unwrap()
         }
 
         #[allow(
@@ -2435,6 +2581,7 @@ mod tests {
             stored.homeserver_pk,
             GrantChain::Direct,
         )
+        .unwrap()
     }
 
     fn test_delegated_signer() -> DelegatedSignFn {
@@ -2686,11 +2833,12 @@ mod tests {
         assert!(logout.signed_approval().is_none());
 
         // A local child without its approval can't be exported either.
+        let homeserver = Keypair::random().public_key();
         let local = GrantCredential::from_response(
             GrantSessionResponse {
                 token: String::new(),
                 session: GrantSessionInfo {
-                    homeserver: Keypair::random().public_key(),
+                    homeserver: homeserver.clone(),
                     pubky: material.claims.iss.clone(),
                     client_id: material.claims.client_id.clone(),
                     capabilities: material.claims.caps.clone(),
@@ -2703,11 +2851,12 @@ mod tests {
             material.child_jws.clone(),
             material.claims.clone(),
             GrantPopSigner::local(material.app),
-            Keypair::random().public_key(),
+            homeserver,
             GrantChain::Child {
                 parent_jws: material.parent_jws.clone(),
             },
-        );
+        )
+        .unwrap();
         assert!(local.export_local_secret().await.is_none());
     }
 
