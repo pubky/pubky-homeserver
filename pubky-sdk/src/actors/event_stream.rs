@@ -929,12 +929,12 @@ mod tests {
     /// Parse a DEL event at cursor 1 with the given `event_time` value, or with
     /// no `event_time` line.
     fn parse_delete_event(event_time: Option<&str>) -> Event {
-        let mut data =
-            "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1"
-                .to_string();
-        if let Some(value) = event_time {
-            data.push_str(&format!("\nevent_time: {value}"));
-        }
+        let event_time_line = event_time
+            .map(|value| format!("\nevent_time: {value}"))
+            .unwrap_or_default();
+        let data = format!(
+            "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1{event_time_line}"
+        );
         parse_sse_event(&make_sse("DEL", &data)).unwrap()
     }
 
