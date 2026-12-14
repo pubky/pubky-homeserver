@@ -104,6 +104,9 @@ cors_headers = true
 #
 # The PROPFIND limit only matters with `webdav = true`.
 #
+# A batch read matches the path "/storage" only: a limit on a storage path,
+# such as GET "/pub/**", does not count the files read through a batch.
+#
 # Your entries are added to the built-in limits. An entry with the same
 # `method` and `path` as a built-in limit replaces it; write the whole rule,
 # because no field is taken from the built-in one. The `path` is compared as
@@ -127,8 +130,8 @@ whitelist = [
 # Limits of the batch read, `QUERY /storage`, which returns many small
 # public files in one response.
 [drive.batch_read]
-# How many files one request looks up. The rest are reported as `deferred`,
-# and the client asks for them again.
+# How many files one request looks up, from 1 to 32767. The rest are reported
+# as `deferred`, and the client asks for them again.
 max_items = 100
 # The largest file a batch returns, in bytes. A larger file is reported as
 # `too_large`, and the client reads it with a plain GET.
