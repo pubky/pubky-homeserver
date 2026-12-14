@@ -149,7 +149,12 @@ pub async fn feed(
 /// data: pubky://user_pubkey/pub/example.txt
 /// data: cursor: 42
 /// data: content_hash: r0NJufX5oaagQE3qNtzJSZvLJcmtwRK3zJqTyuQfMmI=
+/// data: event_time: 2026-10-22T10:11:12.123456+00:00
 /// ```
+///
+/// `event_time` is when this homeserver recorded the event, as an RFC 3339 UTC
+/// timestamp. Cursors define the order of events: event times come from the
+/// homeserver's clock, so they follow cursor order closely but not strictly.
 pub async fn feed_stream(
     State(state): State<AppState>,
     session: Option<AuthSession>,
