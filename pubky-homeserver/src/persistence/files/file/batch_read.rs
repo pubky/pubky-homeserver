@@ -43,7 +43,7 @@ impl FileService {
     /// order. One file's failure does not fail the batch; only a failure to
     /// look the entries up does.
     ///
-    /// The entries come from one query and settle every path that needs no
+    /// The entries are looked up together and settle every path that needs no
     /// blob. The remaining blobs are read a few at a time.
     pub async fn read_batch(
         &self,
