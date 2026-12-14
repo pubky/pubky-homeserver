@@ -51,13 +51,12 @@ async fn decode_refreshed_grant_session(response: Response) -> Result<GrantSessi
 /// Used by [`PubkyGrantAuthFlow`](crate::PubkyGrantAuthFlow) once the signer (Ring)
 /// has delivered an encrypted grant via the relay channel.
 ///
-/// A child grant also sends its parent, and its session must describe exactly
-/// that child before the credential is returned.
+/// A child grant also sends its parent. The session must match the child.
 ///
 /// # Errors
 /// - Propagates HTTP transport / server errors from `POST /auth/grant/session`.
-/// - Returns [`crate::errors::Error::Authentication`] if the response bearer
-///   cannot be decoded, or a child's session doesn't match the child.
+/// - Returns [`crate::errors::Error::Authentication`] if the session does not
+///   match the grant or the homeserver.
 pub(crate) async fn credential_from_grant_exchange(
     client: &PubkyHttpClient,
     grant_jws: String,
@@ -75,15 +74,14 @@ pub(crate) async fn credential_from_grant_exchange(
         &homeserver_pubkey,
     )
     .await?;
-    chain.validate_exchange(&response.session, &grant_claims, &homeserver_pubkey)?;
-    Ok(GrantCredential::from_response(
+    GrantCredential::from_response(
         response,
         grant_jws,
         grant_claims,
         client_signer,
         homeserver_pubkey,
         chain,
-    ))
+    )
 }
 
 /// Create a user via `POST /auth/grant/signup` without minting a session.

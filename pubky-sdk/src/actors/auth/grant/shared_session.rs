@@ -104,6 +104,8 @@ impl GrantCredential {
             &state.homeserver_pk,
         )
         .await?;
+        // Leave refresh pending on mismatch: the exchange may have rotated the bearer.
+        state.validate_session(&response.session)?;
         shared.response = response;
         shared.refresh_pending = false;
         lease.store(&shared).await?;
