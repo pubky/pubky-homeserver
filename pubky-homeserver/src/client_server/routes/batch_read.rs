@@ -532,6 +532,39 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
+    async fn a_file_of_exactly_the_size_limit_is_served() {
+        let env = Environment::new(|config| config.drive.batch_read.max_item_bytes = 4).await;
+        env.put("/pub/four.txt", b"four").await;
+        env.put("/pub/five.txt", b"fives").await;
+
+        let response = env
+            .batch_read(&[env.uri("/pub/four.txt"), env.uri("/pub/five.txt")])
+            .await;
+
+        assert_eq!(response["items"][0]["body"], STANDARD.encode(b"four"));
+        assert_eq!(response["items"][1]["status"], "too_large");
+    }
+
+    /// A path is looked up for the user it is asked for only.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn another_users_file_at_the_same_path_is_not_found() {
+        let env = Environment::new(|_| {}).await;
+        env.put("/pub/file.txt", b"mine").await;
+        let other = Keypair::random();
+        signup_cookie(&env.server, &other, vec![Capability::root()]).await;
+        let others_uri = format!("pubky://{}/pub/file.txt", other.public_key().z32());
+
+        let response = env
+            .batch_read(&[others_uri, env.uri("/pub/file.txt")])
+            .await;
+
+        assert_eq!(response["items"][0]["status"], "not_found");
+        assert_eq!(response["items"][1]["status"], "ok");
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
     async fn a_blob_that_outgrew_its_row_is_too_large() {
         let env = Environment::new(|config| config.drive.batch_read.max_item_bytes = 4).await;
         env.put("/pub/grown.bin", b"longer than four").await;
