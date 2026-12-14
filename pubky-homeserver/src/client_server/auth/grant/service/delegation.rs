@@ -41,7 +41,7 @@ impl GrantAuthService {
         let GrantChain { parent, child } = &chain;
         self.verify_and_track_pop(pop_jws, &child.grant).await?;
         let mut tx = self.sql_db.pool().begin().await?;
-        let user = self.lock_grant_owner(parent, &mut tx).await?;
+        let user = self.lock_grant_owner(&parent.iss, &mut tx).await?;
         let new_parent = NewGrant::parent(parent, user.id);
         let new_child = NewGrant::child(&chain, user.id);
         let client_id = &child.grant.client_id;
@@ -92,10 +92,9 @@ impl GrantAuthService {
     ) -> Result<(), AuthServiceError> {
         let parent = verify_parent_for_revocation(parent_jws)?;
         self.verify_and_track_pop(pop_jws, &parent).await?;
-        let user = self.find_user(&parent).await?;
-        let new_parent = NewGrant::parent(&parent, user.id);
-
         let mut tx = self.sql_db.pool().begin().await?;
+        let user = self.lock_grant_owner(&parent.iss, &mut tx).await?;
+        let new_parent = NewGrant::parent(&parent, user.id);
         let stored = Self::matching_grant(&new_parent, uexecutor!(tx)).await?;
         if let Some(stored) = stored {
             Self::revoke_in_tx(&stored, false, &mut tx).await?;
@@ -121,7 +120,7 @@ impl GrantAuthService {
         let GrantChain { parent, child } = &chain;
         self.verify_and_track_pop(pop_jws, &child.grant).await?;
         let mut tx = self.sql_db.pool().begin().await?;
-        let user = self.lock_grant_owner(parent, &mut tx).await?;
+        let user = self.lock_grant_owner(&parent.iss, &mut tx).await?;
         let new_parent = NewGrant::parent(parent, user.id);
         let new_child = NewGrant::child(&chain, user.id);
         if new_parent.id == new_child.id {
@@ -179,10 +178,9 @@ impl GrantAuthService {
         };
         let (pop, client_id) = PopProof::verify_reconnect(proof_jws, &context)?;
         self.check_nonce_replay(&pop).await?;
-        let user = self.find_user(&parent).await?;
-        let new_parent = NewGrant::parent(&parent, user.id);
-
         let mut tx = self.sql_db.pool().begin().await?;
+        let user = self.lock_grant_owner(&parent.iss, &mut tx).await?;
+        let new_parent = NewGrant::parent(&parent, user.id);
         Self::store_grant(&new_parent, uexecutor!(tx))
             .await?
             .require_active(Timestamp::now().as_seconds())?;
@@ -1175,8 +1173,8 @@ mod tests {
     #[tokio::test]
     #[pubky_test_utils::test]
     async fn a_revocation_recorded_after_first_use_still_applies() {
-        // A revocation that found no grant can commit after the grant's first
-        // exchange. Record it directly to reproduce that order.
+        // Older homeservers could record an unseen-ID revocation after first use.
+        // Existing sessions still have to honor it.
         let d = ParentGrant::new().await;
         let record = |id: GrantId| {
             let (service, user_id) = (d.service.clone(), d.user_id);
@@ -1385,6 +1383,39 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
+    async fn root_revocation_and_parent_signout_end_sessions_from_first_use() {
+        for revoke_child_by_id in [true, false] {
+            let d = std::sync::Arc::new(ParentGrant::new().await);
+            let root = d.stored_root().await;
+            let app = d.app(CHAT);
+            let id = &app.child.grant.jti;
+            let mut tx = d.service.sql_db.pool().begin().await.unwrap();
+            d.service
+                .lock_grant_owner(&d.parent.iss, &mut tx)
+                .await
+                .unwrap();
+
+            let exchange = spawn_exchange(&d, &app);
+            wait_for_lock_waiters(&d.service, 1).await;
+            let revoke = async {
+                if revoke_child_by_id {
+                    d.service.revoke_user_grant(id, &root).await
+                } else {
+                    d.parent_signout().await
+                }
+            };
+            let (result, ()) = tokio::join!(revoke, async {
+                wait_for_lock_waiters(&d.service, 2).await;
+                tx.commit().await.unwrap();
+            });
+            exchange.await.unwrap().unwrap();
+            result.unwrap();
+            assert_eq!(d.session_count(id).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
     async fn child_signout_observes_a_concurrent_first_exchange() {
         let d = std::sync::Arc::new(ParentGrant::new().await);
         let app = d.app(CHAT);
@@ -1394,7 +1425,7 @@ mod tests {
         // Queue both operations before either grant has a row.
         let mut tx = d.service.sql_db.pool().begin().await.unwrap();
         d.service
-            .lock_grant_owner(&d.parent, &mut tx)
+            .lock_grant_owner(&d.parent.iss, &mut tx)
             .await
             .unwrap();
         let exchange = spawn_exchange(&d, &app);

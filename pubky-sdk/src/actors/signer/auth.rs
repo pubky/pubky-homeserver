@@ -1,18 +1,16 @@
-use reqwest::Method;
-use url::Url;
 use zeroize::Zeroizing;
 
 use pubky_common::{
     auth::{
         AuthToken,
-        grant::{GrantClaims, caps_within},
+        grant::{GrantClaims, caps_within, check_delegated_caps},
         jws::{ClientId, GRANT_JWS_TYP, GrantId},
     },
     crypto::{PublicKey, encrypt},
 };
 
 use crate::{
-    Capabilities,
+    Capabilities, HttpRelayInboxChannel,
     actors::auth::{
         deep_links::{
             DeepLink, DeepLinkParseError, GrantApprovalFormat, GrantRelayChannel, ParentGrantParams,
@@ -29,13 +27,40 @@ use crate::{
 
 use super::PubkySigner;
 
+/// Details of an auth approval accepted by the relay.
+///
+/// The requesting app exchanges a direct grant separately. A signer with a root
+/// session can confirm that exchange by finding `grant_id` in [`crate::GrantManager::list`].
+/// A parent grant appears there after a child exchange or reconnect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthApproval {
+    /// ID of the signed grant, or `None` for legacy cookie signin and signup.
+    pub grant_id: Option<GrantId>,
+    /// Client ID from the signed grant, or `None` for legacy cookie approvals.
+    pub client_id: Option<ClientId>,
+    /// Capabilities the signer approved, including an explicitly empty selection.
+    pub capabilities: Capabilities,
+}
+
+impl AuthApproval {
+    fn from_grant(claims: GrantClaims) -> Self {
+        Self {
+            grant_id: Some(claims.jti),
+            client_id: Some(claims.client_id),
+            capabilities: claims.caps.into(),
+        }
+    }
+}
+
 impl PubkySigner {
     /// Approve all requested capabilities from another app (wallet / signer side).
     ///
+    /// Returns the [`AuthApproval`] once the relay accepts the payload.
     /// Use [`Self::approve_auth_with_capabilities`] to approve fewer capabilities.
     ///
     /// Parent grant links receive a signed approval with the parent grant and
-    /// keys for the approved `e` scopes.
+    /// keys for the approved `e` scopes. Parent grants require at least one
+    /// capability and allow up to 4,096 bytes of comma-separated capabilities.
     ///
     /// Signed approval links use a domain-separated hash of `epk` as the relay
     /// channel ID and encrypt the approval directly with HPKE. Legacy links
@@ -60,19 +85,20 @@ impl PubkySigner {
     ///   handle (e.g. `secret_export`).
     /// - Propagates transport failures when posting to the relay or if the
     ///   relay responds with a non-success status.
-    pub async fn approve_auth(&self, pubkyauth_url: impl AsRef<str>) -> Result<()> {
+    pub async fn approve_auth(&self, pubkyauth_url: impl AsRef<str>) -> Result<AuthApproval> {
         self.approve_auth_deeplink(self.parse_deeplink(pubkyauth_url)?, None)
             .await
     }
 
     /// Approve an auth request with capabilities selected by the user.
     ///
-    /// Supports grant and legacy signin/signup links. Approved scopes and
-    /// actions must be covered by the request; scopes can be narrowed and
-    /// actions removed. An empty set approves no capabilities. Separate
-    /// requested capabilities can cover different actions of one approval.
+    /// Approved scopes and actions must be covered by the request. Scopes can
+    /// be narrowed and actions removed. Separate requested capabilities can
+    /// cover different actions of one approval. Direct grants and legacy
+    /// signin/signup requests allow an empty set.
     /// Signed V1 approvals include keys only for approved `e` scopes.
     /// The request URL and its client identity, relay, and format are preserved.
+    /// Returns the [`AuthApproval`] with the selected capabilities after relay delivery.
     ///
     /// # Errors
     /// Returns [`crate::errors::Error::Authentication`] for malformed or
@@ -87,14 +113,15 @@ impl PubkySigner {
     /// let approved = pubky::Capabilities::builder()
     ///     .read("/pub/example.app/")?
     ///     .finish();
-    /// signer.approve_auth_with_capabilities(url, &approved).await?;
+    /// let approval = signer.approve_auth_with_capabilities(url, &approved).await?;
+    /// assert_eq!(approval.capabilities, approved);
     /// # Ok(()) }
     /// ```
     pub async fn approve_auth_with_capabilities(
         &self,
         pubkyauth_url: impl AsRef<str>,
         approved_capabilities: &Capabilities,
-    ) -> Result<()> {
+    ) -> Result<AuthApproval> {
         self.approve_auth_deeplink(
             self.parse_deeplink(pubkyauth_url)?,
             Some(approved_capabilities),
@@ -107,23 +134,28 @@ impl PubkySigner {
     /// Authentication links are approved through the relay, while a
     /// [`DeepLink::DirectSignup`] creates the signer's account directly on the
     /// target homeserver.
+    /// Auth links return `Some(approval)` and direct signup returns `None`.
     ///
     /// # Errors
     /// - Returns [`crate::errors::Error::Authentication`] if the URL is malformed
     ///   or the signer does not handle its intent.
     /// - Propagates signup or authentication-delivery failures for the handled intent.
-    pub async fn handle_deeplink(&self, pubkyauth_url: impl AsRef<str>) -> Result<()> {
+    pub async fn handle_deeplink(
+        &self,
+        pubkyauth_url: impl AsRef<str>,
+    ) -> Result<Option<AuthApproval>> {
         match self.parse_deeplink(pubkyauth_url)? {
             DeepLink::DirectSignup(d) => {
                 let params = d.params();
                 self.signup(&params.homeserver, params.signup_token.as_deref())
-                    .await
+                    .await?;
+                Ok(None)
             }
             DeepLink::SeedExport(_) => Err(AuthError::Validation(
                 "handle_deeplink does not handle seed_export deep links".into(),
             )
             .into()),
-            deep_link => self.approve_auth_deeplink(deep_link, None).await,
+            deep_link => self.approve_auth_deeplink(deep_link, None).await.map(Some),
         }
     }
 
@@ -159,8 +191,9 @@ impl PubkySigner {
         &self,
         deep_link: DeepLink,
         approved: Option<&Capabilities>,
-    ) -> Result<()> {
-        let (relay, relay_channel, encrypted_payload) =
+    ) -> Result<AuthApproval> {
+        // Keep one match arm per link type.
+        let (relay, relay_channel, payload) =
             match &deep_link {
                 DeepLink::Signin(d) => {
                     let params = d.params();
@@ -172,7 +205,7 @@ impl PubkySigner {
                         caps
                     );
                     (
-                        params.relay.clone(),
+                        &params.relay,
                         GrantRelayChannel::SharedSecret(params.secret),
                         self.build_encrypted_token(caps.clone(), &params.secret),
                     )
@@ -187,7 +220,7 @@ impl PubkySigner {
                         caps
                     );
                     (
-                        params.relay.clone(),
+                        &params.relay,
                         GrantRelayChannel::SharedSecret(params.secret),
                         self.build_encrypted_token(caps.clone(), &params.secret),
                     )
@@ -214,7 +247,7 @@ impl PubkySigner {
                         params.approval_format,
                         params.relay_channel,
                     )?;
-                    (params.relay.clone(), params.relay_channel, payload)
+                    (&params.relay, params.relay_channel, payload)
                 }
                 DeepLink::SignupGrant(d) => {
                     let params = d.params();
@@ -233,7 +266,7 @@ impl PubkySigner {
                         params.approval_format,
                         params.relay_channel,
                     )?;
-                    (params.relay.clone(), params.relay_channel, payload)
+                    (&params.relay, params.relay_channel, payload)
                 }
                 DeepLink::ParentGrant(d) => {
                     let params = d.params();
@@ -246,7 +279,7 @@ impl PubkySigner {
                         caps
                     );
                     let payload = self.build_encrypted_parent_approval(caps, params)?;
-                    (params.relay.clone(), params.relay_channel(), payload)
+                    (&params.relay, params.relay_channel(), payload)
                 }
                 DeepLink::SeedExport(_) => {
                     return Err(AuthError::Validation(
@@ -256,24 +289,16 @@ impl PubkySigner {
                 }
             };
 
-        let callback_url = Self::derive_callback_url(&relay, &relay_channel.http_channel_id())?;
+        let (encrypted_payload, approval) = payload;
+        let channel = HttpRelayInboxChannel::new(relay.clone(), relay_channel.http_channel_id())?;
         cross_log!(
             info,
             "Posting encrypted auth payload to relay channel {}",
-            callback_url
+            channel
         );
-
-        let response = self
-            .client
-            .cross_request(Method::POST, callback_url)
-            .await?
-            .body(encrypted_payload)
-            .send()
-            .await?;
-
-        self.client.check_http_status(response).await?;
+        channel.produce(&self.client, &encrypted_payload).await?;
         cross_log!(info, "Auth payload delivered successfully");
-        Ok(())
+        Ok(approval)
     }
 
     fn build_encrypted_grant(
@@ -283,24 +308,24 @@ impl PubkySigner {
         client_pk: PublicKey,
         format: GrantApprovalFormat,
         relay_channel: GrantRelayChannel,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, AuthApproval)> {
         format.validate_capabilities(capabilities)?;
         let claims = self.approved_claims(capabilities, client_id, client_pk);
-        let payload =
-            match format {
-                GrantApprovalFormat::BareGrant => Zeroizing::new(
-                    pubky_common::auth::jws::sign_jws(&self.keypair, GRANT_JWS_TYP, &claims),
-                ),
-                GrantApprovalFormat::SignedApprovalV1 => {
-                    GrantApprovalEnvelope::sign(&self.keypair, &claims)
-                }
-            };
-        match relay_channel {
-            GrantRelayChannel::SharedSecret(secret) => Ok(encrypt(payload.as_bytes(), &secret)),
+        let payload = match format {
+            GrantApprovalFormat::BareGrant => {
+                Zeroizing::new(claims.sign(&self.keypair, GRANT_JWS_TYP))
+            }
+            GrantApprovalFormat::SignedApprovalV1 => {
+                GrantApprovalEnvelope::sign(&self.keypair, &claims)
+            }
+        };
+        let encrypted = match relay_channel {
+            GrantRelayChannel::SharedSecret(secret) => encrypt(payload.as_bytes(), &secret),
             GrantRelayChannel::Hpke {
                 ephemeral_public_key,
-            } => approval_encryption::seal(&ephemeral_public_key, payload.as_bytes()),
-        }
+            } => approval_encryption::seal(&ephemeral_public_key, payload.as_bytes())?,
+        };
+        Ok((encrypted, AuthApproval::from_grant(claims)))
     }
 
     /// The holder can decrypt existing and future data under the approved `e`
@@ -309,7 +334,9 @@ impl PubkySigner {
         &self,
         capabilities: &Capabilities,
         params: &ParentGrantParams,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, AuthApproval)> {
+        check_delegated_caps(capabilities.as_slice())
+            .map_err(|error| AuthError::Validation(error.to_string()))?;
         let claims = self.approved_claims(
             capabilities,
             params.client_id.clone(),
@@ -317,7 +344,9 @@ impl PubkySigner {
         );
         let payload =
             ParentApprovalEnvelope::sign(&self.keypair, &claims, &params.ephemeral_public_key);
-        approval_encryption::seal(&params.ephemeral_public_key, payload.as_bytes())
+        let encrypted =
+            approval_encryption::seal(&params.ephemeral_public_key, payload.as_bytes())?;
+        Ok((encrypted, AuthApproval::from_grant(claims)))
     }
 
     /// Claims for a new grant of the approved capabilities and default lifetime.
@@ -333,7 +362,7 @@ impl PubkySigner {
         GrantClaims {
             iss: self.keypair.public_key(),
             client_id,
-            caps: capabilities.as_slice().to_vec(),
+            caps: capabilities.to_vec(),
             cnf: client_pk,
             jti: GrantId::generate(),
             iat: now,
@@ -345,20 +374,14 @@ impl PubkySigner {
         &self,
         capabilities: Capabilities,
         client_secret: &[u8; 32],
-    ) -> Vec<u8> {
+    ) -> (Vec<u8>, AuthApproval) {
         let token = AuthToken::sign(&self.keypair, capabilities);
-        encrypt(&token.serialize(), client_secret)
-    }
-
-    fn derive_callback_url(relay: &Url, channel_id: &str) -> Result<Url> {
-        let mut callback_url = relay.clone();
-        let mut path_segments = callback_url
-            .path_segments_mut()
-            .map_err(|()| url::ParseError::RelativeUrlWithCannotBeABaseBase)?;
-        path_segments.pop_if_empty();
-        path_segments.push(channel_id);
-        drop(path_segments);
-        Ok(callback_url)
+        let approval = AuthApproval {
+            grant_id: None,
+            client_id: None,
+            capabilities: token.capabilities().clone(),
+        };
+        (encrypt(&token.serialize(), client_secret), approval)
     }
 }
 
@@ -387,10 +410,12 @@ mod tests {
     };
     use crate::actors::auth::grant::approval::GrantApproval;
     use crate::actors::auth::grant::approval_encryption::ApprovalRecipientSecret;
-    use crate::{Error, Keypair, Pubky, PubkyHttpClient};
+    use crate::{Error, Keypair};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use httpmock::{Method::POST, MockServer};
+    use httpmock::{HttpMockResponse, Method::POST, MockServer};
     use pubky_common::crypto::decrypt;
+    use std::sync::mpsc;
+    use url::Url;
 
     use super::*;
 
@@ -400,7 +425,7 @@ mod tests {
         reason = "The test covers both formats, relay paths, and signup modes."
     )]
     async fn grant_approvals_deliver_selected_capabilities_and_keys_in_the_negotiated_format() {
-        let signer = Pubky::with_client(PubkyHttpClient::new().unwrap()).signer(Keypair::random());
+        let signer = PubkySigner::new(Keypair::random()).unwrap();
         let client_pk = Keypair::random().public_key();
         let secret = [42; 32];
         for approval_format in [
@@ -442,8 +467,6 @@ mod tests {
                         let server = MockServer::start_async().await;
                         let relay = Url::parse(&server.url(format!("/{relay_path}/"))).unwrap();
                         let channel_id = relay_channel.http_channel_id();
-                        let callback =
-                            PubkySigner::derive_callback_url(&relay, &channel_id).unwrap();
                         let link = if signup {
                             SignupGrantDeepLink::new(
                                 DeepLinkScheme::PubkyAuth,
@@ -474,51 +497,42 @@ mod tests {
                             )
                             .to_string()
                         };
-                        let issuer = signer.public_key();
-                        let expected_client = client_pk.clone();
-                        let expected_caps = approved.as_ref().unwrap_or(&caps).clone();
-                        let approval_recipient = approval_recipient.clone();
+                        let (posted, received) = mpsc::channel();
                         let delivery = server
                             .mock_async(move |when, then| {
                                 when.method(POST)
-                                    .path(callback.path())
-                                    .is_true(move |request| {
-                                        let plaintext = match &approval_recipient {
-                                            Some(recipient) => {
-                                                recipient.open(request.body_ref()).ok()
-                                            }
-                                            None => decrypt(request.body_ref(), &secret)
-                                                .ok()
-                                                .map(Zeroizing::new),
-                                        };
-                                        let Some(plaintext) = plaintext else {
-                                            return false;
-                                        };
-                                        let Ok(text) = std::str::from_utf8(&plaintext) else {
-                                            return false;
-                                        };
-                                        GrantApproval::decode_text(text, approval_format).is_ok_and(
-                                            |approval| {
-                                                let claims = approval.claims;
-                                                claims.iss == issuer
-                                                    && claims.cnf == expected_client
-                                                    && claims.client_id.as_str() == "test.app"
-                                                    && claims.caps == expected_caps.to_vec()
-                                            },
-                                        )
-                                    });
-                                then.status(200);
+                                    .path(format!("/{relay_path}/{channel_id}"));
+                                then.respond_with(move |request| {
+                                    posted.send(request.body_ref().to_vec()).unwrap();
+                                    HttpMockResponse::builder().status(200).build()
+                                });
                             })
                             .await;
-                        if let Some(approved) = &approved {
-                            signer
-                                .approve_auth_with_capabilities(link, approved)
-                                .await
-                                .unwrap();
+                        let approval = if let Some(approved) = &approved {
+                            signer.approve_auth_with_capabilities(link, approved).await
                         } else {
-                            signer.approve_auth(link).await.unwrap();
+                            signer.approve_auth(link).await
                         }
+                        .unwrap();
                         delivery.assert_async().await;
+                        let body = received.try_recv().unwrap();
+                        let plaintext = match &approval_recipient {
+                            Some(recipient) => recipient.open(&body).unwrap(),
+                            None => Zeroizing::new(decrypt(&body, &secret).unwrap()),
+                        };
+                        let claims = GrantApproval::decode_text(
+                            std::str::from_utf8(&plaintext).unwrap(),
+                            approval_format,
+                        )
+                        .unwrap()
+                        .claims;
+                        assert_eq!(claims.iss, signer.public_key());
+                        assert_eq!(claims.cnf, client_pk);
+                        assert_eq!(claims.client_id.as_str(), "test.app");
+                        assert_eq!(approval.grant_id, Some(claims.jti));
+                        assert_eq!(approval.client_id, Some(claims.client_id));
+                        assert_eq!(approval.capabilities.as_slice(), claims.caps);
+                        assert_eq!(&approval.capabilities, approved.as_ref().unwrap_or(&caps));
                     }
                 }
             }
@@ -529,7 +543,7 @@ mod tests {
     async fn selective_approval_validates_all_auth_intents_before_delivery() {
         let server = MockServer::start_async().await;
         let secret = [42; 32];
-        let signer = Pubky::with_client(PubkyHttpClient::new().unwrap()).signer(Keypair::random());
+        let signer = PubkySigner::new(Keypair::random()).unwrap();
         for intent in ["signin", "signup", "signin_grant", "signup_grant"] {
             let mut url = Url::parse(&format!("pubkyauth://{intent}")).unwrap();
             url.query_pairs_mut()
@@ -540,7 +554,8 @@ mod tests {
                 .append_pair("cpk", &Keypair::random().public_key().to_z32())
                 .append_pair("hs", &Keypair::random().public_key().to_z32());
             let issuer = signer.public_key();
-            let expected: Capabilities = "/pub/app/file:rw".parse().unwrap();
+            let selected: Capabilities = "/pub/app/file:rw".parse().unwrap();
+            let expected = selected.clone();
             let delivery = server
                 .mock_async(move |when, then| {
                     when.method(POST).is_true(move |request| {
@@ -575,10 +590,15 @@ mod tests {
             }
             delivery.assert_calls_async(0).await;
             // Separate requested read and write actions can cover one approval.
-            signer
-                .approve_auth_with_capabilities(url.as_str(), &"/pub/app/file:rw".parse().unwrap())
+            let approval = signer
+                .approve_auth_with_capabilities(url.as_str(), &selected)
                 .await
                 .unwrap();
+            assert_eq!(approval.capabilities, selected);
+            if !intent.ends_with("_grant") {
+                assert_eq!(approval.grant_id, None);
+                assert_eq!(approval.client_id, None);
+            }
             delivery.assert_calls_async(1).await;
             delivery.delete_async().await;
         }
@@ -587,7 +607,7 @@ mod tests {
     #[tokio::test]
     async fn grant_signin_for_another_key_is_refused_before_delivery() {
         let server = MockServer::start_async().await;
-        let signer = Pubky::with_client(PubkyHttpClient::new().unwrap()).signer(Keypair::random());
+        let signer = PubkySigner::new(Keypair::random()).unwrap();
         let delivery = server
             .mock_async(|when, then| {
                 when.method(POST);
@@ -604,16 +624,17 @@ mod tests {
         params.expected_signer = Some(Keypair::random().public_key());
         let link = SigninGrantDeepLink::new(DeepLinkScheme::PubkyAuth, params).to_string();
 
-        for result in [
-            signer.approve_auth(&link).await,
+        for error in [
+            signer.approve_auth(&link).await.unwrap_err(),
             signer
                 .approve_auth_with_capabilities(&link, &"/pub/app/:r".parse().unwrap())
-                .await,
-            signer.handle_deeplink(&link).await,
+                .await
+                .unwrap_err(),
+            signer.handle_deeplink(&link).await.unwrap_err(),
         ] {
             assert!(matches!(
-                result,
-                Err(Error::Authentication(AuthError::Validation(message)))
+                error,
+                Error::Authentication(AuthError::Validation(message))
                     if message == "this sign-in request is for a different key"
             ));
         }
@@ -622,7 +643,7 @@ mod tests {
 
     #[tokio::test]
     async fn selective_approval_rejects_malformed_and_non_auth_links() {
-        let signer = Pubky::with_client(PubkyHttpClient::new().unwrap()).signer(Keypair::random());
+        let signer = PubkySigner::new(Keypair::random()).unwrap();
         for url in [
             "not a URL",
             "pubkyauth://direct_signup?hs=5jsjx1o6fzu6aeeo697r3i5rx15zq41kikcye8wtwdqm4nb4tryo",
@@ -641,8 +662,8 @@ mod tests {
 
     #[test]
     fn unversioned_grant_clients_keep_the_bare_jws_payload() {
-        let signer = Pubky::with_client(PubkyHttpClient::new().unwrap()).signer(Keypair::random());
-        let payload = signer
+        let signer = PubkySigner::new(Keypair::random()).unwrap();
+        let (payload, _) = signer
             .build_encrypted_grant(
                 &Capabilities::default(),
                 ClientId::new("test.app").unwrap(),
@@ -658,7 +679,7 @@ mod tests {
 
     #[tokio::test]
     async fn approve_auth_rejects_direct_signup_links() {
-        let signer = Pubky::with_client(PubkyHttpClient::new().unwrap()).signer(Keypair::random());
+        let signer = PubkySigner::new(Keypair::random()).unwrap();
 
         let error = signer
             .approve_auth(

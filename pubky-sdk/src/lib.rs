@@ -39,11 +39,11 @@ pub use actors::Pkdns;
 #[doc(inline)]
 pub use actors::PubkySession;
 #[doc(inline)]
-pub use actors::PubkySigner;
-#[doc(inline)]
 pub use actors::SessionInfo;
 #[doc(inline)]
 pub use actors::deep_links;
+#[doc(inline)]
+pub use actors::{AuthApproval, PubkySigner};
 #[doc(inline)]
 pub use actors::{
     ChildGrantApproval, DEFAULT_REDIRECT_FLOW_LIFETIME, DelegatedRedirectAuthFlowState,

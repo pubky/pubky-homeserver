@@ -48,9 +48,10 @@ and legacy signin/signup requests.
 
 Each approved scope and action must be covered by the request. Separate
 requested capabilities can cover different actions of one approval. You can
-narrow scopes or remove actions, including `e`. To approve no capabilities,
-pass `Capabilities::default()` in Rust or `""` in JS. Malformed capabilities and
-approvals exceeding the request fail before relay delivery.
+narrow scopes or remove actions, including `e`. To approve no capabilities on
+a direct grant or cookie request, pass `Capabilities::default()` in Rust or
+`""` in JS. Parent grants require at least one capability. Malformed capabilities
+and approvals exceeding the request fail before relay delivery.
 
 Signed V1 approvals derive and deliver keys only for the approved `e` scopes;
 declining `e` still returns a signed approval with an empty key bundle. The

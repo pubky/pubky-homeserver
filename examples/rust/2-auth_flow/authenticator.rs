@@ -99,7 +99,11 @@ async fn main() -> Result<()> {
 
     println!("Sending approval to the 3rd party app...");
 
-    signer.approve_auth(&url).await?;
+    let approval = signer.approve_auth(&url).await?;
+    println!("Approval delivered to the relay.");
+    if let Some(grant_id) = approval.grant_id {
+        println!("Grant ID: {grant_id}");
+    }
 
     Ok(())
 }
