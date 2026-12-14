@@ -51,6 +51,13 @@ impl EntryPath {
         &self.key
     }
 
+    /// The `pubky://` URI of the entry, e.g. `pubky://<z32>/pub/file.txt`.
+    /// Every response that names an entry uses it, so a URI taken from one
+    /// can be given to another.
+    pub fn pubky_uri(&self) -> String {
+        format!("pubky://{}", self.key)
+    }
+
     /// Parse a path string into an `EntryPath`, returning an [`opendal::Error`]
     /// on failure. Convenience wrapper for use inside OpenDAL layers where the
     /// trait methods receive `&str` and must return `opendal::Result`.

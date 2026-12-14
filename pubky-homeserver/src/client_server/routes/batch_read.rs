@@ -21,13 +21,13 @@ use axum::{
     Json,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use pubky_common::{crypto::Hash, storage_path::MAX_STORAGE_PATH_TOTAL_LENGTH};
+use pubky_common::storage_path::MAX_STORAGE_PATH_TOTAL_LENGTH;
 use serde::Serialize;
 
 use crate::{
     client_server::{auth::has_read_permission, AppState},
     persistence::files::BatchReadOutcome,
-    shared::{webdav::EntryPath, HttpError, HttpResult},
+    shared::{content_hash_base64, webdav::EntryPath, HttpError, HttpResult},
 };
 
 const URI_SCHEME: &str = "pubky://";
@@ -78,7 +78,7 @@ impl From<BatchReadOutcome> for ItemResult {
                 content_type,
                 content,
             } => Self::Ok {
-                content_hash: encode_hash(&content_hash),
+                content_hash: content_hash_base64(&content_hash),
                 content_type,
                 size: content.len() as u64,
                 body: STANDARD.encode(&content),
@@ -88,18 +88,12 @@ impl From<BatchReadOutcome> for ItemResult {
                 content_hash,
                 content_length,
             } => Self::TooLarge {
-                content_hash: encode_hash(&content_hash),
+                content_hash: content_hash_base64(&content_hash),
                 size: content_length,
             },
             BatchReadOutcome::Failed => Self::Error,
         }
     }
-}
-
-/// The encoding `/events-stream` gives a `content_hash` in, so a client can
-/// compare the two.
-fn encode_hash(hash: &Hash) -> String {
-    STANDARD.encode(hash.as_bytes())
 }
 
 /// Serves `QUERY`, which axum's method filters do not know, and answers 405 to
@@ -200,7 +194,7 @@ fn parse_file_uri(uri: &str) -> Result<EntryPath, String> {
     // Key parsing accepts other spellings of a key, such as `pk:<key>` or
     // `label.<key>`. A response names each file by the URI it was asked for,
     // so only the one spelling is taken.
-    if file_uri(&path) != uri {
+    if path.pubky_uri() != uri {
         return Err(format!(
             "must be `{URI_SCHEME}<user>/<path>` with the bare z32 key"
         ));
@@ -214,13 +208,9 @@ fn is_readable(path: &EntryPath) -> bool {
     has_read_permission(None, Some(path.pubkey()), path.path()).is_ok()
 }
 
-fn file_uri(path: &EntryPath) -> String {
-    format!("{URI_SCHEME}{path}")
-}
-
 fn item(path: &EntryPath, result: ItemResult) -> Item {
     Item {
-        uri: file_uri(path),
+        uri: path.pubky_uri(),
         result,
     }
 }
