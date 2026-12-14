@@ -284,6 +284,18 @@ signer.pkdns().get_homeserver().await?;
 # Ok(()) }
 ```
 
+If you already have the user's signed Pkarr packet, use
+`homeserver_key_from_packet` to get the homeserver's public key. The SDK
+applies Pubky's delegation rules to the `_pubky` record, so you can pick up
+protocol changes by updating the SDK without maintaining your own parser.
+
+```rust no_run
+# use pubky::{InvalidHomeserverTarget, pkarr::SignedPacket};
+# fn example(packet: &SignedPacket) -> Result<(), InvalidHomeserverTarget> {
+let host = pubky::homeserver_key_from_packet(packet)?;
+# Ok(()) }
+```
+
 ### Pubky QR auth for third-party and keyless apps
 
 Request an authorization URL and await approval.
