@@ -89,6 +89,52 @@ impl EntryRepository {
         Ok(entry)
     }
 
+    /// Get the entries at `paths`, in no particular order. A path without an
+    /// entry is left out.
+    /// The executor can either be db.pool() or a transaction.
+    pub async fn get_many_by_paths<'a>(
+        paths: &[EntryPath],
+        executor: &mut UnifiedExecutor<'a>,
+    ) -> Result<Vec<EntryEntity>, sqlx::Error> {
+        // `IN ()` is not valid SQL.
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owner_and_path = Expr::tuple([
+            Expr::col((USER_TABLE, UserIden::PublicKey)),
+            Expr::col((ENTRY_TABLE, EntryIden::Path)),
+        ]);
+        let statement = Query::select()
+            .from(ENTRY_TABLE)
+            .columns([
+                (ENTRY_TABLE, EntryIden::Id),
+                (ENTRY_TABLE, EntryIden::User),
+                (ENTRY_TABLE, EntryIden::Path),
+                (ENTRY_TABLE, EntryIden::ContentHash),
+                (ENTRY_TABLE, EntryIden::ContentLength),
+                (ENTRY_TABLE, EntryIden::ContentType),
+                (ENTRY_TABLE, EntryIden::ModifiedAt),
+                (ENTRY_TABLE, EntryIden::CreatedAt),
+            ])
+            .column((USER_TABLE, UserIden::PublicKey))
+            .left_join(
+                USER_TABLE,
+                Expr::col((ENTRY_TABLE, EntryIden::User)).eq(Expr::col((USER_TABLE, UserIden::Id))),
+            )
+            .and_where(
+                owner_and_path.in_tuples(
+                    paths
+                        .iter()
+                        .map(|path| (path.pubkey().z32(), path.path().as_str())),
+                ),
+            )
+            .to_owned();
+        let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
+        let con = executor.get_con().await?;
+        let entries: Vec<EntryEntity> = sqlx::query_as_with(&query, values).fetch_all(con).await?;
+        Ok(entries)
+    }
+
     /// List the entries whose path matches the PostgreSQL regular expression
     /// `pattern`, in id order, starting after the entry with id `after_id`.
     /// The executor can either be db.pool() or a transaction.

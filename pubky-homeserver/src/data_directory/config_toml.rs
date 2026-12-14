@@ -112,6 +112,17 @@ pub struct DriveToml {
     /// when a reverse proxy handles CORS, so browsers don't receive the
     /// headers twice.
     pub cors_headers: bool,
+    /// Limits of the batch read, `QUERY /storage`.
+    pub batch_read: BatchReadToml,
+}
+
+/// Limits of one batch read. An item over a limit is reported, not served.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct BatchReadToml {
+    /// How many files one request looks up.
+    pub max_items: usize,
+    /// The largest file a batch returns, in bytes.
+    pub max_item_bytes: u64,
 }
 
 fn deserialize_path_limits<'de, D>(deserializer: D) -> Result<Vec<PathLimit>, D::Error>
@@ -629,6 +640,13 @@ mod tests {
             .rate_limits
             .iter()
             .all(|limit| limit.key == LimitKeyType::Ip));
+        assert_eq!(
+            c.drive.batch_read,
+            BatchReadToml {
+                max_items: 100,
+                max_item_bytes: 4096,
+            }
+        );
         assert_eq!(c.default_quotas, DefaultQuotasToml::default());
         assert_eq!(c.storage.default_quota_mb, None);
         assert_eq!(c.storage.backend, StorageConfigToml::FileSystem);
@@ -827,6 +845,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
                 rate_limit("GET", "/account", "60r/m"),
                 rate_limit("PROPFIND", "/pub/**", "120r/m"),
+                rate_limit("QUERY", "/storage", "2r/s"),
                 rate_limit("POST", "/signup", "10r/m"),
                 rate_limit("POST", "/auth/grant/signup", "10r/m"),
                 rate_limit("POST", "/session", "20r/m"),

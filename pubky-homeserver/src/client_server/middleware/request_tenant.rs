@@ -61,12 +61,10 @@ impl RequestTenant {
         Ok(extract_legacy_pubky(req).map(Self::legacy))
     }
 
-    /// Returns `Ok(None)` when the URL is not in the `/storage` namespace.
+    /// Returns `Ok(None)` when the URL names no storage owner: it is outside
+    /// the `/storage` namespace, or is `/storage` itself, the batch read
+    /// across owners.
     fn from_storage_route(raw_path: &str) -> Result<Option<Self>, String> {
-        if raw_path == "/storage" || raw_path == "/storage/" {
-            return Err("Missing storage owner or path".to_string());
-        }
-
         let Some(remainder) = raw_path.strip_prefix(STORAGE_ROUTE_PREFIX) else {
             return Ok(None);
         };
@@ -307,6 +305,14 @@ mod tests {
         ] {
             assert!(RequestTenant::from_dav_route(path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn storage_root_names_no_owner() {
+        assert!(RequestTenant::from_storage_route("/storage")
+            .unwrap()
+            .is_none());
+        assert!(RequestTenant::from_storage_route("/storage/").is_err());
     }
 
     #[test]
