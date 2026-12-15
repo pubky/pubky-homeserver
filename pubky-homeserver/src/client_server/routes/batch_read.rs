@@ -30,6 +30,8 @@ use crate::{
     shared::{content_hash_base64, webdav::EntryPath, HttpError, HttpResult},
 };
 
+/// Compared by name: `http` has the method as a constant only from 1.5 on.
+const QUERY: &str = "QUERY";
 const URI_SCHEME: &str = "pubky://";
 const PUBLIC_KEY_Z32_LENGTH: usize = 52;
 /// The longest line a valid file URI takes, with a line break of either kind.
@@ -103,12 +105,8 @@ pub async fn dispatch(
     method: Method,
     body: Body,
 ) -> HttpResult<Response> {
-    if method != Method::QUERY {
-        return Ok((
-            StatusCode::METHOD_NOT_ALLOWED,
-            [(header::ALLOW, Method::QUERY.as_str())],
-        )
-            .into_response());
+    if method.as_str() != QUERY {
+        return Ok((StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, QUERY)]).into_response());
     }
     let limits = &state.context.config_toml.drive.batch_read;
     let body = read_request_body(body, limits.max_items).await?;
@@ -533,6 +531,19 @@ mod tests {
 
         assert_eq!(response["items"][0]["body"], STANDARD.encode(b"four"));
         assert_eq!(response["items"][1]["status"], "too_large");
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn an_empty_file_is_served() {
+        let env = Environment::new(|_| {}).await;
+        env.put("/pub/empty.txt", b"").await;
+
+        let response = env.batch_read(&[env.uri("/pub/empty.txt")]).await;
+
+        assert_eq!(response["items"][0]["status"], "ok");
+        assert_eq!(response["items"][0]["size"], 0);
+        assert_eq!(response["items"][0]["body"], "");
     }
 
     /// A path is looked up for the user it is asked for only.
