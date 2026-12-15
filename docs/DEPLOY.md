@@ -39,8 +39,10 @@ Each listener has its own client identity setting:
 `drive.pubky_client_identity` for Pubky TLS. Both default to `direct`.
 The modes determine which client IP is used for IP-based rate limits:
 
-- `direct` uses the TCP peer address. Behind a proxy, visitors share that
-  proxy's IP-based limits.
+- `direct` uses the TCP peer address. Behind a proxy, all visitors count as
+  one client and share every IP-based limit, including the built-in limit on
+  all requests. The homeserver logs a warning the first time it rate limits a
+  client on the same machine (a loopback address) in this mode.
 - `proxy_protocol` requires a PROXY v1/v2 preface from a trusted proxy.
   The Caddy guides above use the
   [`reverse_proxy` transport option][caddy-proxy] to send it. For Pubky TLS,

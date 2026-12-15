@@ -3,9 +3,22 @@ use std::{fmt::Display, str::FromStr};
 use axum::http::Method;
 use serde::{Deserialize, Serialize};
 
-/// A wrapper around http::Method to implement serde traits
+/// A wrapper around http::Method to implement serde traits.
+///
+/// The method `*` stands for every method: see [`HttpMethod::is_match`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HttpMethod(pub Method);
+
+/// The method a rule names to cover every HTTP method.
+const ANY_METHOD: &str = "*";
+
+impl HttpMethod {
+    /// Whether a request with `method` falls under this method. `*` covers
+    /// every method, including ones the homeserver doesn't route.
+    pub fn is_match(&self, method: &Method) -> bool {
+        self.0 == ANY_METHOD || self.0 == method
+    }
+}
 
 impl From<Method> for HttpMethod {
     fn from(method: Method) -> Self {
@@ -66,5 +79,22 @@ mod tests {
 
         let deserialized: HttpMethod = "GET".parse().unwrap();
         assert_eq!(deserialized, http_method);
+    }
+
+    #[test]
+    fn wildcard_matches_every_method() {
+        let any: HttpMethod = "*".parse().unwrap();
+        assert_eq!(any.to_string(), "*");
+        let lock = Method::from_bytes(b"LOCK").unwrap();
+        for method in [Method::GET, Method::POST, lock] {
+            assert!(any.is_match(&method));
+        }
+    }
+
+    #[test]
+    fn named_method_matches_only_itself() {
+        let get: HttpMethod = "get".parse().unwrap();
+        assert!(get.is_match(&Method::GET));
+        assert!(!get.is_match(&Method::POST));
     }
 }
