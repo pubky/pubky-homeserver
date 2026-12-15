@@ -76,23 +76,26 @@ cors_headers = true
 #   By default, burst is equal the quota rate.
 # `whitelist` is a list of IP addresses or user pubkeys that are exempt from the rate limit.
 #
-# Default: Limit signup token lookups to 10 requests per minute per IP.
-# This mitigates brute-forcing invite codes.
-# [[drive.rate_limits]]
-# path = "/signup_tokens/*"
-# method = "GET"
-# quota = "10r/m"
-# key = "ip"
+# Built-in limits:
 #
-# Default: Limit account reads to 60 requests per minute per IP. Each one
-# costs a database lookup on top of authentication.
+#   method  path              quota  key  purpose
+#   GET     /signup_tokens/*  10r/m  ip   slows brute-forcing of invite codes
+#   GET     /account          60r/m  ip   each read costs a database lookup
+#
+# Your entries are added to the built-in limits. An entry with the same
+# `method` and `path` as a built-in limit replaces it; write the whole rule,
+# because no field is taken from the built-in one. The `path` is compared as
+# text, so "/account*" doesn't replace "/account". A built-in limit can't be
+# removed, only replaced, for example with a higher quota.
+#
+# Replace a built-in limit: allow 120 account reads per minute per IP.
 # [[drive.rate_limits]]
 # path = "/account"
 # method = "GET"
-# quota = "60r/m"
+# quota = "120r/m"
 # key = "ip"
 #
-# Limit login attempts to 20 requests per minute per IP.
+# Add a limit: 20 login attempts per minute per IP.
 [[drive.rate_limits]]
 path = "/session"
 method = "POST"
