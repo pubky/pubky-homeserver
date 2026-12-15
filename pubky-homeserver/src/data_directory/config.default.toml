@@ -55,10 +55,13 @@ key = "ip"
 
 # Every request, whatever its method. A request with a session token or cookie
 # costs a database lookup even when the token is invalid.
+# Deliberately generous for now, so that clients fetching many files from one
+# address (such as Nexus indexing in the browser) are not throttled. Lower it
+# once their request rates are known.
 [[drive.rate_limits]]
 path = "/**"
 method = "*"
-quota = "1200r/m"
+quota = "6000r/m"
 key = "ip"
 
 [default_quotas]

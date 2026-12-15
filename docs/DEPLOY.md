@@ -41,8 +41,9 @@ The modes determine which client IP is used for IP-based rate limits:
 
 - `direct` uses the TCP peer address. Behind a proxy, all visitors count as
   one client and share every IP-based limit, including the built-in limit on
-  all requests. The homeserver logs a warning the first time it rate limits a
-  client on the same machine (a loopback address) in this mode.
+  all requests. The homeserver logs a warning at startup for each listener in
+  this mode, and another the first time it rate limits a client on the same
+  machine (a loopback address).
 - `proxy_protocol` requires a PROXY v1/v2 preface from a trusted proxy.
   The Caddy guides above use the
   [`reverse_proxy` transport option][caddy-proxy] to send it. For Pubky TLS,

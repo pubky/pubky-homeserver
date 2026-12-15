@@ -90,7 +90,7 @@ cors_headers = true
 #   POST    /session               20r/m    ip   sign-in
 #   POST    /auth/grant/session    20r/m    ip   sign-in
 #   POST    /auth/grant/reconnect  20r/m    ip   sign-in
-#   *       /**                    1200r/m  ip   every request, including storage
+#   *       /**                    6000r/m  ip   every request, including storage
 #
 # Your entries are added to the built-in limits. An entry with the same
 # `method` and `path` as a built-in limit replaces it; write the whole rule,
