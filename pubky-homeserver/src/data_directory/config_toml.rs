@@ -764,7 +764,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
             [
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
                 rate_limit("GET", "/account", "60r/m"),
-                rate_limit("PROPFIND", "/pub/**", "30r/m"),
+                rate_limit("PROPFIND", "/pub/**", "120r/m"),
                 rate_limit("POST", "/session", "20r/m"),
             ]
         );
@@ -796,7 +796,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
             merged_rate_limits(raw),
             [
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
-                rate_limit("PROPFIND", "/pub/**", "30r/m"),
+                rate_limit("PROPFIND", "/pub/**", "120r/m"),
                 rate_limit("GET", "/account", "120r/m"),
                 rate_limit("GET", "/account", "5r/s"),
                 rate_limit("DELETE", "/account", "1r/m"),

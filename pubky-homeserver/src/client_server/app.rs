@@ -401,9 +401,13 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
     // `/storage`.
     let dav = dav::router(state).layer(middleware);
     // As above: resolve the target before tracing and rate limiting, and keep
-    // CORS outermost.
+    // CORS outermost, or leave it to the reverse proxy.
     let dav_app = with_trace_layer(dav).layer(axum_middleware::from_fn(RequestTenant::resolve_dav));
-    let dav_app = dav_endpoint::with_cors(dav_app, dav::ACCESS);
+    let dav_app = if cors_headers {
+        dav_endpoint::with_cors(dav_app, dav::ACCESS)
+    } else {
+        dav_app
+    };
 
     Ok(app.merge(dav_app))
 }

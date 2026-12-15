@@ -38,5 +38,23 @@ do one of the following:
      `Pubky-Next-Cursor`, `Pubky-Page-Limit`, `Lock-Token`, and `Timeout`.
      The browser SDK reads these headers.
 
+   If the [WebDAV share](../WEBDAV.md) is on, two more apply to `/dav`:
+
+   - Answer only real preflights, which carry
+     `Access-Control-Request-Method`. Pass every other `OPTIONS` request to
+     the homeserver. File managers send one to detect WebDAV and need the
+     `DAV` header from its answer.
+   - Add `DAV`, `Allow`, `ETag`, `Last-Modified`, `Content-Length`,
+     `Content-Type`, `Content-Range`, `Accept-Ranges`, and `MS-Author-Via`
+     to `Access-Control-Expose-Headers`. Browser WebDAV clients read these
+     headers.
+
 1. Check that responses carry each CORS header once. If a header appears
    twice, the homeserver still runs with `cors_headers = true`.
+
+## WebDAV
+
+The built-in CORS headers on `/dav` differ from the other routes: they allow
+every origin with `Access-Control-Allow-Origin: *` and never allow
+credentials, because the share is anonymous. The `cors_headers` setting
+turns them off together with the others.

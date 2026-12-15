@@ -27,7 +27,7 @@ key = "ip"
 [[drive.rate_limits]]
 path = "/pub/**"
 method = "PROPFIND"
-quota = "30r/m"
+quota = "120r/m"
 key = "ip"
 
 [default_quotas]
