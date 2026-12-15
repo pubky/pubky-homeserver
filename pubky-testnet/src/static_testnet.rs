@@ -19,8 +19,17 @@ use pubky_homeserver::{
 /// The bind address used for all static testnet listeners.
 const BIND_ALL: IpAddr = IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0));
 
-/// Apply the fixed static-testnet port and DHT overrides to a config.
+/// Apply the fixed static-testnet port and DHT overrides to a config, and
+/// drop the homeserver's built-in rate limits.
 fn apply_static_testnet_overrides(config: &mut ConfigToml, bootstrap_nodes: Vec<DomainPort>) {
+    // A testnet's clients share one address, which the built-in limits would
+    // throttle. Limits that the config file adds or changes are kept; one that
+    // restates a built-in limit unchanged is not.
+    let built_in_rate_limits = ConfigToml::default().drive.rate_limits;
+    config
+        .drive
+        .rate_limits
+        .retain(|limit| !built_in_rate_limits.contains(limit));
     config.pkdns.dht_bootstrap_nodes = Some(bootstrap_nodes);
     config.pkdns.dht_relay_nodes = None;
     config.drive.icann_listen_socket =
@@ -516,6 +525,19 @@ mod tests {
         persistent_homeserver_context(&persistent, vec![], Some(env_val))
             .await
             .expect("Should connect to the env var's database, not the config's database_url");
+    }
+
+    #[test]
+    fn static_testnet_keeps_only_the_rate_limits_its_config_sets() {
+        let raw = "[[drive.rate_limits]]\npath = \"/pub/**\"\nmethod = \"PUT\"\nquota = \"30r/m\"\nkey = \"ip\"";
+        let mut config = ConfigToml::from_str_with_defaults(raw).unwrap();
+
+        apply_static_testnet_overrides(&mut config, vec![]);
+
+        let [limit] = config.drive.rate_limits.as_slice() else {
+            panic!("expected one rate limit: {:?}", config.drive.rate_limits);
+        };
+        assert_eq!(limit.path.0, "/pub/**");
     }
 
     #[test]

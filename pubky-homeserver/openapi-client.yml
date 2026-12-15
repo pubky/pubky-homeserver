@@ -130,8 +130,12 @@ info:
 
     ## Rate Limits
 
-    Operators can limit request counts per path and method, keyed by client IP
-    or user. A limited request returns `429` with `Retry-After` in seconds.
+    Every operation except `GET /info` can return `429` with `Retry-After` in
+    seconds, also where its responses don't list it. The homeserver has
+    built-in limits per client IP: tighter ones on account creation, sign-in,
+    signup token lookups and `GET /account`, and one on all requests together.
+    Operators can change these limits and add their own per path and method,
+    keyed by client IP or user.
     IP-based limits apply per IPv4 address or IPv6 `/64` prefix.
     Storage requests match limits by their decoded, normalized storage path, so
     `/%70ub/file`, `/pub//file`, `/pub/./file` and

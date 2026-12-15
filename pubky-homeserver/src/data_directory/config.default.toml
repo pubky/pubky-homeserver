@@ -30,6 +30,44 @@ method = "PROPFIND"
 quota = "120r/m"
 key = "ip"
 
+[[drive.rate_limits]]
+path = "/signup"
+method = "POST"
+quota = "10r/m"
+key = "ip"
+
+[[drive.rate_limits]]
+path = "/auth/grant/signup"
+method = "POST"
+quota = "10r/m"
+key = "ip"
+
+[[drive.rate_limits]]
+path = "/session"
+method = "POST"
+quota = "20r/m"
+key = "ip"
+
+[[drive.rate_limits]]
+path = "/auth/grant/session"
+method = "POST"
+quota = "20r/m"
+key = "ip"
+
+[[drive.rate_limits]]
+path = "/auth/grant/reconnect"
+method = "POST"
+quota = "20r/m"
+key = "ip"
+
+# Every request, whatever its method. A request with a session token or cookie
+# costs a database lookup even when the token is invalid.
+[[drive.rate_limits]]
+path = "/**"
+method = "*"
+quota = "1200r/m"
+key = "ip"
+
 [default_quotas]
 
 [storage]
