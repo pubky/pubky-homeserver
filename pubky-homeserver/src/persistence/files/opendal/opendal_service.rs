@@ -266,11 +266,23 @@ impl OpendalService {
         Ok((length, Box::new(stream)))
     }
 
+    /// The first `length` bytes of the stored blob, in one read of the
+    /// backend. Fails when the blob is shorter.
+    pub async fn read_prefix(&self, path: &EntryPath, length: u64) -> Result<Bytes, FileIoError> {
+        let content = self
+            .operator
+            .read_with(path.as_str())
+            .range(0..length)
+            .await?;
+        Ok(content.to_bytes())
+    }
+
     /// The whole stored blob, or `None` when it is longer than `max_length`.
     ///
     /// One read of the backend, with no `stat` before it: the read stops as
     /// soon as it has passed `max_length`, so a large blob costs little more
-    /// than a small one.
+    /// than a small one. The length being unknown, the filesystem backend
+    /// reads into a buffer of its default size, 2 MiB, whatever the blob's.
     pub async fn read_up_to(
         &self,
         path: &EntryPath,
