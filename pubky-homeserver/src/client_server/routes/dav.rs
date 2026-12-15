@@ -694,6 +694,39 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
+    async fn cors_is_left_to_the_reverse_proxy_when_cors_headers_is_off() {
+        let share = Share::with_config(|c| c.drive.cors_headers = false).await;
+
+        let response = share
+            .server
+            .method(Method::OPTIONS, &share.dav("/pub/"))
+            .add_header(header::ORIGIN, "https://webdav.example")
+            .await;
+        let preflight = share
+            .server
+            .method(Method::OPTIONS, &share.dav("/pub/"))
+            .add_header(header::ORIGIN, "https://webdav.example")
+            .add_header(header::ACCESS_CONTROL_REQUEST_METHOD, "PROPFIND")
+            .await;
+
+        // A proxy that adds its own headers would otherwise double them, and
+        // a browser rejects a response that carries one twice.
+        for response in [response, preflight] {
+            let headers = response.headers();
+            assert!(
+                headers
+                    .keys()
+                    .all(|name| !name.as_str().starts_with("access-control-")),
+                "no CORS header may be sent with cors_headers = false: {headers:?}"
+            );
+            // The preflight is no longer short-circuited, so it reaches
+            // dav-server as the capability probe it also is.
+            response.assert_header("dav", "1");
+        }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
     async fn propfind_depth_is_finite_by_default() {
         // dav-server refuses `Depth: infinity` outright, and serves a request
         // with no `Depth` as a one-level listing, so no single PROPFIND walks
@@ -765,7 +798,7 @@ mod tests {
         let path = share.dav("/pub/");
 
         let mut statuses = Vec::new();
-        for _ in 0..45 {
+        for _ in 0..180 {
             statuses.push(propfind(&share.server, &path).await.status_code());
         }
 

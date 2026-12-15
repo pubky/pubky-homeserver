@@ -98,14 +98,14 @@ cors_headers = true
 # quota = "60r/m"
 # key = "ip"
 #
-# Default: Limit WebDAV folder listings to 30 requests per minute per IP. It
+# Default: Limit WebDAV folder listings to 120 requests per minute per IP. It
 # only matters with `webdav = true`: one PROPFIND lists a whole folder,
 # however large, and anyone can send it. Declaring any rate limit replaces
 # the defaults, so keep this rule if you turn the share on.
 # [[drive.rate_limits]]
 # path = "/pub/**"
 # method = "PROPFIND"
-# quota = "30r/m"
+# quota = "120r/m"
 # key = "ip"
 #
 # Limit login attempts to 20 requests per minute per IP.

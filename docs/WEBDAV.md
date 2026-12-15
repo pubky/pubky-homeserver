@@ -72,6 +72,10 @@ Every response allows any origin and never allows credentials, so a web app can
 read the share with `fetch` but can't send the session cookie. A CORS preflight
 is answered with `204` and allows whichever request headers it asks for.
 
+With `cors_headers = false`, `/dav` sends no CORS headers and doesn't answer
+preflights, like the other routes. See [CORS](deploy/cors.md) for what the
+reverse proxy must then do.
+
 ## Rate limits
 
 Path rate limits match the storage path a request reads, as they do for
@@ -79,13 +83,13 @@ Path rate limits match the storage path a request reads, as they do for
 `/dav/<user-key>/pub/a%20b` request matches `/pub/a b`.
 
 One `PROPFIND` lists a whole folder, however large, so the default
-configuration limits listings to 30 requests per minute per IP:
+configuration limits listings to 120 requests per minute per IP:
 
 ```toml
 [[drive.rate_limits]]
 path = "/pub/**"
 method = "PROPFIND"
-quota = "30r/m"
+quota = "120r/m"
 key = "ip"
 ```
 

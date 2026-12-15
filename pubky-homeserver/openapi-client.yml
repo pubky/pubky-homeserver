@@ -1049,7 +1049,9 @@ paths:
         Without `Access-Control-Request-Method`, this is a WebDAV capability
         probe answered with `DAV: 1` and the methods the path takes in `Allow`.
         It is answered for any path under a valid user, inside `/pub/` or not.
-        With that header, it is a CORS preflight answered with `204`.
+        With that header, it is a CORS preflight answered with `204`, unless
+        `[drive] cors_headers` is off: the homeserver then sends no CORS
+        headers and answers a preflight as a capability probe.
       operationId: optionsDav
       security:
       - {}
