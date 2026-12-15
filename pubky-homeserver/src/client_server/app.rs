@@ -261,6 +261,15 @@ fn configure_client_identity(
         ClientIdentityToml::HttpHeader { header, .. } => with_http_header_identity(router, header)
             .map_err(|source| ClientServerBuildError::ClientIdentityHeader { listener, source })?,
         ClientIdentityToml::Direct {} => {
+            // A proxy on another host or container isn't a loopback client, so
+            // the warning at the first rate-limited request can't catch it.
+            tracing::warn!(
+                listener,
+                "Listener uses the TCP peer address as the client address (`direct`). Behind a \
+                 reverse proxy, all visitors share one per-IP rate limit: set \
+                 `drive.icann_client_identity` or `drive.pubky_client_identity` for this \
+                 listener (see docs/DEPLOY.md, \"Client addresses and rate limits\")."
+            );
             router.layer(Extension(DirectClientIdentity::new(listener)))
         }
         ClientIdentityToml::ProxyProtocol { .. } => router,

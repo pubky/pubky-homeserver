@@ -99,7 +99,7 @@ cors_headers = true
 #   POST      /session               20r/m    ip   sign-in
 #   POST      /auth/grant/session    20r/m    ip   sign-in
 #   POST      /auth/grant/reconnect  20r/m    ip   sign-in
-#   *         /**                    1200r/m  ip   every request, including storage
+#   *         /**                    6000r/m  ip   every request, including storage
 #
 # The PROPFIND limit only matters with `webdav = true`.
 #
