@@ -396,7 +396,37 @@ connection of the inbox's pool. Two things bound that:
 Each replica opens up to 5 PostgreSQL connections for the inbox: the 4 of its
 pool, and one that listens for new pings.
 
-#### Fetches and acknowledgments are limited like other requests
+#### Fetches and acknowledgments are limited per account and per app
+
+All fetches and acknowledgments of a homeserver share one connection of the
+inbox's pool, and a request that waits 5 seconds for it fails. An account
+that sent requests faster than that connection serves them would make every
+other recipient's fetches and acknowledgments fail. So the inbox limits how
+often an account sends them:
+
+| Per | Fetches | Acknowledgments |
+| --- | --- | --- |
+| Grant, that is one app on one device | 150 a minute, 60 at once | 150 a minute, 60 at once |
+| Recipient, across all their grants | 300 a minute, 120 at once | 300 a minute, 120 at once |
+
+A request over a limit gets `429 rate_limited` with `Retry-After`.
+
+- **The limit is keyed by the signed-in session**, so it can't be passed to
+  another user or avoided by changing a header.
+- **A grant gets half its recipient's rate.** One app that sends too often
+  then can't use up what the user's other apps need.
+- **Fetches and acknowledgments have rates of their own**, so an app that
+  fetches too often can still acknowledge.
+- **A request without a session takes nothing from a rate**, and a rejected
+  acknowledgment's body isn't read.
+- **The rates are far above what receive loops need.** A fetch that waits
+  counts once, when it starts, so the 64 fetches a recipient can have waiting
+  start 154 times a minute. Reading all 5,000 pings a recipient can hold
+  takes 50 fetches and 50 acknowledgments.
+
+The rates are fixed, and each replica keeps its own.
+
+#### Fetches and acknowledgments per network are up to the operator
 
 The inbox doesn't limit fetches or acknowledgments per network. Each costs a
 session lookup before its own query, like any other request with a grant
@@ -408,10 +438,18 @@ could with requests to any other route
 These two routes therefore pass the same middleware as the rest of the
 homeserver, and the operator limits them in the same two ways: with the
 reverse proxy, or with `drive.rate_limits` rules for `GET /inbox/pings` and
-`POST /inbox/pings/ack`. A rule is checked before the session lookup. Use
-`key = "ip"`: a rule with `key = "user"` takes the user from the request's
-host or `pubky-host` header, which the SDKs send, and rejects a request
-without one. Sends keep the inbox's own limits, and no rule applies to them.
+`POST /inbox/pings/ack`. A rule is checked before the session lookup. Sends
+keep the inbox's own limits, and no rule applies to them.
+
+Use `key = "ip"` for these rules, not `key = "user"`. A rule with
+`key = "user"` takes the user from the request's host or `pubky-host` header,
+not from the session:
+
+- Whoever sends requests can name any user there, so the rule limits nobody
+  who changes the name.
+- Anyone can send requests under another user's name without a session, and
+  use up that user's allowance.
+- A request without the name is rejected.
 
 ## Design rules
 

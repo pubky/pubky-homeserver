@@ -1646,7 +1646,11 @@ paths:
               schema:
                 "$ref": "#/components/schemas/InboxError"
         '429':
-          description: "`rate_limited`: the grant has 16 waiting fetches and the oldest is younger than 5 seconds, or the account has 64."
+          description: |-
+            `rate_limited`: the grant has 16 waiting fetches and the oldest is
+            younger than 5 seconds, or the account has 64. Or the grant starts
+            more than 150 fetches a minute or 60 at once, or the account more
+            than 300 a minute or 120 at once. Retry after `Retry-After`.
           headers:
             Retry-After:
               "$ref": "#/components/headers/InboxRetryAfter"
@@ -1712,6 +1716,18 @@ paths:
                 "$ref": "#/components/schemas/InboxError"
         '415':
           description: "`unsupported_media_type`: `Content-Type` isn't `application/json`."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/InboxError"
+        '429':
+          description: |-
+            `rate_limited`: the grant sends more than 150 acknowledgments a
+            minute or 60 at once, or the account more than 300 a minute or 120
+            at once. Retry after `Retry-After`.
+          headers:
+            Retry-After:
+              "$ref": "#/components/headers/InboxRetryAfter"
           content:
             application/json:
               schema:

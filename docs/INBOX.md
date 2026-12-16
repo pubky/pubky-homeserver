@@ -308,6 +308,27 @@ empty list, once the oldest has waited 5 seconds. Until then, the new one gets
 account can have 64 waiting fetches across all its apps and devices; beyond
 that, new ones get `429 rate_limited` and never end another app's fetch.
 
+### Limits on how often you fetch and acknowledge
+
+A request over one of these limits gets `429 rate_limited`. Wait for the
+`Retry-After` delay, then send it again:
+
+| Per | Fetches | Acknowledgments |
+| --- | --- | --- |
+| App, that is each grant | 150 a minute, 60 at once | 150 a minute, 60 at once |
+| Account, across all its apps and devices | 300 a minute, 120 at once | 300 a minute, 120 at once |
+
+A fetch that waits counts once, when it starts. A receive loop that waits 25
+seconds starts 2.4 fetches a minute, so receive loops stay far below these
+limits. You can reach them in two ways:
+
+- **You fetch in a loop without `waitSeconds`.** Use `waitSeconds` instead.
+- **Pings arrive faster than the limit allows.** Wait for the `Retry-After`
+  delay. The next fetch returns the pings that arrived meanwhile, up to 100.
+
+These limits are fixed. An operator can add limits per network on top; see
+[Handle errors](#handle-errors).
+
 ## Send pings
 
 Send with your grant session. The SDK finds the recipient's homeserver, signs
@@ -474,7 +495,7 @@ These responses depend on the state of the inbox, the limits, or your session:
 | `429 sender_limit` | You have 100 pending pings to all recipients together. Pings to a recipient who was disabled since count until they expire. |
 | `429 inbox_full` | The inbox holds 1,000 pending pings, or the recipient's inboxes hold 5,000 together. |
 | `429 ip_limit` | Pings sent from your network have reached their limit; see [Switch networks](#switch-networks). |
-| `429 rate_limited` | You send more than 30 pings a minute or 10 at once, the homeserver is busy with other sends to this recipient, or your app or account has too many waiting fetches. |
+| `429 rate_limited` | You send more than 30 pings a minute or 10 at once, the homeserver is busy with other sends to this recipient, your app or account has too many waiting fetches, or it fetches or acknowledges too often; see [Limits on how often you fetch and acknowledge](#limits-on-how-often-you-fetch-and-acknowledge). |
 | `429 ip_rate_limited` | Your network sends too often, counting rejected sends too; see [Switch networks](#switch-networks). |
 | `503 service_capacity_exceeded` | The homeserver holds its maximum number of pings. |
 | `503 storage_unavailable` | The homeserver's database is busy or unavailable. Wait for the `Retry-After` delay, then retry. Wait longer each time it fails again. |

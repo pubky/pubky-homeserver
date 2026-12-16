@@ -58,6 +58,36 @@ impl Inbox {
             .admit(origin, std::time::Instant::now())
     }
 
+    /// Admits a fetch of `recipient` through `grant` by taking it from their
+    /// fetch rates; see [`request_rate`](super::request_rate). Call it before
+    /// anything else of the request is read.
+    ///
+    /// # Errors
+    /// Reports when the next fetch is allowed if either has none left.
+    pub(super) fn admit_fetch(
+        &self,
+        recipient: &PublicKey,
+        grant: &GrantId,
+    ) -> Result<(), RateLimited> {
+        self.fetch_rate_limit
+            .try_take(recipient, grant, std::time::Instant::now())
+    }
+
+    /// Admits an acknowledgment of `recipient` through `grant`, like
+    /// [`Self::admit_fetch`], from the acknowledgment rates.
+    ///
+    /// # Errors
+    /// Reports when the next acknowledgment is allowed if either has none
+    /// left.
+    pub(super) fn admit_acknowledgment(
+        &self,
+        recipient: &PublicKey,
+        grant: &GrantId,
+    ) -> Result<(), RateLimited> {
+        self.acknowledgment_rate_limit
+            .try_take(recipient, grant, std::time::Instant::now())
+    }
+
     /// Creates the ping that `credentials` sign, or replaces the sender's
     /// pending ping in the same inbox, and notifies the recipient's waiting
     /// fetches.

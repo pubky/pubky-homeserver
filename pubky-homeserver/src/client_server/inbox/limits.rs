@@ -114,6 +114,18 @@ pub(crate) const SENDS_PER_SENDER_PER_MINUTE: u32 = 30;
 /// Sends one sender can make at once.
 pub(crate) const SEND_BURST_PER_SENDER: u32 = 10;
 
+/// Fetches one recipient can start per minute, on average, across all their
+/// apps and devices, and as many acknowledgments. One grant gets half; see
+/// [`request_rate`](super::request_rate) for what the numbers rest on.
+pub(crate) const REQUESTS_PER_RECIPIENT_PER_MINUTE: u32 = 300;
+
+/// Fetches one recipient can start at once, and as many acknowledgments.
+pub(crate) const REQUEST_BURST_PER_RECIPIENT: u32 = 120;
+
+/// Recipients whose request rate is tracked at once, and as many grants.
+/// Both are local users with a valid session, so they can't be made up.
+pub(crate) const MAX_TRACKED_REQUESTERS: usize = 1_000_000;
+
 /// Senders whose send rate is tracked at once, about 100 bytes each. Beyond
 /// it, senders that aren't tracked yet must wait until tracked ones have
 /// sent nothing for a while.

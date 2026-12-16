@@ -7,11 +7,11 @@ use futures_util::future::join_all;
 use pubky_common::{capabilities::Capability, crypto::Keypair};
 use serde_json::{json, Value};
 
-use super::support::{inbox_path, ping, TestApp, TestRecipient, TestSender};
+use super::support::{inbox_path, ping, TestApp, TestRecipient, TestResponse, TestSender};
 use crate::client_server::inbox::{
     limits::{
-        MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT, STATEMENT_TIMEOUT,
-        STORAGE_RETRY_AFTER_SECONDS,
+        MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT,
+        REQUEST_BURST_PER_RECIPIENT, STATEMENT_TIMEOUT, STORAGE_RETRY_AFTER_SECONDS,
     },
     Inbox,
 };
@@ -255,6 +255,62 @@ async fn the_operators_rate_limits_cover_fetches_and_acknowledgments_but_not_sen
     assert_eq!(acknowledgment.status, StatusCode::NO_CONTENT);
     let second_acknowledgment = app.acknowledge(&recipient.grant_token, &pings).await;
     assert_eq!(second_acknowledgment.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// How many of `responses` were rejected with `429 rate_limited` and a
+/// `Retry-After` delay.
+fn count_rate_limited(responses: &[TestResponse]) -> usize {
+    responses
+        .iter()
+        .filter(|response| {
+            response.status == StatusCode::TOO_MANY_REQUESTS
+                && response.error_code() == "rate_limited"
+                && response.retry_after() >= 1
+        })
+        .count()
+}
+
+/// More requests than one grant may start at once: half its recipient's
+/// burst, and 20 more.
+const MORE_REQUESTS_THAN_ONE_GRANT_MAY_START: u32 = REQUEST_BURST_PER_RECIPIENT / 2 + 20;
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn an_app_that_fetches_too_often_is_limited_and_the_users_other_apps_are_not() {
+    let app = TestApp::new().await;
+    let recipient = app.sign_up_recipient().await;
+    let other_app = app.grant_session(&recipient.root).await;
+
+    let mut fetches = Vec::new();
+    for _ in 0..MORE_REQUESTS_THAN_ONE_GRANT_MAY_START {
+        fetches.push(app.fetch(&recipient.grant_token, "").await);
+    }
+
+    // The rate refills while the fetches run, which can let one more through.
+    assert!(count_rate_limited(&fetches) >= 15);
+    let from_the_other_app = app.fetch(&other_app, "").await;
+    assert_eq!(from_the_other_app.status, StatusCode::OK);
+    // Acknowledgments have a rate of their own.
+    let acknowledgment = app.acknowledge(&recipient.grant_token, &[]).await;
+    assert_ne!(acknowledgment.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn an_app_that_acknowledges_too_often_is_limited_and_can_still_fetch() {
+    let app = TestApp::new().await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
+    let pending = app.pending(&recipient).await;
+
+    let mut acknowledgments = Vec::new();
+    for _ in 0..MORE_REQUESTS_THAN_ONE_GRANT_MAY_START {
+        acknowledgments.push(app.acknowledge(&recipient.grant_token, &pending).await);
+    }
+
+    assert!(count_rate_limited(&acknowledgments) >= 15);
+    let fetch = app.fetch(&recipient.grant_token, "").await;
+    assert_eq!(fetch.status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1249,9 +1305,13 @@ async fn fetches_stalled_by_the_database_leave_connections_for_other_requests() 
 #[pubky_test_utils::test]
 async fn cancelled_fetches_stalled_by_the_database_leave_the_homeservers_connections_free() {
     let app = TestApp::new().await;
-    let recipient = app.sign_up_recipient().await;
     let pool = app.context.sql_db.pool();
     let pool_size = pool.options().get_max_connections() as usize;
+    // One recipient a round, so that none fetches more often than one may.
+    let mut recipients = Vec::new();
+    for _ in 0..pool_size {
+        recipients.push(app.sign_up_recipient().await);
+    }
     // A lock on the pings table stalls the query of every fetch.
     let mut table_lock = pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE inbox_pings IN ACCESS EXCLUSIVE MODE")
@@ -1262,7 +1322,7 @@ async fn cancelled_fetches_stalled_by_the_database_leave_the_homeservers_connect
     // Clients give up and retry. A cancelled fetch frees its query slot at
     // once, but its connection stays busy until its statement ends, so every
     // round takes more connections.
-    for _ in 0..pool_size {
+    for recipient in &recipients {
         let fetches = join_all((0..pool_size).map(|_| app.fetch(&recipient.grant_token, "")));
         let cancelled = tokio::time::timeout(Duration::from_millis(200), fetches).await;
         assert!(cancelled.is_err(), "the fetches are stalled");

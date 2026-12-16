@@ -206,7 +206,7 @@ impl ApiError {
 
     /// Too many requests from one client. `Retry-After` says when the next
     /// one is allowed, rounded up to whole seconds.
-    fn rate_limited(retry_after: Duration) -> Self {
+    pub(super) fn rate_limited(retry_after: Duration) -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",

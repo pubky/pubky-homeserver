@@ -324,7 +324,8 @@ impl Inbox {
     ///   `inbox` doesn't end in `/`.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
     ///   `403 path_not_permitted` for an `inbox` the session can't read, or
-    ///   `429 rate_limited` when this app has too many waiting fetches.
+    ///   `429 rate_limited` when this app has too many waiting fetches or
+    ///   fetches too often.
     /// - [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh)
     ///   with status 401 for a signed-out session.
     /// - Transport errors, and [`RequestError::Oversized`] or
@@ -371,7 +372,8 @@ impl Inbox {
     /// # Errors
     /// - [`RequestError::Validation`] if a ping's `inbox` isn't a directory
     ///   path. No request is sent then.
-    /// - [`RequestError::Server`] for the homeserver's rejections.
+    /// - [`RequestError::Server`] for the homeserver's rejections, for example
+    ///   `429 rate_limited` when this app acknowledges too often.
     /// - [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh)
     ///   with status 401 for a signed-out session.
     /// - Transport errors.

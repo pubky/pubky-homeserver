@@ -129,19 +129,56 @@ async fn method_not_allowed() -> ApiError {
 
 /// The recipient's grant session, or `401 unauthenticated` without one.
 /// Cookie sessions are deprecated and never had inbox access.
-///
-/// Handlers list it before the query and the body, so axum runs it first: a
-/// request without a session is rejected before anything else in it is read.
-struct RecipientSession(GrantSession);
+fn recipient_session(parts: &Parts) -> Result<GrantSession, ApiError> {
+    match parts.extensions.get::<AuthSession>() {
+        Some(AuthSession::Grant(session)) => Ok(session.clone()),
+        Some(AuthSession::Cookie(_)) | None => Err(ApiError::unauthenticated()),
+    }
+}
 
-impl<S: Send + Sync> FromRequestParts<S> for RecipientSession {
+/// The grant session of a recipient who fetches. The fetch is taken from the
+/// rates of the recipient and of the grant, and rejected with
+/// `429 rate_limited` if either has none left.
+///
+/// The handler lists it before the query, so axum runs it first: a request
+/// without a session is rejected with `401 unauthenticated` before anything
+/// else in it is read, and takes nothing from a rate.
+struct FetchingSession(GrantSession);
+
+impl FromRequestParts<InboxRoutes> for FetchingSession {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        match parts.extensions.get::<AuthSession>() {
-            Some(AuthSession::Grant(session)) => Ok(Self(session.clone())),
-            Some(AuthSession::Cookie(_)) | None => Err(ApiError::unauthenticated()),
-        }
+    async fn from_request_parts(
+        parts: &mut Parts,
+        routes: &InboxRoutes,
+    ) -> Result<Self, Self::Rejection> {
+        let session = recipient_session(parts)?;
+        routes
+            .inbox
+            .admit_fetch(&session.user_key, &session.grant_id)
+            .map_err(|limited| ApiError::rate_limited(limited.retry_after))?;
+        Ok(Self(session))
+    }
+}
+
+/// The grant session of a recipient who acknowledges, like
+/// [`FetchingSession`] with the acknowledgment rates. The handler lists it
+/// before the body, so a rejected acknowledgment's body is never read.
+struct AcknowledgingSession(GrantSession);
+
+impl FromRequestParts<InboxRoutes> for AcknowledgingSession {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        routes: &InboxRoutes,
+    ) -> Result<Self, Self::Rejection> {
+        let session = recipient_session(parts)?;
+        routes
+            .inbox
+            .admit_acknowledgment(&session.user_key, &session.grant_id)
+            .map_err(|limited| ApiError::rate_limited(limited.retry_after))?;
+        Ok(Self(session))
     }
 }
 
@@ -266,7 +303,7 @@ fn pending_ping_response(ping: PendingPing) -> wire::PendingPing {
 /// receive order. `after` lets it read past them.
 async fn fetch_pings(
     State(routes): State<InboxRoutes>,
-    RecipientSession(session): RecipientSession,
+    FetchingSession(session): FetchingSession,
     ApiQuery(parameters): ApiQuery<FetchParameters>,
 ) -> Result<Json<wire::PendingPings>, ApiError> {
     let (query, wait) = parameters.into_query_and_wait()?;
@@ -314,7 +351,7 @@ async fn fetch_pings(
 /// removes data.
 async fn acknowledge_pings(
     State(routes): State<InboxRoutes>,
-    RecipientSession(session): RecipientSession,
+    AcknowledgingSession(session): AcknowledgingSession,
     ApiJson(request): ApiJson<wire::AcknowledgeRequest<Value>>,
 ) -> Result<StatusCode, ApiError> {
     if !(1..=ACK_BATCH_MAX_ENTRIES).contains(&request.pings.len()) {

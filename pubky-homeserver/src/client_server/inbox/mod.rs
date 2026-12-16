@@ -121,6 +121,7 @@ mod ping_proof;
 mod query_slots;
 mod rate_limit;
 mod repository;
+mod request_rate;
 mod send_queue;
 mod send_rate;
 mod service;
@@ -151,6 +152,7 @@ use self::{
     metrics::InboxMetrics,
     notifier::PingNotifier,
     query_slots::QuerySlots,
+    request_rate::RequestRateLimit,
     send_queue::SendQueues,
     send_rate::SendRateLimit,
     short_memory::ShortMemory,
@@ -174,6 +176,9 @@ pub(crate) struct Inbox {
     long_polls: LongPolls,
     capacity: PingCapacity,
     send_rate_limit: SendRateLimit,
+    /// How often recipients can fetch, and how often they can acknowledge.
+    fetch_rate_limit: RequestRateLimit,
+    acknowledgment_rate_limit: RequestRateLimit,
     send_queues: SendQueues,
     /// Bounds the connections that fetches and acknowledgments use.
     query_slots: QuerySlots,
@@ -190,8 +195,8 @@ impl Inbox {
     /// Opens the inbox's own connection pool to the database of
     /// `homeserver_db`, and starts the inbox's background tasks: the ping
     /// notifier, which holds one more dedicated connection, the count of the
-    /// pending pings, the pruning of the send rates, and the cleanup of
-    /// expired pings. The proofs senders sign must name `keypair`'s public
+    /// pending pings, the pruning of the send and request rates, and the
+    /// cleanup of expired pings. The proofs senders sign must name `keypair`'s public
     /// key, and the client IP hashes are keyed with a secret derived from it.
     ///
     /// `config` must be valid; see [`InboxToml::validate`].
@@ -228,6 +233,8 @@ impl Inbox {
             long_polls: LongPolls::new(inbox_metrics.clone()),
             capacity,
             send_rate_limit: SendRateLimit::start(config, stop.clone()),
+            fetch_rate_limit: RequestRateLimit::start(stop.clone()),
+            acknowledgment_rate_limit: RequestRateLimit::start(stop.clone()),
             send_queues: SendQueues::new(POOL_CONNECTIONS, SEND_TURN_TIMEOUT),
             query_slots: QuerySlots::new(POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT),
             ip_hash_pepper: IpHashPepper::derive_from(keypair),
