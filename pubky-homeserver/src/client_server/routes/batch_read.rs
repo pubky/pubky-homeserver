@@ -668,10 +668,10 @@ mod tests {
             Keypair::random().public_key().z32()
         );
 
-        // More requests than the burst of 10 and the refill of a slow run
+        // More requests than the burst of 20 and the refill of a slow run
         // allow together, so one is limited however long they take.
         let mut statuses = Vec::new();
-        for _ in 0..30 {
+        for _ in 0..100 {
             let response = client
                 .request(Method::QUERY, format!("{base}/storage"))
                 .send()

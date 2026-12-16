@@ -33,9 +33,9 @@ key = "ip"
 [[drive.rate_limits]]
 path = "/storage"
 method = "QUERY"
-quota = "2r/s"
+quota = "10r/s"
 key = "ip"
-burst = 10
+burst = 20
 
 [[drive.rate_limits]]
 path = "/signup"

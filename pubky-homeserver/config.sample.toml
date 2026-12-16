@@ -94,7 +94,7 @@ cors_headers = true
 #   GET       /signup_tokens/*       10r/m    -      ip   slows brute-forcing of invite codes
 #   GET       /account               60r/m    -      ip   each read costs a database lookup
 #   PROPFIND  /pub/**                120r/m   -      ip   one WebDAV listing reads a whole folder
-#   QUERY     /storage               2r/s     10     ip   one batch does the work of many file reads
+#   QUERY     /storage               10r/s    20     ip   one batch does the work of many file reads
 #   POST      /signup                10r/m    -      ip   account creation
 #   POST      /auth/grant/signup     10r/m    -      ip   account creation
 #   POST      /session               20r/m    -      ip   sign-in
