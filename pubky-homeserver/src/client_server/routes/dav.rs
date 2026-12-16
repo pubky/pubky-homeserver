@@ -61,13 +61,17 @@ pub(crate) fn router(state: AppState) -> Router {
     dav_endpoint::router(dav_handler).with_state(state)
 }
 
-/// Whether one of `limits` applies to a listing of a public folder: a
-/// `PROPFIND` rule whose path covers the folder a client mounts. A rule for
-/// some other path does not count.
+/// Whether `limits` apply to listings of public folders: `PROPFIND` rules
+/// whose paths cover the folder a client mounts and the folders beneath it. A
+/// rule for some other path, or for the top folder alone, does not count.
 pub(crate) fn limits_listings(limits: &[PathLimit]) -> bool {
-    limits
+    [PUBLIC_ROOT, "/pub/folder/", "/pub/folder/nested/"]
         .iter()
-        .any(|limit| limit.method.0.as_str() == "PROPFIND" && limit.path.is_match(PUBLIC_ROOT))
+        .all(|folder| {
+            limits
+                .iter()
+                .any(|limit| limit.method.0.as_str() == "PROPFIND" && limit.path.is_match(folder))
+        })
 }
 
 async fn dav_handler(
@@ -255,6 +259,9 @@ mod tests {
         // Neither another verb nor another path limits a listing of `/pub/`.
         assert!(!limits_listings(&[rule("/pub/**", "GET")]));
         assert!(!limits_listings(&[rule("/session", "PROPFIND")]));
+        // Nor does a rule that leaves the folders beneath it unlimited.
+        assert!(!limits_listings(&[rule("/pub/", "PROPFIND")]));
+        assert!(!limits_listings(&[rule("/pub/*", "PROPFIND")]));
         assert!(!limits_listings(&[]));
     }
 

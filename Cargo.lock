@@ -4121,6 +4121,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "hostname-validator",
+ "http-body-util",
  "httpdate",
  "infer",
  "ipnet",

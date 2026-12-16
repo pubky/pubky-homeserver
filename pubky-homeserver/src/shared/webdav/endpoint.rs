@@ -15,8 +15,9 @@
 //! a list of known attacks: a request body must fit a [`BodyBudget`], and a
 //! read-only share drops the headers a read has no use for.
 //!
-//! A server assembles its endpoint from three pieces: [`router`] for the
-//! routes, its own middleware around them, and [`with_cors`] outermost.
+//! A server assembles its endpoint from [`router`] for the routes and its own
+//! middleware around them. The client server adds [`with_cors`] outermost. The
+//! admin server has no CORS: it refuses any request with an `Origin`.
 //!
 //! | | admin | client |
 //! |---|---|---|
@@ -27,14 +28,17 @@
 //! The client endpoint is off unless `[drive] webdav` is set. The admin
 //! one has no switch of its own: it comes and goes with the whole admin server.
 //!
-//! # Why `dav-server` with the stock `OpendalFs`
+//! # Why `dav-server` with `OpendalFs`
 //!
 //! Storage policy lives in the OpenDAL layer stack, so the stock adapter
-//! inherits it and the admin operator is covered by the same code. Whether
+//! inherits it and the admin operator is covered by the same code. Only file
+//! reads are replaced, see [`DavFs`](super::dav_fs::DavFs). Whether
 //! writes stay on `dav-server` at all is open; see
 //! <https://github.com/pubky/pubky-homeserver/issues/656>.
+use std::{error::Error, time::Duration};
+
 use axum::{
-    body::{self, Body},
+    body::{self, Body, Bytes},
     extract::{Request, State},
     handler::Handler,
     http::{header, uri::InvalidUri, HeaderMap, HeaderValue, Method, StatusCode, Uri},
@@ -44,11 +48,13 @@ use axum::{
     Router,
 };
 use dav_server::{fakels::FakeLs, DavHandler, DavMethodSet};
-use dav_server_opendalfs::OpendalFs;
+use http_body_util::LengthLimitError;
 use opendal::Operator;
 use pubky_common::url_encode_path;
 use tower_http::catch_panic::CatchPanicLayer;
 use xml::reader::{EventReader, ParserConfig, XmlEvent};
+
+use super::dav_fs::DavFs;
 
 /// URL prefix stripped before a path is resolved against storage.
 const DAV_PREFIX: &str = "/dav";
@@ -77,6 +83,9 @@ const READ_ONLY_COLLECTION_ALLOW: &str = "OPTIONS, PROPFIND";
 /// `PROPFIND` honours `Depth: infinity` instead of refusing it, so it is
 /// removed from every request.
 const LITMUS_HEADER: &str = "x-litmus";
+
+/// How much of a tree a `PROPFIND` lists.
+const DEPTH_HEADER: &str = "depth";
 
 /// The WebDAV `If` header: lock tokens and ETags a write is conditional on.
 /// dav-server stats storage once per ETag it names, with no limit on their
@@ -121,6 +130,11 @@ const READ_WRITE_BODY_BUDGET: BodyBudget = BodyBudget {
     elements: 512,
     namespaces: 32,
 };
+
+/// How long a client may take to send a request body, uploads aside. Past it
+/// the answer is `408`. The largest is 64 KiB, so only a stalled client or one
+/// holding the request open on purpose takes this long.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a browser may cache a preflight result.
 const PREFLIGHT_MAX_AGE: &str = "600";
@@ -257,7 +271,7 @@ impl DavEndpoint {
     /// wants to confine the share does so by scoping the operator.
     pub(crate) fn new(operator: Operator, access: DavAccess) -> Self {
         let builder = DavHandler::builder()
-            .filesystem(OpendalFs::new(operator))
+            .filesystem(DavFs::new(operator))
             .strip_prefix(DAV_PREFIX)
             // Refuses anything else with 405, and keeps a bare OPTIONS from
             // offering MKCOL, PUT and LOCK on an unmapped path.
@@ -324,9 +338,10 @@ impl DavEndpoint {
 /// or on namespaces, and with `DOCTYPE` entity definitions honoured. A small
 /// hostile body can overflow the stack, which aborts the whole process, or
 /// take gigabytes of memory. Only the verbs in [`parses_xml_body`] reach that
-/// parser, so only their body is read here: it must carry no `DOCTYPE` and fit
-/// the share's [`BodyBudget`], or it is `400`, or `413` when it is too large.
-/// No WebDAV client sends one that does not.
+/// parser, so only their body is checked here: it must carry no `DOCTYPE` and
+/// fit the share's [`BodyBudget`], or it is `400`. No WebDAV client sends one
+/// that does not. dav-server reads the body of every other verb but an upload
+/// too, so all of those are read here, within [`read_body`]'s limits.
 async fn screen(mut req: Request<Body>, access: DavAccess) -> Result<Request<Body>, StatusCode> {
     let headers = req.headers_mut();
     headers.remove(LITMUS_HEADER);
@@ -340,6 +355,15 @@ async fn screen(mut req: Request<Body>, access: DavAccess) -> Result<Request<Bod
         }
     }
 
+    // dav-server lists a folder's children for a `PROPFIND` with no `Depth`,
+    // but leaves out the resource asked for, so a file gets an empty answer.
+    // Only `PROPFIND`: without the header, `COPY` and `DELETE` act on a whole
+    // tree.
+    if req.method().as_str() == "PROPFIND" && !req.headers().contains_key(DEPTH_HEADER) {
+        req.headers_mut()
+            .insert(DEPTH_HEADER, HeaderValue::from_static("1"));
+    }
+
     // A conditional header can ride on any verb, including a read, so this is
     // checked before the verb gate below.
     if names_an_unparseable_etag(req.headers()) {
@@ -348,23 +372,35 @@ async fn screen(mut req: Request<Body>, access: DavAccess) -> Result<Request<Bod
 
     // dav-server refuses a verb the share does not take before it reads a
     // body, and its `405` is what tells a file manager the share is
-    // read-only. Only an XML verb's body is read and screened here; see
-    // `parses_xml_body`.
-    if !access.allows(req.method()) || !parses_xml_body(req.method()) {
+    // read-only. An upload is streamed to storage.
+    let is_upload = matches!(*req.method(), Method::PUT | Method::PATCH);
+    if !access.allows(req.method()) || is_upload {
         return Ok(req);
     }
 
     let budget = access.body_budget();
     let (parts, body) = req.into_parts();
-    let body = body::to_bytes(body, budget.bytes)
-        .await
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let body = read_body(body, budget.bytes).await?;
     // The `DOCTYPE` check reads the raw bytes, before the parser, because the
     // parser does its damage while it reads: see `declares_a_doctype`.
-    if declares_a_doctype(&body) || !is_within_budget(&body, budget) {
+    if parses_xml_body(&parts.method)
+        && (declares_a_doctype(&body) || !is_within_budget(&body, budget))
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(Request::from_parts(parts, Body::from(body)))
+}
+
+/// Read a whole body of at most `limit` bytes: `413` past that, `408` when it
+/// takes longer than [`BODY_READ_TIMEOUT`], and `400` when it breaks off.
+async fn read_body(body: Body, limit: usize) -> Result<Bytes, StatusCode> {
+    tokio::time::timeout(BODY_READ_TIMEOUT, body::to_bytes(body, limit))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|error| match error.source() {
+            Some(source) if source.is::<LengthLimitError>() => StatusCode::PAYLOAD_TOO_LARGE,
+            _ => StatusCode::BAD_REQUEST,
+        })
 }
 
 /// Whether `Range` asks for more than one byte range.
@@ -416,7 +452,8 @@ fn etag_from_str_would_panic(token: &str) -> bool {
 /// dav-server 0.11 builds an XML tree only for these verbs. A body on any
 /// other verb goes unparsed: a non-empty one is dav-server's own `415`, and
 /// `PUT`/`PATCH` stream to storage. So these are the only verbs whose body is
-/// screened, and `GET`, `HEAD` and `OPTIONS` never reach the parser.
+/// checked against the budget, and `GET`, `HEAD` and `OPTIONS` never reach the
+/// parser.
 ///
 /// dav-server also parses `REPORT`, `MKCALENDAR` and `MKADDRESSBOOK`, but only
 /// under its `caldav`/`carddav` features, which are off here; without them
@@ -557,7 +594,9 @@ fn preflight(access: DavAccess, requested_headers: Option<&HeaderValue>) -> Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persistence::files::test_support::Versioned;
     use axum_test::TestServer;
+    use futures_util::stream;
     use tempfile::TempDir;
 
     #[test]
@@ -595,13 +634,35 @@ mod tests {
         endpoint.handle(req).await
     }
 
-    /// A share over a fresh filesystem operator holding `pub/a.txt`.
-    async fn share(access: DavAccess) -> (TestServer, TempDir) {
+    /// A fresh filesystem operator holding `pub/a.txt`.
+    async fn fs_operator() -> (Operator, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let backend = opendal::services::Fs::default().root(dir.path().to_str().unwrap());
         let operator = Operator::new(backend).unwrap();
         operator.write("pub/a.txt", "hello").await.unwrap();
-        let routes = router(serve).with_state(DavEndpoint::new(operator, access));
+        (operator, dir)
+    }
+
+    /// The endpoint over [`fs_operator`], for a test that needs the request
+    /// or response body itself.
+    async fn endpoint_over_fs(access: DavAccess) -> (DavEndpoint, TempDir) {
+        let (operator, dir) = fs_operator().await;
+        (DavEndpoint::new(operator, access), dir)
+    }
+
+    /// A request for `pub/a.txt`.
+    fn request(method: &str, body: Body) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri("/dav/pub/a.txt")
+            .body(body)
+            .unwrap()
+    }
+
+    /// A share over [`fs_operator`].
+    async fn share(access: DavAccess) -> (TestServer, TempDir) {
+        let (endpoint, dir) = endpoint_over_fs(access).await;
+        let routes = router(serve).with_state(endpoint);
         let app = with_cors(routes, access);
         (TestServer::new(app), dir)
     }
@@ -836,6 +897,57 @@ mod tests {
             .assert_status(StatusCode::NOT_IMPLEMENTED);
     }
 
+    // `DavFs` passes these on to `OpendalFs` one by one, and the trait answers
+    // "not implemented" for any it leaves out.
+
+    #[tokio::test]
+    async fn a_read_write_share_makes_and_removes_folders() {
+        let (server, dir) = share(DavAccess::ReadWrite).await;
+        let folder = dir.path().join("pub/docs");
+
+        server
+            .method(Method::from_bytes(b"MKCOL").unwrap(), "/dav/pub/docs/")
+            .await
+            .assert_status(StatusCode::CREATED);
+        assert!(folder.is_dir());
+
+        server
+            .put("/dav/pub/docs/b.txt")
+            .bytes("hi".into())
+            .await
+            .assert_status(StatusCode::CREATED);
+        server
+            .delete("/dav/pub/docs/")
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert!(!folder.exists());
+        assert_still_serving(&server).await;
+    }
+
+    #[tokio::test]
+    async fn a_read_write_share_copies_and_moves_files() {
+        let (server, _dir) = share(DavAccess::ReadWrite).await;
+
+        server
+            .method(Method::from_bytes(b"COPY").unwrap(), "/dav/pub/a.txt")
+            .add_header("destination", "/dav/pub/copied.txt")
+            .await
+            .assert_status(StatusCode::CREATED);
+        server.get("/dav/pub/copied.txt").await.assert_text("hello");
+        assert_still_serving(&server).await;
+
+        server
+            .method(Method::from_bytes(b"MOVE").unwrap(), "/dav/pub/copied.txt")
+            .add_header("destination", "/dav/pub/moved.txt")
+            .await
+            .assert_status(StatusCode::CREATED);
+        server.get("/dav/pub/moved.txt").await.assert_text("hello");
+        server
+            .get("/dav/pub/copied.txt")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+
     // ── Guards around dav-server ────────────────────────────────────────
 
     /// A `PROPFIND` of `pub/a.txt` carrying `body`.
@@ -1032,8 +1144,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_verbs_body_is_left_to_dav_server_unparsed() {
-        // GET is not one of `parses_xml_body`'s verbs, so the screen neither
-        // reads nor parses its body: a DOCTYPE here is never expanded.
+        // GET is not one of `parses_xml_body`'s verbs, so the screen does not
+        // parse its body: a DOCTYPE here is never expanded.
         // dav-server answers a body it will not read with `415`, not the `400`
         // of a parsed-and-refused one, which shows the screen let it through.
         let (server, _dir) = share(DavAccess::ReadOnly).await;
@@ -1045,6 +1157,98 @@ mod tests {
 
         response.assert_status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_still_serving(&server).await;
+    }
+
+    #[tokio::test]
+    async fn a_body_that_breaks_off_is_a_bad_request_and_not_too_large() {
+        let (endpoint, _dir) = endpoint_over_fs(DavAccess::ReadOnly).await;
+        let broken = Body::from_stream(stream::iter([
+            Ok(Bytes::from_static(b"<D:propfind")),
+            Err(std::io::Error::other("connection reset")),
+        ]));
+
+        let response = endpoint.handle(request("PROPFIND", broken)).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_never_ends_times_out_whichever_verb_carries_it() {
+        // dav-server reads a GET's body too, if only to refuse it, so a
+        // stalled one would hold the request open there.
+        let (endpoint, _dir) = endpoint_over_fs(DavAccess::ReadOnly).await;
+
+        for method in ["PROPFIND", "GET", "OPTIONS"] {
+            let stalled = Body::from_stream(stream::pending::<std::io::Result<Bytes>>());
+            let response = endpoint.handle(request(method, stalled)).await;
+            assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_propfind_without_depth_is_answered_as_depth_one() {
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+
+        for (path, entries) in [("/dav/pub/a.txt", 1), ("/dav/pub/", 2)] {
+            let response = server.method(propfind(), path).await;
+            response.assert_status(StatusCode::MULTI_STATUS);
+            let listing = response.text();
+            assert_eq!(
+                listing.matches("<D:response>").count(),
+                entries,
+                "{path}: {listing}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_shrinks_after_it_was_sized_is_not_padded() {
+        // The response promises the old length. dav-server would make up the
+        // difference with zeros; the transfer must fail instead.
+        let (operator, _dir) = fs_operator().await;
+        let endpoint = DavEndpoint::new(operator.clone(), DavAccess::ReadOnly);
+
+        let response = endpoint.handle(request("GET", Body::empty())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        operator.write("pub/a.txt", "hi").await.unwrap();
+
+        assert!(body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_replaced_after_it_was_sized_is_not_served_from_the_new_version() {
+        // On a backend with ETags even a replacement of the same length is
+        // caught, for a whole read and for a range.
+        for range in [None, Some("bytes=1-3")] {
+            let (operator, _dir) = fs_operator().await;
+            let versioned = Versioned::new("7");
+            let endpoint = DavEndpoint::new(operator.layer(versioned.clone()), DavAccess::ReadOnly);
+            let get = || {
+                let mut get = request("GET", Body::empty());
+                if let Some(range) = range {
+                    get.headers_mut()
+                        .insert(header::RANGE, HeaderValue::from_static(range));
+                }
+                get
+            };
+
+            let unchanged = endpoint.handle(get()).await;
+            assert!(body::to_bytes(unchanged.into_body(), usize::MAX)
+                .await
+                .is_ok());
+
+            let response = endpoint.handle(get()).await;
+            assert!(response.status().is_success());
+            versioned.set_generation("8");
+            assert!(
+                body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .is_err(),
+                "{range:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1163,6 +1367,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_unchanged_since_the_last_read_is_not_sent_again() {
+        let (server, _dir) = share(DavAccess::ReadOnly).await;
+        let first = server.get("/dav/pub/a.txt").await;
+
+        let response = server
+            .get("/dav/pub/a.txt")
+            .add_header(
+                header::IF_MODIFIED_SINCE,
+                header_str(&first, "last-modified"),
+            )
+            .await;
+
+        response.assert_status(StatusCode::NOT_MODIFIED);
+        assert!(response.as_bytes().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_read_only_share_serves_several_ranges_as_the_whole_file_once() {
         // dav-server would send the file once per range named.
         let (server, _dir) = share(DavAccess::ReadOnly).await;
@@ -1187,6 +1408,20 @@ mod tests {
             .await;
         response.assert_status(StatusCode::PARTIAL_CONTENT);
         response.assert_text("ell");
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_dav_server_is_a_500_and_the_next_request_is_served() {
+        // The read-write share keeps the `If` header, whose parser panics on
+        // this value.
+        let (server, _dir) = share(DavAccess::ReadWrite).await;
+
+        server
+            .get("/dav/pub/a.txt")
+            .add_header(IF_HEADER, "<")
+            .await
+            .assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        assert_still_serving(&server).await;
     }
 
     #[tokio::test]

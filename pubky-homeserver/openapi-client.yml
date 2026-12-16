@@ -150,7 +150,8 @@ info:
 
     `PROPFIND` lists a folder with `Depth: 0` or `Depth: 1`, and treats a
     missing `Depth` as `1`. `Depth: infinity` returns `501`. A request body
-    over 8 KiB returns `413`. A body returns `400` if it contains a `DOCTYPE`,
+    over 8 KiB returns `413`, and one that takes over 30 seconds to arrive
+    `408`. A `PROPFIND` body returns `400` if it contains a `DOCTYPE`,
     nests elements more than 8 deep, holds more than 128 elements, or has more
     than 16 namespaces in scope on one element. The WebDAV `If` header is
     ignored. Other WebDAV
