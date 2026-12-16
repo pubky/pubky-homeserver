@@ -14,6 +14,9 @@ The share is off by default. Turn it on with `[drive] webdav = true`.
 `/info` doesn't list it, so a client can't discover whether a homeserver
 serves it.
 
+The share is experimental. The cost of listing a large folder isn't bounded
+yet, and of the common WebDAV clients only rclone has been tested.
+
 The admin server has a separate, read-write `/dav` share of every drive behind
 the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
 
