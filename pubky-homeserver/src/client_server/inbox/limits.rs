@@ -84,8 +84,9 @@ pub(crate) const POOL_CONNECTIONS: u32 = 4;
 pub(crate) const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long PostgreSQL lets a statement on the inbox's pool run, lock waits
-/// included, before it cancels it. Inbox statements take milliseconds; the
-/// slowest, counting all pending pings, stays far below this.
+/// included, before it cancels it. Inbox statements take milliseconds. The
+/// one exception is the count of all pending pings, which gets slower as the
+/// table grows: a count that is cancelled here is tried again later.
 ///
 /// A request that is cancelled, for example because its client disconnects,
 /// frees its turn or slot at once, but its connection stays busy until the

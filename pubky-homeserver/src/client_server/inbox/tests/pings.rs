@@ -8,8 +8,9 @@ use pubky_common::{capabilities::Capability, crypto::Keypair};
 use serde_json::{json, Value};
 
 use super::support::{inbox_path, ping, TestApp, TestRecipient, TestSender};
-use crate::client_server::inbox::limits::{
-    MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT, STATEMENT_TIMEOUT,
+use crate::client_server::inbox::{
+    limits::{MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT, STATEMENT_TIMEOUT},
+    Inbox,
 };
 use crate::shared::quota::{GlobPattern, HttpMethod, LimitKeyType, PathLimit};
 
@@ -992,6 +993,35 @@ async fn postgresql_cancels_inbox_statements_that_run_too_long() {
             .unwrap();
 
     assert_eq!(timeout_ms, STATEMENT_TIMEOUT.as_millis().to_string());
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn the_inbox_starts_while_the_pings_table_is_locked() {
+    let (context, db) = crate::client_server::inbox::test_database().await;
+    // Stalls every query on the pings table, as a long count or a migration
+    // on a large table would.
+    let mut table_lock = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE inbox_pings IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *table_lock)
+        .await
+        .unwrap();
+
+    let start = Inbox::start(
+        &db,
+        &context.keypair,
+        &context.config_toml.inbox,
+        &context.metrics,
+    );
+    let started = tokio::time::timeout(Duration::from_secs(5), start).await;
+
+    assert!(
+        started
+            .expect("starting doesn't wait for the table")
+            .is_ok(),
+        "the inbox starts"
+    );
+    table_lock.rollback().await.unwrap();
 }
 
 #[tokio::test]

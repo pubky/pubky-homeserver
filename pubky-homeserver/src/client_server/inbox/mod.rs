@@ -177,15 +177,17 @@ pub(crate) struct Inbox {
 impl Inbox {
     /// Opens the inbox's own connection pool to the database of
     /// `homeserver_db`, and starts the inbox's background tasks: the ping
-    /// notifier, which holds one more dedicated connection, the refresh of
-    /// the pending-ping count, the pruning of the send rates, and the cleanup
-    /// of expired pings. The proofs senders sign must name `keypair`'s public
+    /// notifier, which holds one more dedicated connection, the count of the
+    /// pending pings, the pruning of the send rates, and the cleanup of
+    /// expired pings. The proofs senders sign must name `keypair`'s public
     /// key, and the client IP hashes are keyed with a secret derived from it.
     ///
     /// `config` must be valid; see [`InboxToml::validate`].
     ///
     /// # Errors
-    /// Fails if the notifier can't connect or the pings can't be counted.
+    /// Fails if the notifier can't connect. No query on the pings table can
+    /// fail or delay the start: a large or locked table must not keep the
+    /// homeserver from starting.
     pub(crate) async fn start(
         homeserver_db: &PgPool,
         keypair: &Keypair,
@@ -199,7 +201,7 @@ impl Inbox {
         let inbox_metrics = InboxMetrics::new(metrics);
 
         let notifier = PingNotifier::start(&db, inbox_metrics.clone(), stop.clone()).await?;
-        let capacity = PingCapacity::start(&db, config, stop.clone()).await?;
+        let capacity = PingCapacity::start(&db, config, stop.clone());
         tokio::spawn(cleanup::run_cleanup_worker(
             db.clone(),
             inbox_metrics.clone(),

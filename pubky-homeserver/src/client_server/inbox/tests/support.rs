@@ -65,6 +65,23 @@ impl TestResponse {
     }
 }
 
+/// Waits until the inbox of `context`, if it runs, has counted its pending
+/// pings. The count runs in the background after the start, and a ping sent
+/// while it runs could be counted twice or not at all.
+async fn wait_for_the_first_count(context: &AppContext) {
+    let Some(inbox) = &context.inbox else {
+        return;
+    };
+    let counted = async {
+        while !inbox.capacity.total().has_counted() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), counted)
+        .await
+        .expect("the inbox counts its pending pings soon after it starts");
+}
+
 impl TestApp {
     pub async fn new() -> Self {
         Self::with_inbox_config(|_| {}).await
@@ -84,6 +101,7 @@ impl TestApp {
             configure(config);
         })
         .await;
+        wait_for_the_first_count(&context).await;
         Self::with_context(context)
     }
 

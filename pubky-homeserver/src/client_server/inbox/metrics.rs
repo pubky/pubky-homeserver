@@ -147,8 +147,8 @@ impl InboxMetrics {
 
     /// Reports the estimate of the pending pings and its limit at every
     /// scrape, for as long as the homeserver's metrics exist. Reading them is
-    /// free: the estimate's own refresh keeps it current, so scraping never
-    /// queries the database.
+    /// free: the count in the background keeps the estimate current, so
+    /// scraping never queries the database.
     pub(crate) fn observe_pending_pings(metrics: &Metrics, total: PendingPingTotal) {
         let meter = metrics.meter();
         let limit = total.limit();

@@ -259,9 +259,18 @@ which stops file storage for every user too. With it, only new pings fail.
 Recipients still fetch and acknowledge, senders still replace pending pings,
 and capacity returns by itself as pings expire or are acknowledged.
 
-The ping cap is checked against a count that refreshes every 10 seconds, so it
-can be overshot slightly. Set it far above normal use, sized to the disk you
-provision.
+The ping cap is checked against a count that the homeserver refreshes in the
+background, so it can be overshot slightly. Set it far above normal use, sized
+to the disk you provision.
+
+- **The count never delays the homeserver.** Start-up doesn't wait for it.
+  Until the first count finishes, the cap counts only the pings received since
+  the start, so a homeserver that restarts near its cap can overshoot it for
+  that long.
+- **The count refreshes every 10 seconds while it's fast.** It reads every
+  pending ping, so it slows down as the table grows. A count is followed by a
+  pause 20 times as long as it took, if that is more than 10 seconds: a count
+  of 3 seconds refreshes every minute.
 
 Senders hold no other state on the homeserver. A send is authenticated by the
 proof it carries, so there are no sender sessions to cap, store, or clean up.

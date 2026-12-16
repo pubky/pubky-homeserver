@@ -251,7 +251,8 @@ max_pending_per_origin_ip = 2000
 # network can only grow to a quarter as many.
 max_pending_per_origin_ip_per_inbox = 50
 # Pings on the whole homeserver, about 1 KB each including indexes. Checked
-# against a count refreshed every 10 seconds, so it can be overshot slightly.
+# against a count refreshed in the background, every 10 seconds while the
+# count is fast, so it can be overshot slightly.
 max_pending_total = 10000000
 
 # Sends from one client network per minute, and at once, replacements

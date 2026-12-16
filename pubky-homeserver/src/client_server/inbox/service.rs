@@ -359,6 +359,7 @@ async fn store_ping_in(
     let outcome = if repository::lock_pending_ping_to_replace(transaction, ping).await? {
         SendOutcome::Replaced
     } else {
+        capacity.check_before_counting()?;
         let counts = repository::count_pending_pings(transaction, ping).await?;
         capacity.check_room_for_new_ping(&counts)?;
         SendOutcome::Created

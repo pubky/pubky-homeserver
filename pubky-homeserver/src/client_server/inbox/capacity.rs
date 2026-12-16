@@ -89,18 +89,10 @@ pub(crate) enum CapacityExceeded {
 }
 
 impl PingCapacity {
-    /// Reads the limits from the configuration, counts the pending pings, and
-    /// keeps that count up to date until `shutdown` is cancelled.
-    ///
-    /// # Errors
-    /// Fails if the pending pings can't be counted.
-    pub(crate) async fn start(
-        db: &PgPool,
-        config: &InboxToml,
-        shutdown: CancellationToken,
-    ) -> Result<Self, sqlx::Error> {
-        let total = PendingPingTotal::start(db, config.max_pending_total, shutdown).await?;
-        Ok(Self {
+    /// Reads the limits from the configuration, and keeps counting the
+    /// pending pings in the background until `shutdown` is cancelled.
+    pub(crate) fn start(db: &PgPool, config: &InboxToml, shutdown: CancellationToken) -> Self {
+        Self {
             limits: PendingPingLimits {
                 per_sender: config.max_pending_per_sender,
                 per_origin_network: config.max_pending_per_origin_ip,
@@ -113,8 +105,18 @@ impl PingCapacity {
                 // nearly fill an inbox alone.
                 per_origin_in_inbox: config.max_pending_per_origin_ip_per_inbox,
             },
-            total,
-        })
+            total: PendingPingTotal::start(db, config.max_pending_total, shutdown),
+        }
+    }
+
+    /// Checks what is known without a query: that the homeserver as a whole
+    /// has room for a new ping. Call it before counting the pending pings,
+    /// so a ping that can't fit anyway doesn't pay for the count.
+    pub(crate) fn check_before_counting(&self) -> Result<(), CapacityExceeded> {
+        if self.total.is_at_limit() {
+            return Err(CapacityExceeded::Service);
+        }
+        Ok(())
     }
 
     /// Checks that a new ping fits, given the pending pings it would add to.
@@ -122,15 +124,10 @@ impl PingCapacity {
     /// counts can't change before the ping is created. The counts per origin
     /// across inboxes aren't locked; see
     /// [`count_pending_pings`](super::repository::count_pending_pings).
-    ///
-    /// A full service is reported before the exact limits.
     pub(crate) fn check_room_for_new_ping(
         &self,
         counts: &PendingCounts,
     ) -> Result<(), CapacityExceeded> {
-        if self.total.is_at_limit() {
-            return Err(CapacityExceeded::Service);
-        }
         self.limits.check_room_for_one_more(counts)
     }
 
@@ -140,8 +137,8 @@ impl PingCapacity {
         &self.total
     }
 
-    /// Counts a committed new ping against the service-wide limit until its
-    /// next refresh. Replacements aren't new pings.
+    /// Counts a committed new ping against the service-wide limit until the
+    /// pending pings are counted again. Replacements aren't new pings.
     pub(crate) fn record_new_ping(&self) {
         self.total.record_new_ping();
     }
