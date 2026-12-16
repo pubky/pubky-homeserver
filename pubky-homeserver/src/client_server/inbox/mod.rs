@@ -65,9 +65,11 @@
 //!   tell whether the recipient acknowledged an earlier ping.
 //! - **Subscribe before the first fetch.** A ping committed between the fetch
 //!   and the wait still wakes the request.
-//! - **Notifications are only hints.** A woken fetch reads the database, and a
-//!   recheck every few seconds covers lost notifications. Notifications carry
-//!   the recipient's identity, never payloads or paths.
+//! - **Notifications are only hints.** A woken fetch reads the database.
+//!   Notifications carry the recipient's identity, never payloads or paths.
+//! - **A lost notification only delays a ping.** A waiting fetch reads the
+//!   database once more when its wait ends, and the listener wakes every
+//!   waiting fetch when it is connected again after a failure.
 //! - **No connection is held while waiting.**
 //! - **A session is checked again before pings are returned**, so a session
 //!   signed out or revoked during a wait gets `401` and no pings.

@@ -181,8 +181,9 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
   limit, such as browser tabs, would end each other in a busy loop.
 - At most 64 waiting long polls per recipient across all their apps and
   devices. Beyond that, a new poll is rejected; it never ends another app's
-  poll. Each waiting poll checks the database every 5 seconds, and again when
-  a ping to the recipient is created or replaced.
+  poll. Each waiting poll checks the database when it starts, when a ping to
+  the recipient is created or replaced, and when its wait ends. It doesn't
+  check in between, so an idle poll costs two queries however long it waits.
 
 ### Inboxes keep apps apart
 
@@ -284,7 +285,10 @@ proof it carries, so there are no sender sessions to cap, store, or clean up.
 - A fetch returns at most 100 pings, and an acknowledgment takes at most 100
   entries.
 - A long poll waits at most 25 seconds and doesn't hold a database connection
-  while waiting.
+  while waiting. If the connection that wakes waiting polls fails, the
+  homeserver wakes them all once it is connected again, 200 per second, so
+  they don't all query the database at once. A poll it hasn't reached yet
+  finds its pings when its wait ends, at the latest.
 - A send checks credential sizes before verifying signatures, and verifies
   them without a database query.
 

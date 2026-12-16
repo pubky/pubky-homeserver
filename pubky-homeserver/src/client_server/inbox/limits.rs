@@ -30,10 +30,6 @@ pub(crate) const SEND_BODY_MAX_BYTES: usize =
 /// Maximum HTTP body size of `POST /inbox/pings/ack`.
 pub(crate) const ACK_BODY_MAX_BYTES: usize = 64 * 1024;
 
-/// How often a waiting fetch rechecks the database, in case a notification
-/// was lost.
-pub(crate) const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
-
 /// Long polls one grant, that is one app on one device, can have waiting at
 /// once. A newer one ends the oldest. An app usually runs one receive loop;
 /// the rest leaves room for loops per inbox and for a client that loses track
@@ -42,16 +38,16 @@ pub(crate) const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const MAX_LONG_POLLS_PER_GRANT: usize = 16;
 
 /// Long polls one recipient can have waiting at once, across all their apps
-/// and devices. Bounds the load one account causes: each waiting poll checks
-/// the database every [`RECHECK_INTERVAL`]. Beyond it, a new poll is
-/// rejected: it never ends another app's poll.
+/// and devices. Bounds the load one account causes: every ping to the
+/// recipient makes each of their waiting polls check the database. Beyond
+/// it, a new poll is rejected: it never ends another app's poll.
 pub(crate) const MAX_LONG_POLLS_PER_RECIPIENT: usize = 64;
 
 /// How long a long poll waits before a newer one can end it. Until then, a
-/// poll beyond [`MAX_LONG_POLLS_PER_GRANT`] is rejected. As long as the
-/// recheck interval, so taking over a place costs about as much as keeping a
-/// poll waiting.
-pub(crate) const MIN_WAIT_BEFORE_ENDING: Duration = RECHECK_INTERVAL;
+/// poll beyond [`MAX_LONG_POLLS_PER_GRANT`] is rejected. An ended poll checks
+/// the database once more before it returns, so this bounds how often taking
+/// over a place can cause that check.
+pub(crate) const MIN_WAIT_BEFORE_ENDING: Duration = Duration::from_secs(5);
 
 /// Sends that can be running or waiting at once for one sender, and for one
 /// recipient. Beyond it, a send is rejected right away instead of waiting.

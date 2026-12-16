@@ -1,9 +1,9 @@
 //! How many long polls one app and one recipient can have waiting at once.
 //!
-//! Each waiting long poll holds memory and a subscription, and rechecks the
-//! database every few seconds, so the number one grant holds is bounded by
-//! [`MAX_LONG_POLLS_PER_GRANT`], and the number one recipient holds across all
-//! their apps by [`MAX_LONG_POLLS_PER_RECIPIENT`].
+//! Each waiting long poll holds memory and a subscription, and checks the
+//! database on every ping to its recipient. So the number one grant holds is
+//! bounded by [`MAX_LONG_POLLS_PER_GRANT`], and the number one recipient holds
+//! across all their apps by [`MAX_LONG_POLLS_PER_RECIPIENT`].
 //!
 //! A new poll beyond the grant's limit ends the grant's oldest, if that one
 //! has waited at least [`MIN_WAIT_BEFORE_ENDING`]. This keeps a client that

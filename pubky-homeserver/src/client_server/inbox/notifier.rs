@@ -4,6 +4,10 @@
 //! in the same transaction, so the notification arrives only after commit.
 //! Notifications are hints, never the source of ping contents: a woken fetch
 //! reads the database. A notification carries no payload and no path.
+//!
+//! Notifications sent while the listener connection is down are lost. So
+//! whenever the listener is connected again, it wakes every waiting fetch;
+//! see [`PingNotifier::wake_all_gradually`].
 
 use std::{
     collections::HashMap,
@@ -16,15 +20,22 @@ use sqlx::{
     postgres::{PgListener, PgPoolOptions},
     PgPool,
 };
-use tokio::sync::Notify;
+use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::client_server::inbox::metrics::{InboxMetrics, ListenerError};
 
 pub(crate) const PING_CHANNEL: &str = "inbox_pings";
 
-/// How long to wait before retrying after the listener fails to reconnect.
+/// How long to wait before each attempt to connect the listener again.
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+
+/// How many waiting fetches a wake-up of all of them wakes at once.
+const WAKE_ALL_BATCH: usize = 10;
+
+/// How long a wake-up of all waiting fetches pauses between two batches.
+/// With [`WAKE_ALL_BATCH`], it wakes 200 fetches per second.
+const WAKE_ALL_BATCH_PAUSE: Duration = Duration::from_millis(50);
 
 /// Routes notifications from one dedicated listener connection to the fetches
 /// waiting for each recipient. Cloning is cheap.
@@ -66,15 +77,15 @@ impl PingNotifier {
             .max_connections(1)
             .connect_with((*db.connect_options()).clone())
             .await?;
-        let mut listener = PgListener::connect_with(&listener_pool).await?;
-        listener.listen(PING_CHANNEL).await?;
+        let listener = listen_for_pings(&listener_pool).await?;
 
         let notifier = Self::default();
-        tokio::spawn(
-            notifier
-                .clone()
-                .route_notifications(listener, metrics, shutdown),
-        );
+        tokio::spawn(notifier.clone().route_notifications(
+            listener_pool,
+            listener,
+            metrics,
+            shutdown,
+        ));
         Ok(notifier)
     }
 
@@ -110,35 +121,49 @@ impl PingNotifier {
             .sum()
     }
 
+    /// Wakes the fetches of each notification's recipient, and all waiting
+    /// fetches whenever the listener is connected again after a failure,
+    /// until `shutdown` is cancelled.
     async fn route_notifications(
         self,
+        listener_pool: PgPool,
         mut listener: PgListener,
         metrics: InboxMetrics,
         shutdown: CancellationToken,
     ) {
+        // The latest wake-up of all waiting fetches, which may still run.
+        let mut waking_all: Option<JoinHandle<()>> = None;
         loop {
             let received = tokio::select! {
                 () = shutdown.cancelled() => return,
                 received = listener.try_recv() => received,
             };
             match received {
-                Ok(Some(notification)) => self.wake_recipient(notification.payload()),
+                Ok(Some(notification)) => {
+                    self.wake_recipient(notification.payload());
+                    continue;
+                }
                 Ok(None) => {
-                    // The connection dropped; the next try_recv reconnects.
-                    // Notifications sent meanwhile are lost, so every waiting
-                    // fetch rechecks the database.
-                    tracing::warn!("ping listener connection lost, reconnecting");
+                    // The connection dropped, and the listener listens again
+                    // on a new one; see `listen_for_pings`.
+                    tracing::warn!("ping listener connection lost, reconnected");
                     metrics.record_ping_listener_error(ListenerError::ConnectionLost);
-                    self.wake_all();
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "ping listener failed to reconnect");
+                    tracing::warn!(%error, "ping listener failed, reconnecting");
                     metrics.record_ping_listener_error(ListenerError::ReconnectFailed);
-                    tokio::select! {
-                        () = shutdown.cancelled() => return,
-                        () = tokio::time::sleep(RECONNECT_DELAY) => {}
-                    }
+                    // Frees the pool's one connection for the new listener.
+                    drop(listener);
+                    let reconnected = reconnect(&listener_pool, &metrics, &shutdown).await;
+                    let Some(reconnected) = reconnected else {
+                        return;
+                    };
+                    listener = reconnected;
                 }
+            }
+            // Wakes also the fetches an earlier wake-up hasn't reached yet.
+            if let Some(earlier) = waking_all.replace(self.wake_all_gradually()) {
+                earlier.abort();
             }
         }
     }
@@ -153,11 +178,31 @@ impl PingNotifier {
         }
     }
 
-    fn wake_all(&self) {
-        let subscribers = self.lock_subscribers();
-        for notify in subscribers.by_recipient.values().flat_map(HashMap::values) {
-            notify.notify_one();
-        }
+    /// Wakes every fetch that is waiting now, so that it finds the pings
+    /// whose notifications were lost while the listener was down. Returns the
+    /// task that does it.
+    ///
+    /// It wakes [`WAKE_ALL_BATCH`] fetches every [`WAKE_ALL_BATCH_PAUSE`], not
+    /// all at once: each woken fetch queries the database, and all of them
+    /// together would be more than the fetches' query slots serve in time. A
+    /// fetch it hasn't reached yet finds the pings when its wait ends, at the
+    /// latest.
+    fn wake_all_gradually(&self) -> JoinHandle<()> {
+        let waiting: Vec<Arc<Notify>> = self
+            .lock_subscribers()
+            .by_recipient
+            .values()
+            .flat_map(HashMap::values)
+            .cloned()
+            .collect();
+        tokio::spawn(async move {
+            for batch in waiting.chunks(WAKE_ALL_BATCH) {
+                for notify in batch {
+                    notify.notify_one();
+                }
+                tokio::time::sleep(WAKE_ALL_BATCH_PAUSE).await;
+            }
+        })
     }
 
     fn lock_subscribers(&self) -> std::sync::MutexGuard<'_, Subscribers> {
@@ -185,6 +230,45 @@ impl Drop for PingSubscription {
     }
 }
 
+/// Opens a listener connection from `listener_pool` that listens on the
+/// [`PING_CHANNEL`].
+async fn listen_for_pings(listener_pool: &PgPool) -> Result<PgListener, sqlx::Error> {
+    let mut listener = PgListener::connect_with(listener_pool).await?;
+    // A listener that loses its connection reports that only once it listens
+    // again. Waking the waiting fetches at that report relies on it: a ping
+    // sent after they checked the database then notifies them.
+    listener.eager_reconnect(true);
+    listener.listen(PING_CHANNEL).await?;
+    Ok(listener)
+}
+
+/// Opens a new listener connection, trying every [`RECONNECT_DELAY`] until it
+/// works. Failed attempts are counted in `metrics`. Returns `None` if
+/// `shutdown` is cancelled first.
+async fn reconnect(
+    listener_pool: &PgPool,
+    metrics: &InboxMetrics,
+    shutdown: &CancellationToken,
+) -> Option<PgListener> {
+    loop {
+        let attempt = async {
+            tokio::time::sleep(RECONNECT_DELAY).await;
+            listen_for_pings(listener_pool).await
+        };
+        let attempt = tokio::select! {
+            () = shutdown.cancelled() => return None,
+            attempt = attempt => attempt,
+        };
+        match attempt {
+            Ok(listener) => return Some(listener),
+            Err(error) => {
+                tracing::warn!(%error, "ping listener failed to reconnect");
+                metrics.record_ping_listener_error(ListenerError::ReconnectFailed);
+            }
+        }
+    }
+}
+
 /// Recovers the map if a thread panicked while holding the lock. Every
 /// critical section leaves the map consistent, so the data is still valid.
 fn lock(subscribers: &Mutex<Subscribers>) -> std::sync::MutexGuard<'_, Subscribers> {
@@ -195,6 +279,7 @@ fn lock(subscribers: &Mutex<Subscribers>) -> std::sync::MutexGuard<'_, Subscribe
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
     use pubky_common::crypto::Keypair;
 
     use super::*;
@@ -227,6 +312,27 @@ mod tests {
 
         let other_woke = tokio::time::timeout(Duration::from_millis(50), other.notified()).await;
         assert!(other_woke.is_err());
+    }
+
+    /// Whether the subscription was woken since this was last asked.
+    fn was_woken(subscription: &PingSubscription) -> bool {
+        subscription.notified().now_or_never().is_some()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waking_all_wakes_every_subscription_a_batch_at_a_time() {
+        let notifier = PingNotifier::default();
+        let subscriptions: Vec<PingSubscription> = (0..WAKE_ALL_BATCH + 1)
+            .map(|_| notifier.subscribe(&random_identity()))
+            .collect();
+        let count_woken = || subscriptions.iter().filter(|s| was_woken(s)).count();
+
+        let waking = notifier.wake_all_gradually();
+        tokio::task::yield_now().await;
+        assert_eq!(count_woken(), WAKE_ALL_BATCH, "the first batch");
+
+        waking.await.unwrap();
+        assert_eq!(count_woken(), 1, "the rest, after the pause");
     }
 
     #[test]

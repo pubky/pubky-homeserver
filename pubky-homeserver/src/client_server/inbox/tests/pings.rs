@@ -14,9 +14,10 @@ use crate::client_server::inbox::{
 };
 use crate::shared::quota::{GlobPattern, HttpMethod, LimitKeyType, PathLimit};
 
-/// A waiting fetch rechecks the database every 5 seconds. One that returns
-/// within this time was woken by a notification.
-const WELL_BEFORE_THE_RECHECK: Duration = Duration::from_secs(2);
+/// A waiting fetch checks the database again only when its wait ends or
+/// something wakes it. One that returns within this time, of a wait of 20
+/// seconds, was woken.
+const WELL_BEFORE_THE_WAIT_ENDS: Duration = Duration::from_secs(2);
 
 /// A new sender, and a new recipient signed in with an open inbox.
 async fn sender_and_recipient(app: &TestApp) -> (TestSender, TestRecipient) {
@@ -788,9 +789,57 @@ async fn a_waiting_fetch_wakes_when_a_ping_arrives() {
     assert!(!waiting.is_finished(), "the fetch waits for a ping");
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
 
-    let response = tokio::time::timeout(WELL_BEFORE_THE_RECHECK, waiting)
+    let response = tokio::time::timeout(WELL_BEFORE_THE_WAIT_ENDS, waiting)
         .await
         .expect("the notification wakes the fetch")
+        .unwrap();
+    assert_eq!(response.body["pings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_waiting_fetch_finds_a_ping_whose_notification_was_lost_when_its_wait_ends() {
+    let app = Arc::new(TestApp::new().await);
+    let recipient = Arc::new(app.sign_up_recipient().await);
+    let waiting = tokio::spawn({
+        let app = Arc::clone(&app);
+        let recipient = Arc::clone(&recipient);
+        async move { app.fetch(&recipient.grant_token, "?wait=2").await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    app.store_ping_without_notification(&recipient).await;
+
+    let response = waiting.await.unwrap();
+    assert_eq!(response.body["pings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_lost_listener_connection_wakes_the_waiting_fetches() {
+    let app = Arc::new(TestApp::new().await);
+    let recipient = Arc::new(app.sign_up_recipient().await);
+    let waiting = tokio::spawn({
+        let app = Arc::clone(&app);
+        let recipient = Arc::clone(&recipient);
+        async move { app.fetch(&recipient.grant_token, "?wait=20").await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    app.store_ping_without_notification(&recipient).await;
+    assert!(!waiting.is_finished(), "nothing woke the fetch");
+
+    let listeners_ended: i64 = sqlx::query_scalar(
+        "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+         WHERE datname = current_database() AND query LIKE 'LISTEN %'",
+    )
+    .fetch_one(app.context.sql_db.pool())
+    .await
+    .unwrap();
+    assert!(listeners_ended >= 1, "the inbox's listener was connected");
+
+    let response = tokio::time::timeout(WELL_BEFORE_THE_WAIT_ENDS, waiting)
+        .await
+        .expect("the reconnected listener wakes the fetch")
         .unwrap();
     assert_eq!(response.body["pings"].as_array().unwrap().len(), 1);
 }
@@ -1317,7 +1366,7 @@ async fn a_waiting_fetch_after_a_cursor_wakes_only_for_newer_pings() {
     let other_sender = TestSender::new();
     send_ok(&app, &other_sender, &ping(&recipient, "s1", "new")).await;
 
-    let response = tokio::time::timeout(WELL_BEFORE_THE_RECHECK, waiting)
+    let response = tokio::time::timeout(WELL_BEFORE_THE_WAIT_ENDS, waiting)
         .await
         .expect("the notification of the newer ping wakes the fetch")
         .unwrap();

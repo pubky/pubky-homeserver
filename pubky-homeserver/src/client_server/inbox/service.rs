@@ -18,7 +18,7 @@ use super::{
     capacity::{CapacityExceeded, PingCapacity},
     client_ip_hash::ClientIpHashes,
     error::{AcknowledgeError, FetchError, InvalidPing, SendError},
-    limits::{ACK_BATCH_MAX_ENTRIES, FETCH_LIMIT_MAX, MAX_WAIT_SECONDS, RECHECK_INTERVAL},
+    limits::{ACK_BATCH_MAX_ENTRIES, FETCH_LIMIT_MAX, MAX_WAIT_SECONDS},
     long_polls::LongPoll,
     ping_proof::verify_ping_proof,
     rate_limit::RateLimited,
@@ -181,14 +181,18 @@ impl Inbox {
     /// `capabilities` allow reading, waiting up to `wait` for one to arrive
     /// if there are none.
     ///
-    /// While waiting, the fetch wakes on a notification for the recipient,
-    /// and rechecks the database every [`RECHECK_INTERVAL`] in case a
-    /// notification was lost. It ends early, with whatever is pending, when
-    /// `shutdown` is cancelled, or when a newer long poll of the same grant
-    /// ends it. No database connection is held while waiting, and each check
-    /// of the database takes a query slot; see
-    /// [`query_slots`](super::query_slots). A ping the query doesn't ask for
-    /// wakes the fetch too, which then finds nothing new and waits again.
+    /// The fetch checks the database when it starts, when a notification for
+    /// the recipient wakes it, and once more when its wait ends. It doesn't
+    /// check in between: an idle wait then costs two queries however long it
+    /// is, and a ping whose notification was lost is found when the wait
+    /// ends, at the latest.
+    ///
+    /// The wait ends early, with whatever is pending, when `shutdown` is
+    /// cancelled, or when a newer long poll of the same grant ends it. No
+    /// database connection is held while waiting, and each check of the
+    /// database takes a query slot; see [`query_slots`](super::query_slots).
+    /// A ping the query doesn't ask for wakes the fetch too, which then finds
+    /// nothing new and waits again.
     ///
     /// The caller must check the recipient's session again before it returns
     /// the pings, because the session can end while the fetch waits.
@@ -259,10 +263,9 @@ impl Inbox {
             let subscription = subscription
                 .as_ref()
                 .expect("a waiting fetch always subscribed before the first check");
-            let next_recheck = deadline.min(Instant::now() + RECHECK_INTERVAL);
             tokio::select! {
                 () = subscription.notified() => {}
-                () = tokio::time::sleep_until(next_recheck) => {}
+                () = tokio::time::sleep_until(deadline) => {}
                 () = shutdown.cancelled() => {}
                 () = long_poll.ended() => {}
             }

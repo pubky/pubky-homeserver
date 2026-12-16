@@ -330,6 +330,24 @@ impl TestApp {
         .await
     }
 
+    /// Stores a ping in `recipient`'s [`DEFAULT_INBOX`] without notifying
+    /// anyone, as if its notification had been lost.
+    pub async fn store_ping_without_notification(&self, recipient: &TestRecipient) {
+        sqlx::query(
+            "INSERT INTO inbox_pings (sender_pubky, recipient_pubky, path, revision,
+                                      received_at, expires_at,
+                                      origin_network_hash, origin_site_hash)
+             VALUES ($1, $2, $3, gen_random_uuid(), now(), now() + interval '1 hour',
+                     decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'))",
+        )
+        .bind(Keypair::random().public_key().z32())
+        .bind(recipient.identity())
+        .bind(inbox_path(DEFAULT_INBOX))
+        .execute(self.context.sql_db.pool())
+        .await
+        .unwrap();
+    }
+
     pub async fn count_rows(&self, table: &str) -> i64 {
         sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
             .fetch_one(self.context.sql_db.pool())
