@@ -324,7 +324,9 @@ impl Inbox {
 ///
 /// Creating a ping must fit the capacity limits. Replacing the sender's
 /// pending ping doesn't count against them, so it succeeds even when the
-/// inbox is full.
+/// inbox is full. The pending pings are counted only for a new ping that
+/// isn't known to be too many already; see
+/// [`PingCapacity::check_before_counting`].
 async fn store_ping(
     db: &PgPool,
     capacity: &PingCapacity,
@@ -362,9 +364,10 @@ async fn store_ping_in(
     let outcome = if repository::lock_pending_ping_to_replace(transaction, ping).await? {
         SendOutcome::Replaced
     } else {
-        capacity.check_before_counting()?;
+        let now = std::time::Instant::now();
+        capacity.check_before_counting(&ping.sender_origin, now)?;
         let counts = repository::count_pending_pings(transaction, ping).await?;
-        capacity.check_room_for_new_ping(&counts)?;
+        capacity.check_room_for_new_ping(&counts, &ping.sender_origin, now)?;
         SendOutcome::Created
     };
 

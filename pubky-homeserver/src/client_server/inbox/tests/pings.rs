@@ -703,6 +703,60 @@ async fn a_replacement_stays_charged_to_the_network_the_ping_was_first_sent_from
 
 #[tokio::test]
 #[pubky_test_utils::test]
+async fn a_network_found_at_its_limit_can_replace_but_stays_rejected_for_a_moment() {
+    let app = TestApp::with_inbox_config(|inbox| {
+        inbox.max_pending_per_sender = 1;
+        inbox.max_pending_per_origin_ip = 2;
+    })
+    .await;
+    let recipient = app.sign_up_recipient().await;
+    let full_network = "198.51.100.7";
+    let new_ping_from = |client_ip: &'static str| {
+        let ping = ping(&recipient, "s1", "x");
+        let app = &app;
+        async move {
+            app.send_ping_from(client_ip, &TestSender::new(), &ping)
+                .await
+        }
+    };
+    let sender = TestSender::new();
+    let sent = app
+        .send_ping_from(full_network, &sender, &ping(&recipient, "s1", "x"))
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    let sent = new_ping_from(full_network).await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+
+    // This new ping is counted, which finds the network at its limit.
+    let found_full = new_ping_from(full_network).await;
+    assert_eq!(found_full.error_code(), "ip_limit");
+
+    // A replacement is never checked against the limits.
+    let replaced = app
+        .send_ping_from(full_network, &sender, &ping(&recipient, "s1", "newer"))
+        .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+
+    // The network has room again, but new pings from it aren't counted again
+    // yet.
+    let pending = app.pending(&recipient).await;
+    app.acknowledge(&recipient.grant_token, &pending).await;
+    assert_eq!(app.count_rows("inbox_pings").await, 0);
+    let still_rejected = new_ping_from(full_network).await;
+    assert_eq!(still_rejected.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(still_rejected.error_code(), "ip_limit");
+
+    let from_another_network = new_ping_from("198.51.100.8").await;
+    assert_eq!(
+        from_another_network.status,
+        StatusCode::OK,
+        "{}",
+        from_another_network.body
+    );
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
 async fn the_networks_of_one_ipv6_site_share_16_times_one_networks_allowance() {
     let app = TestApp::with_inbox_config(|inbox| {
         inbox.max_pending_per_sender = 1;

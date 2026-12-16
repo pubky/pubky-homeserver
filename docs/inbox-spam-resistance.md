@@ -119,6 +119,12 @@ ping beyond it gets `429 ip_limit`.
 - **It counts rows without a lock.** A lock per origin would make all users
   behind one shared address send one at a time. Sends from one address at the
   same moment can therefore exceed the limit by a few pings.
+- **An origin found at its limit isn't counted again for 10 seconds.** The
+  count reads every pending ping of the origin, up to 32,000 for a `/48`. An
+  origin at its limit could otherwise keep sending new pings, and each would
+  be counted only to be rejected. So its new pings get `429 ip_limit` without
+  a count for 10 seconds, also if it got room again meanwhile. Replacements
+  aren't affected.
 
 #### Pending pings per origin IP in one inbox
 
@@ -242,6 +248,10 @@ The limits closest to the sender come first, because the sender can act on
 them. A full inbox comes before the origin's share of it: no origin has room
 in a full inbox, and the sender should learn that switching networks won't
 help. A sender who clears one limit can therefore run into the next.
+
+One case differs: while an origin isn't counted again because it was just
+found at its limit, its new pings get `429 ip_limit` even from a sender who
+has also reached the sender's limit.
 
 A send to a closed inbox gets `404 inbox_not_found` before any of them, and
 the send rates are checked before the inbox is looked up.

@@ -84,7 +84,9 @@
 //! - **Fetches hide expired pings themselves.** Correctness doesn't depend on
 //!   cleanup progress.
 //! - **Capacity counts pending rows, not counters.** Acknowledgment, expiry,
-//!   and cleanup free capacity just by deleting or expiring rows.
+//!   and cleanup free capacity just by deleting or expiring rows. Only an
+//!   origin IP that was found at its limit stays rejected for a few seconds
+//!   after it has room again; see [`full_origins`].
 //! - **Every send takes its locks in one order: sender, then recipient**, in
 //!   the database and in the in-memory queues, so sends can't deadlock.
 //! - **A ping is charged to the origin it was sent from, and a replacement
@@ -105,6 +107,7 @@ mod capacity;
 mod cleanup;
 mod client_ip_hash;
 mod error;
+mod full_origins;
 mod http;
 mod keyed_queue;
 mod limits;
