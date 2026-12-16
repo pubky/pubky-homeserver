@@ -1218,7 +1218,9 @@ async fn fetches_stalled_by_the_database_leave_connections_for_other_requests() 
             .expect("a connection is free")
             .unwrap();
         // The fetches without a query slot give up before the lock is gone.
-        tokio::time::sleep(QUERY_SLOT_TIMEOUT + Duration::from_millis(300)).await;
+        // They start to wait for a slot only after their session is looked
+        // up, which takes a while when many tests run at once.
+        tokio::time::sleep(QUERY_SLOT_TIMEOUT + Duration::from_secs(2)).await;
         table_lock.rollback().await.unwrap();
     };
     let (responses, ()) = tokio::join!(fetches, meanwhile);
