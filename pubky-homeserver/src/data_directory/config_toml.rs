@@ -95,6 +95,40 @@ where
     Ok(limits)
 }
 
+/// The `drive.rate_limits` array of a raw config, if it has one.
+fn rate_limits(config: &toml::Value) -> Option<&Vec<toml::Value>> {
+    config.get("drive")?.get("rate_limits")?.as_array()
+}
+
+/// Merge the operator's `drive.rate_limits` with the built-in ones.
+///
+/// An operator's rule replaces every built-in rule with the same method and
+/// path, and any other rule is added, so that declaring one limit doesn't drop
+/// the built-in ones. A built-in rule can be replaced but not removed, so an
+/// empty list keeps them all.
+fn merge_rate_limits(built_in: Vec<toml::Value>, operator: Vec<toml::Value>) -> Vec<toml::Value> {
+    let is_replaced = |built_in: &toml::Value| {
+        let route = rate_limit_route(built_in);
+        operator.iter().any(|rule| rate_limit_route(rule) == route)
+    };
+    let mut merged: Vec<_> = built_in
+        .into_iter()
+        .filter(|rule| !is_replaced(rule))
+        .collect();
+    merged.extend(operator);
+    merged
+}
+
+/// The method and path that identify a rate limit when merging. The method is
+/// upper-cased because [`HttpMethod`] parses it case-insensitively.
+///
+/// [`HttpMethod`]: crate::shared::quota::HttpMethod
+fn rate_limit_route(limit: &toml::Value) -> Option<(String, &str)> {
+    let method = limit.get("method")?.as_str()?.to_uppercase();
+    let path = limit.get("path")?.as_str()?;
+    Some((method, path))
+}
+
 /// Client address source for one TCP listener.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -256,15 +290,24 @@ impl ConfigToml {
     }
 
     /// Parse a raw TOML string, overlaying it on top of the embedded defaults.
+    ///
+    /// Arrays in `raw` replace the default array, except `drive.rate_limits`,
+    /// which is merged per rule so that the built-in limits stay in place.
     pub fn from_str_with_defaults(raw: &str) -> Result<Self, ConfigReadError> {
         // 1. Parse the embedded defaults
         let default_val: toml::Value =
             toml::from_str(DEFAULT_CONFIG).expect("embedded defaults invalid TOML");
+        let default_rate_limits = rate_limits(&default_val).cloned().unwrap_or_default();
         // 2. Parse the user's overrides
         let user_val: toml::Value = toml::from_str(raw)?;
+        let operator_rate_limits = rate_limits(&user_val).cloned();
         // 3. Deep‐merge
-        let merged_val = toml_merge::merge_with_options(default_val, user_val, true)
+        let mut merged_val = toml_merge::merge_with_options(default_val, user_val, true)
             .map_err(|e| ConfigReadError::ConfigMergeError(e.to_string()))?;
+        if let Some(operator_rate_limits) = operator_rate_limits {
+            let merged = merge_rate_limits(default_rate_limits, operator_rate_limits);
+            merged_val["drive"]["rate_limits"] = toml::Value::Array(merged);
+        }
 
         // 4. Deserialize into our strongly typed struct (can fail with toml::de::Error)
         let mut config: Self = merged_val.try_into()?;
@@ -674,6 +717,113 @@ trusted_proxies = ["127.0.0.1/32"]"#,
             module_levels: vec![],
         });
         assert_eq!(merged.logging, expected_logging);
+    }
+
+    /// The `(method, path, quota)` of each merged rate limit.
+    fn merged_rate_limits(raw: &str) -> Vec<(String, String, String)> {
+        ConfigToml::from_str_with_defaults(raw)
+            .unwrap()
+            .drive
+            .rate_limits
+            .iter()
+            .map(|limit| {
+                (
+                    limit.method.to_string(),
+                    limit.path.0.clone(),
+                    limit.quota.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn rate_limit(method: &str, path: &str, quota: &str) -> (String, String, String) {
+        (method.to_owned(), path.to_owned(), quota.to_owned())
+    }
+
+    #[test]
+    fn added_rate_limit_keeps_the_built_in_ones() {
+        let raw = r#"
+            [[drive.rate_limits]]
+            path = "/session"
+            method = "POST"
+            quota = "20r/m"
+            key = "ip"
+            "#;
+        assert_eq!(
+            merged_rate_limits(raw),
+            [
+                rate_limit("GET", "/signup_tokens/*", "10r/m"),
+                rate_limit("GET", "/account", "60r/m"),
+                rate_limit("POST", "/session", "20r/m"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rate_limit_with_the_same_method_and_path_replaces_the_built_in_one() {
+        // Two rules for one route, and a lower-case method, still count as that route.
+        let raw = r#"
+            [[drive.rate_limits]]
+            path = "/account"
+            method = "get"
+            quota = "120r/m"
+            key = "ip"
+
+            [[drive.rate_limits]]
+            path = "/account"
+            method = "GET"
+            quota = "5r/s"
+            key = "user"
+
+            [[drive.rate_limits]]
+            path = "/account"
+            method = "DELETE"
+            quota = "1r/m"
+            key = "ip"
+            "#;
+        assert_eq!(
+            merged_rate_limits(raw),
+            [
+                rate_limit("GET", "/signup_tokens/*", "10r/m"),
+                rate_limit("GET", "/account", "120r/m"),
+                rate_limit("GET", "/account", "5r/s"),
+                rate_limit("DELETE", "/account", "1r/m"),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_rate_limits_keep_the_built_in_ones() {
+        assert_eq!(
+            merged_rate_limits("[drive]\nrate_limits = []"),
+            merged_rate_limits("")
+        );
+    }
+
+    #[test]
+    fn other_arrays_replace_the_default() {
+        let raw = "[pkdns]\ndht_relay_nodes = [\"https://relay.example\"]";
+        let parsed = ConfigToml::from_str_with_defaults(raw).unwrap();
+        assert_eq!(
+            parsed.pkdns.dht_relay_nodes,
+            Some(vec![Url::parse("https://relay.example").unwrap()])
+        );
+    }
+
+    #[test]
+    fn sample_config_lists_every_built_in_rate_limit() {
+        for limit in ConfigToml::default().drive.rate_limits {
+            let row = [
+                limit.method.to_string(),
+                limit.path.0.clone(),
+                limit.quota.to_string(),
+                limit.key.to_string(),
+            ];
+            let is_listed = SAMPLE_CONFIG.lines().any(|line| {
+                line.starts_with('#') && line.split_whitespace().skip(1).take(4).eq(row.iter())
+            });
+            assert!(is_listed, "config.sample.toml does not list {limit}");
+        }
     }
 
     #[test]
