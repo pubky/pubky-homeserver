@@ -1,0 +1,92 @@
+#!/bin/sh
+set -e
+
+ROLE=pubky-homeserver # the system user's name, so that peer authentication applies
+DATABASE=pubky_homeserver
+CONFIG=/etc/pubky-homeserver/config.toml
+UNIT=pubky-homeserver.service
+
+[ "$1" = configure ] || exit 0
+cd /
+
+@HAS_FOREIGN_UNIT@
+
+has_database_url() {
+    grep -Eq '^[[:space:]]*database_url[[:space:]]*=' "$CONFIG"
+}
+
+# Runs one SQL statement as the PostgreSQL superuser and prints its result.
+sql() {
+    runuser -u postgres -- psql -X -At -v ON_ERROR_STOP=1 -d postgres -c "$1"
+}
+
+# Not an error for apt: the homeserver is installed, it only has no database.
+give_up() {
+    cat >&2 <<EOF
+
+The homeserver's database was not set up: $1
+Once that is resolved, run:
+
+    sudo dpkg-reconfigure pubky-homeserver-postgres
+
+or set database_url in $CONFIG to a database of your own and run:
+
+    sudo systemctl enable --now pubky-homeserver
+
+EOF
+    exit 0
+}
+
+if has_foreign_unit; then
+    exit 0
+fi
+[ -f "$CONFIG" ] || give_up "$CONFIG does not exist."
+if has_database_url; then
+    exit 0
+fi
+
+port=$(sql 'SHOW port') || give_up "PostgreSQL is not running or refused the connection."
+
+if [ -z "$(sql "SELECT 1 FROM pg_roles WHERE rolname = '$ROLE'")" ]; then
+    sql "CREATE ROLE \"$ROLE\" LOGIN" >/dev/null
+fi
+
+owner=$(sql "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '$DATABASE'")
+if [ -z "$owner" ]; then
+    sql "CREATE DATABASE $DATABASE OWNER \"$ROLE\" TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C.UTF-8'" >/dev/null
+elif [ "$owner" != "$ROLE" ]; then
+    # Most likely the database of another homeserver, with another identity.
+    give_up "PostgreSQL already has a database \"$DATABASE\" that belongs to \"$owner\"."
+fi
+
+# In a fresh config every setting is commented out, the section header included.
+# An edited one may have a [general] section already, and TOML allows only one.
+# Edited as the homeserver's user, because root should not write in a directory
+# that others can write to.
+url="postgres:///$DATABASE?host=/var/run/postgresql\\&port=$port"
+if grep -Eq '^[[:space:]]*\[general\]' "$CONFIG"; then
+    runuser -u "$ROLE" -- sed -i "s|^[[:space:]]*\[general\].*|&\ndatabase_url = \"$url\"|" "$CONFIG"
+else
+    runuser -u "$ROLE" -- sed -i \
+        -e 's|^# \[general\]$|[general]|' \
+        -e "s|^# database_url = .*|database_url = \"$url\"|" \
+        "$CONFIG"
+fi
+has_database_url || give_up "$CONFIG has no database_url line to fill in."
+
+deb-systemd-helper enable "$UNIT" >/dev/null || true
+if [ -d /run/systemd/system ]; then
+    deb-systemd-invoke restart "$UNIT" || true
+fi
+
+cat <<EOF
+
+The Pubky homeserver is set up, with the database "$DATABASE" in the local
+PostgreSQL. It listens on this machine only. To make it public, see
+https://github.com/pubky/pubky-homeserver/blob/main/docs/DEPLOY.md
+
+    Configuration: $CONFIG
+    Status:        systemctl status pubky-homeserver
+    Logs:          journalctl -u pubky-homeserver
+
+EOF

@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = purge ] && command -v deb-systemd-helper >/dev/null; then
+    deb-systemd-helper purge pubky-homeserver.service >/dev/null || true
+fi
+
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload || true
+    fi
+fi
+
+# Never deleted, not even on purge: without the secret key the homeserver's
+# identity is gone for good, and with it the users' data.
+if [ "$1" = purge ]; then
+    cat <<EOF
+The homeserver's data, its secret key and its configuration were kept:
+    /var/lib/pubky-homeserver
+    /etc/pubky-homeserver
+EOF
+fi

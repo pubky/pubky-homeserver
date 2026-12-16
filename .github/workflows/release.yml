@@ -57,11 +57,17 @@ jobs:
         run: cargo install cross --locked --git https://github.com/cross-rs/cross --rev 51f46f296253d8122c927c5bb933e3c4f27cc317
       - name: Build Artifacts
         run: .scripts/build-artifacts.sh
+      - name: Build Debian packages
+        run: .scripts/build-deb.sh
+      - name: Test Debian packages
+        run: .scripts/test-deb.sh
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
           name: release-artifacts
-          path: target/github-release/*.tar.gz
+          path: |
+            target/github-release/*.tar.gz
+            target/github-release/*.deb
           if-no-files-found: error
 
   release:

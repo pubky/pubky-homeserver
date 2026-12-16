@@ -1,0 +1,76 @@
+#!/bin/sh
+set -e
+
+NAME=pubky-homeserver
+DATA_DIR=/var/lib/pubky-homeserver
+CONFIG_DIR=/etc/pubky-homeserver
+CONFIG=$CONFIG_DIR/config.toml
+UNIT=pubky-homeserver.service
+
+[ "$1" = configure ] || exit 0
+
+@HAS_FOREIGN_UNIT@
+
+addgroup --quiet --system "$NAME"
+adduser --quiet --system --ingroup "$NAME" --home "$DATA_DIR" --no-create-home "$NAME"
+
+if [ ! -d "$DATA_DIR" ]; then
+    install -d -o "$NAME" -g "$NAME" -m 0700 "$DATA_DIR"
+fi
+
+# The config is kept apart from the data so that the group can be given write
+# access to it (the admin dashboard edits it) without reaching the secret key.
+if [ ! -d "$CONFIG_DIR" ]; then
+    install -d -o root -g "$NAME" -m 2770 "$CONFIG_DIR"
+fi
+
+if has_foreign_unit; then
+    cat <<EOF
+
+This machine already runs a homeserver from /etc/systemd/system/$UNIT.
+It was left as it is, and the packaged homeserver is not in use. To switch to
+the package, see "Move an existing homeserver to the package" in
+https://github.com/pubky/pubky-homeserver/blob/main/docs/INSTALL.md
+
+EOF
+    exit 0
+fi
+
+if [ ! -e "$DATA_DIR/config.toml" ] && [ ! -L "$DATA_DIR/config.toml" ]; then
+    ln -s "$CONFIG" "$DATA_DIR/config.toml"
+fi
+
+# Only for what is missing: init also parses the config, and a mistake in an
+# existing one must not fail an upgrade. The umask makes new files 0660; the
+# homeserver itself limits the secret to its owner.
+if [ ! -e "$DATA_DIR/config.toml" ] || [ ! -e "$DATA_DIR/secret" ]; then
+    (cd / && umask 007 && runuser -u "$NAME" -- /usr/bin/pubky-homeserver --data-dir "$DATA_DIR" init)
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload || true
+fi
+
+# Enabled already (an upgrade, or a reinstall after a removal), or a first
+# install that found the config of an earlier one.
+if deb-systemd-helper --quiet is-enabled "$UNIT" ||
+    { [ -z "$2" ] && grep -Eq '^[[:space:]]*database_url[[:space:]]*=' "$CONFIG"; }; then
+    deb-systemd-helper enable "$UNIT" >/dev/null || true
+    if [ -d /run/systemd/system ]; then
+        deb-systemd-invoke restart "$UNIT" || true
+    fi
+elif [ -z "$2" ]; then
+    cat <<EOF
+
+The Pubky homeserver is installed but not started: it needs a PostgreSQL
+database. The package pubky-homeserver-postgres sets one up on this machine and
+starts the homeserver. To use a database of your own instead, set database_url
+in $CONFIG and run:
+
+    sudo systemctl enable --now pubky-homeserver
+
+EOF
+elif [ -d /run/systemd/system ]; then
+    # Not enabled, but it may have been started by hand.
+    deb-systemd-invoke try-restart "$UNIT" || true
+fi

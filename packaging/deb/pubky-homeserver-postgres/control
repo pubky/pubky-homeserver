@@ -1,0 +1,13 @@
+Package: pubky-homeserver-postgres
+Version: @VERSION@
+Architecture: all
+Maintainer: Pubky <https://github.com/pubky/pubky-homeserver/issues>
+Section: net
+Priority: optional
+Homepage: https://github.com/pubky/pubky-homeserver
+Depends: pubky-homeserver, postgresql
+Description: local PostgreSQL database for the Pubky homeserver
+ Creates a database for the Pubky homeserver in this machine's PostgreSQL,
+ points the homeserver at it and starts the homeserver. Contains no programs.
+ .
+ A homeserver that already has a database configured is left alone.

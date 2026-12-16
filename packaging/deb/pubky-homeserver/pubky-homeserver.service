@@ -1,0 +1,35 @@
+[Unit]
+Description=Pubky homeserver
+Documentation=https://github.com/pubky/pubky-homeserver/blob/main/docs/INSTALL.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=pubky-homeserver
+Group=pubky-homeserver
+ExecStart=/usr/bin/pubky-homeserver --data-dir /var/lib/pubky-homeserver
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateDevices=true
+PrivateTmp=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pubky-homeserver
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

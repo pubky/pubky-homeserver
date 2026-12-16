@@ -1,0 +1,17 @@
+Package: pubky-homeserver
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Pubky <https://github.com/pubky/pubky-homeserver/issues>
+Section: net
+Priority: optional
+Homepage: https://github.com/pubky/pubky-homeserver
+Depends: adduser
+Recommends: pubky-homeserver-postgres
+Description: storage server for Pubky users
+ Stores the data of Pubky users and serves it over HTTP and Pubky TLS.
+ .
+ Runs as the system user pubky-homeserver. The configuration is in
+ /etc/pubky-homeserver/config.toml, the data in /var/lib/pubky-homeserver.
+ .
+ Needs a PostgreSQL database. The package pubky-homeserver-postgres sets one
+ up on this machine.
