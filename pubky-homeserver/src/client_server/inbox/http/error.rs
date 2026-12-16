@@ -19,6 +19,7 @@ use crate::client_server::inbox::{
     error::{AcknowledgeError, FetchError, InvalidPing, SendError},
     limits::{
         CAPACITY_RETRY_AFTER_SECONDS, PATH_MAX_BYTES, PAYLOAD_MAX_BYTES, SEND_QUEUE_RETRY_AFTER,
+        STORAGE_RETRY_AFTER_SECONDS,
     },
     ping_proof::PingProofError,
     query_slots::NoQuerySlot,
@@ -234,12 +235,18 @@ impl ApiError {
         }
     }
 
+    /// A request waited too long for the database, or the database failed.
+    /// It carries `Retry-After`, so that clients don't retry at once and
+    /// keep a busy database busy.
     pub(super) const fn storage_unavailable() -> Self {
-        Self::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "storage_unavailable",
-            "The service is temporarily unavailable.",
-        )
+        Self {
+            retry_after_seconds: Some(STORAGE_RETRY_AFTER_SECONDS),
+            ..Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "The service is temporarily unavailable. Retry after the delay in Retry-After.",
+            )
+        }
     }
 
     const fn service_capacity_exceeded() -> Self {
@@ -352,5 +359,28 @@ impl IntoResponse for ApiError {
             response.headers_mut().insert(RETRY_AFTER, seconds.into());
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_overload_and_storage_failure_tells_the_client_when_to_retry() {
+        let errors = [
+            ApiError::from(FetchError::NoQuerySlot(NoQuerySlot)),
+            ApiError::from(AcknowledgeError::NoQuerySlot(NoQuerySlot)),
+            ApiError::from(SendError::NoTurn(NoSendTurn::TimedOut)),
+            ApiError::from(SendError::Storage(sqlx::Error::PoolTimedOut)),
+            ApiError::from(FetchError::Storage(sqlx::Error::PoolTimedOut)),
+            ApiError::from(AcknowledgeError::Storage(sqlx::Error::PoolTimedOut)),
+        ];
+
+        for error in errors {
+            assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(error.code, "storage_unavailable");
+            assert_eq!(error.retry_after_seconds, Some(STORAGE_RETRY_AFTER_SECONDS));
+        }
     }
 }

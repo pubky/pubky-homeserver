@@ -9,7 +9,10 @@ use serde_json::{json, Value};
 
 use super::support::{inbox_path, ping, TestApp, TestRecipient, TestSender};
 use crate::client_server::inbox::{
-    limits::{MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT, STATEMENT_TIMEOUT},
+    limits::{
+        MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT, STATEMENT_TIMEOUT,
+        STORAGE_RETRY_AFTER_SECONDS,
+    },
     Inbox,
 };
 use crate::shared::quota::{GlobPattern, HttpMethod, LimitKeyType, PathLimit};
@@ -1043,11 +1046,21 @@ async fn fetches_stalled_by_the_database_leave_connections_for_other_requests() 
     let answered = responses
         .iter()
         .filter(|response| response.status == StatusCode::OK);
-    let gave_up = responses
+    let gave_up: Vec<_> = responses
         .iter()
-        .filter(|response| response.error_code() == "storage_unavailable");
+        .filter(|response| response.error_code() == "storage_unavailable")
+        .collect();
     assert_eq!(answered.count(), query_slots);
-    assert_eq!(gave_up.count(), fetch_count - query_slots);
+    assert_eq!(gave_up.len(), fetch_count - query_slots);
+    // They tell the client to wait, so that retries don't keep the stalled
+    // database busy.
+    for response in gave_up {
+        assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.retry_after(),
+            u64::from(STORAGE_RETRY_AFTER_SECONDS)
+        );
+    }
 }
 
 #[tokio::test]

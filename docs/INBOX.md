@@ -410,7 +410,8 @@ checking its contacts' homeservers for content it hasn't seen.
    A newer payload for the same inbox and recipient replaces a queued one.
 3. Send it, and mark it as sent after it succeeds.
 4. If the request fails with a timeout, a network error, or a `5xx` response,
-   retry with the latest payload, with exponential backoff and jitter.
+   retry with the latest payload, with exponential backoff and jitter. If the
+   response has a `Retry-After` delay, wait at least that long.
 
 Retries are safe because a resend to the same inbox replaces the pending ping.
 
@@ -463,13 +464,14 @@ These responses depend on the state of the inbox, the limits, or your session:
 | `429 rate_limited` | You send more than 30 pings a minute or 10 at once, the homeserver is busy with other sends to this recipient, or your app or account has too many waiting fetches. |
 | `429 ip_rate_limited` | Your network sends too often, counting rejected sends too; see [Switch networks](#switch-networks). |
 | `503 service_capacity_exceeded` | The homeserver holds its maximum number of pings. |
-| `503 storage_unavailable` | The homeserver's database is busy. Retry with backoff. |
+| `503 storage_unavailable` | The homeserver's database is busy or unavailable. Wait for the `Retry-After` delay, then retry. Wait longer each time it fails again. |
 
-For every `429` and for `503 service_capacity_exceeded`, keep the ping queued
-and retry after the `Retry-After` delay. For the capacity errors, the delay is a
-hint: capacity frees up when recipients acknowledge pings or pings expire. A
-rejected new ping also tells you that your earlier ping to that inbox is no
-longer pending, because a replacement would have succeeded.
+Every `429` and `503` has a `Retry-After` delay. Keep the ping queued and retry
+after it. A receive loop waits for it too before it fetches or acknowledges
+again. For the capacity errors, the delay is a hint: capacity frees up when
+recipients acknowledge pings or pings expire. A rejected new ping also tells
+you that your earlier ping to that inbox is no longer pending, because a
+replacement would have succeeded.
 
 Limits are the defaults; each homeserver can change them. When a ping exceeds
 several limits, the homeserver reports one of them, so the next attempt can

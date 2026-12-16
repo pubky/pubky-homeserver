@@ -334,15 +334,18 @@ for their turn in memory first:
   one gets `429 rate_limited` right away.
 - All sends together use at most half the inbox's pool.
 - A request that doesn't get its turn within 5 seconds fails with
-  `503 storage_unavailable` instead of piling up.
+  `503 storage_unavailable` instead of piling up. The response has a
+  `Retry-After` of 5 seconds, so that clients don't retry at once and keep a
+  busy database busy.
 
 The advisory locks stay, for correctness across replicas.
 
 Fetches and acknowledgments take no locks and run one short query each. While
 the database is slow, each query still holds a connection for as long as it
 takes, so their queries share a quarter of the inbox's pool. A query that
-gets no share within 5 seconds fails with `503 storage_unavailable`. A waiting
-fetch holds a connection only while it checks for pings, not while it waits.
+gets no share within 5 seconds fails with `503 storage_unavailable`, with the
+same `Retry-After`. A waiting fetch holds a connection only while it checks
+for pings, not while it waits.
 
 A send that a full inbox rejects runs one more query, which measures the inbox
 for the metrics. That query takes one of the connections of fetches and

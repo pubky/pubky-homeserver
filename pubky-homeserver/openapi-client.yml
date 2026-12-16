@@ -1546,10 +1546,10 @@ paths:
                 "$ref": "#/components/schemas/InboxError"
         '503':
           description: |-
-            `storage_unavailable`: the database is busy; retry with backoff.
+            `storage_unavailable`: the database is busy or unavailable; retry
+            after `Retry-After`, and back off further if it fails again.
             `service_capacity_exceeded`: the homeserver holds the maximum number
-            of pending pings; retry after `Retry-After`, which only this code
-            carries.
+            of pending pings; retry after `Retry-After`.
           headers:
             Retry-After:
               "$ref": "#/components/headers/InboxRetryAfter"
@@ -1651,7 +1651,12 @@ paths:
               schema:
                 "$ref": "#/components/schemas/InboxError"
         '503':
-          description: "`storage_unavailable`: the database is busy; retry with backoff."
+          description: |-
+            `storage_unavailable`: the database is busy or unavailable; retry
+            after `Retry-After`, and back off further if it fails again.
+          headers:
+            Retry-After:
+              "$ref": "#/components/headers/InboxRetryAfter"
           content:
             application/json:
               schema:
@@ -1708,7 +1713,12 @@ paths:
               schema:
                 "$ref": "#/components/schemas/InboxError"
         '503':
-          description: "`storage_unavailable`: the database is busy; retry with backoff."
+          description: |-
+            `storage_unavailable`: the database is busy or unavailable; retry
+            after `Retry-After`, and back off further if it fails again.
+          headers:
+            Retry-After:
+              "$ref": "#/components/headers/InboxRetryAfter"
           content:
             application/json:
               schema:
@@ -1732,7 +1742,8 @@ components:
       description: |-
         Seconds to wait before retrying. After a rate limit, when the next
         request is allowed. After a capacity error, advisory: capacity can free
-        up earlier, and a retry can fail again.
+        up earlier, and a retry can fail again. After `storage_unavailable`,
+        the least to wait: a retry can fail again.
       schema:
         type: integer
         minimum: 1

@@ -96,6 +96,14 @@ pub(crate) const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// fail again.
 pub(crate) const CAPACITY_RETRY_AFTER_SECONDS: u32 = 60;
 
+/// The `Retry-After` of `503 storage_unavailable`, in seconds: a request
+/// waited too long for the database, or the database failed. It's advisory,
+/// because the inbox can't predict when the database keeps up again. It
+/// keeps clients from retrying at once, which would keep a busy database
+/// busy. As long as a request waits before it gives up, so a client that
+/// honours it tries at most every 10 seconds.
+pub(crate) const STORAGE_RETRY_AFTER_SECONDS: u32 = 5;
+
 /// `Retry-After` of a send rejected because its queue is full.
 pub(crate) const SEND_QUEUE_RETRY_AFTER: Duration = Duration::from_secs(1);
 
