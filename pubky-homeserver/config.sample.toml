@@ -31,7 +31,9 @@ websites = true
 
 # Serve every user's public folder as a read-only WebDAV share at
 # /dav/<user-key>/pub/ on the two sockets above. Anyone can read and list
-# these folders without signing in. Default: false. See docs/WEBDAV.md.
+# these folders without signing in. Default: false. Don't turn it on with a
+# Google Cloud Storage backend yet: listings there are billed per entry. See
+# docs/WEBDAV.md.
 webdav = false
 
 # Configure each listener independently. Default: "direct" (TCP peer address).

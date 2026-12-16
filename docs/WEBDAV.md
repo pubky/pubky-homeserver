@@ -44,7 +44,8 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
   `Allow: OPTIONS, PROPFIND`.
 - `PROPFIND` lists one level. A request without `Depth` is treated as
   `Depth: 1`, and `Depth: infinity` returns `501`.
-- A request body is limited to 8 KiB (`413` beyond that). A body returns `400`
+- A request body is limited to 8 KiB (`413` beyond that) and must arrive within
+  30 seconds (`408` after that). A `PROPFIND` body returns `400`
   if it contains a `DOCTYPE`, nests elements more than 8 deep, holds more than
   128 elements, or has more than 16 namespaces in scope on one element. File
   managers and sync clients send far less.
@@ -63,6 +64,12 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
 - `ETag` and `Last-Modified` come from the storage backend, not from the
   homeserver's record of the file. Don't reuse a validator from one route in a
   conditional request on the other.
+- A download whose file is replaced before its first byte is read breaks off
+  rather than mixing two versions. Retry it. The filesystem backend reports no
+  `ETag`, so there this is caught only when the new file is too short to fill
+  the response. A range that the new file still covers is served from the new
+  file, so check `Last-Modified`, or send it as `If-Range`, before you resume a
+  download.
 - Range requests work on `/dav`, one range at a time.
 - `/dav` never lists a folder in response to `GET`.
 
@@ -95,7 +102,8 @@ key = "ip"
 
 Declaring any `[[drive.rate_limits]]` in your configuration replaces the
 defaults. If you declare your own, add this rule to them. The homeserver logs
-a warning at startup when WebDAV is enabled and no rule limits `PROPFIND`.
+a warning at startup when WebDAV is enabled and no `PROPFIND` rule covers
+`/pub/` and the folders beneath it.
 
 The bandwidth limits in `[default_quotas]` also apply. A client's read
 allowance on `/dav` is counted separately from its allowance on `/storage`.
@@ -104,7 +112,13 @@ download, set `unauthenticated_ip_rate_read` in `[default_quotas]`.
 
 ## Limitations
 
-- Folder listings aren't capped or paginated.
+- Folder listings aren't capped or paginated, and each entry costs one request
+  to the storage backend. **Don't turn the share on with a Google Cloud Storage
+  backend yet.** Every one of those requests is billed, and anyone can send a
+  `PROPFIND`: at the default rate limit, one IP address listing a folder of
+  10,000 files causes about 1.2 million requests a minute.
+  [Issue #656](https://github.com/pubky/pubky-homeserver/issues/656) tracks
+  bounding this.
 - A folder listing comes from the storage backend. After a failed delete it
   can still name a file or an empty folder that is gone; reading that entry
   returns `404`.
