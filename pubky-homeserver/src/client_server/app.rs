@@ -262,8 +262,9 @@ fn configure_client_identity(
             .map_err(|source| ClientServerBuildError::ClientIdentityHeader { listener, source })?,
         ClientIdentityToml::Direct {} => {
             // A proxy on another host or container isn't a loopback client, so
-            // the warning at the first rate-limited request can't catch it.
-            tracing::warn!(
+            // the warning at the first rate-limited request can't catch it. Not
+            // a warning, because `direct` is right for an exposed listener.
+            tracing::info!(
                 listener,
                 "Listener uses the TCP peer address as the client address (`direct`). Behind a \
                  reverse proxy, all visitors share one per-IP rate limit: set \

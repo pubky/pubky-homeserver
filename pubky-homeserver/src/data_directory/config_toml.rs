@@ -429,7 +429,6 @@ mod tests {
     use crate::shared::quota::{LimitKey, LimitKeyType};
 
     use super::*;
-    use axum::http::Method;
     use pubky_common::crypto::Keypair;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -570,12 +569,6 @@ mod tests {
         assert_eq!(c.pkdns.dht_request_timeout_ms, None);
         assert_eq!(c.pkdns.relay_request_timeout_ms, None);
         assert!(!c.drive.webdav);
-        assert_eq!(c.drive.rate_limits.len(), 9);
-        assert_eq!(c.drive.rate_limits[0].path.0, "/signup_tokens/*");
-        assert_eq!(c.drive.rate_limits[1].path.0, "/account");
-        assert_eq!(c.drive.rate_limits[1].method.0, Method::GET);
-        assert_eq!(c.drive.rate_limits[2].path.0, "/pub/**");
-        assert_eq!(c.drive.rate_limits[2].method.0.as_str(), "PROPFIND");
         assert!(c
             .drive
             .rate_limits
@@ -604,6 +597,7 @@ mod tests {
             assert!(catch_all.path.is_match(path), "{path}");
         }
         assert_eq!(catch_all.method.to_string(), "*");
+        assert_eq!(catch_all.burst.map(|burst| burst.get()), Some(1000));
     }
 
     #[test]
@@ -771,6 +765,24 @@ trusted_proxies = ["127.0.0.1/32"]"#,
     }
 
     #[test]
+    fn built_in_rate_limits() {
+        assert_eq!(
+            merged_rate_limits(""),
+            [
+                rate_limit("GET", "/signup_tokens/*", "10r/m"),
+                rate_limit("GET", "/account", "60r/m"),
+                rate_limit("PROPFIND", "/pub/**", "120r/m"),
+                rate_limit("POST", "/signup", "10r/m"),
+                rate_limit("POST", "/auth/grant/signup", "10r/m"),
+                rate_limit("POST", "/session", "20r/m"),
+                rate_limit("POST", "/auth/grant/session", "20r/m"),
+                rate_limit("POST", "/auth/grant/reconnect", "20r/m"),
+                rate_limit("*", "/**", "6000r/m"),
+            ]
+        );
+    }
+
+    #[test]
     fn added_rate_limit_keeps_the_built_in_ones() {
         let raw = r#"
             [[drive.rate_limits]]
@@ -841,10 +853,13 @@ trusted_proxies = ["127.0.0.1/32"]"#,
                 limit.method.to_string(),
                 limit.path.0.clone(),
                 limit.quota.to_string(),
+                limit
+                    .burst
+                    .map_or("-".to_owned(), |burst| burst.to_string()),
                 limit.key.to_string(),
             ];
             let is_listed = SAMPLE_CONFIG.lines().any(|line| {
-                line.starts_with('#') && line.split_whitespace().skip(1).take(4).eq(row.iter())
+                line.starts_with('#') && line.split_whitespace().skip(1).take(5).eq(row.iter())
             });
             assert!(is_listed, "config.sample.toml does not list {limit}");
         }
