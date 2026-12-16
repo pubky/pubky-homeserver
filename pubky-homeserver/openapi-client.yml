@@ -685,8 +685,8 @@ paths:
         the first limit are `deferred`: ask for them again in another
         request. A file over the second is `too_large`.
 
-        The default rate limit is 2 requests per second per IP, with a burst
-        of 10.
+        The default rate limit is 10 requests per second per IP, with a burst
+        of 20.
       operationId: batchRead
       requestBody:
         required: false
