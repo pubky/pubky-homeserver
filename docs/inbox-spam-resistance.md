@@ -294,6 +294,10 @@ proof it carries, so there are no sender sessions to cap, store, or clean up.
 - Payloads are at most 512 bytes, so a count of pings also bounds storage.
 - A fetch returns at most 100 pings, and an acknowledgment takes at most 100
   entries.
+- A fetch reads one inbox, and finds its pings through an index. So it reads
+  only the pings it returns, however many the inbox or the recipient's other
+  inboxes hold. A fetch across inboxes would have to pass over every ping the
+  session can't read.
 - A long poll waits at most 25 seconds and doesn't hold a database connection
   while waiting. If the connection that wakes waiting polls fails, the
   homeserver wakes them all once it is connected again, 200 per second, so

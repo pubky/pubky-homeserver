@@ -58,6 +58,9 @@
 //!   capability on it, fetching read capability, and acknowledging write
 //!   capability, so one app can neither read, inject, nor drop another app's
 //!   pings. Acknowledgments outside the scope are ignored like unknown ones.
+//! - **A fetch reads one inbox.** What it costs then depends on that inbox
+//!   alone, not on the pings in the recipient's other inboxes, and whether
+//!   the session may read it is one check of one path.
 //! - **One statement creates or replaces a ping.** The unique constraint on
 //!   `(sender, recipient, path)` and `ON CONFLICT` leave exactly one pending
 //!   ping per sender and inbox, also where an expired one is still stored.

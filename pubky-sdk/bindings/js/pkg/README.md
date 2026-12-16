@@ -730,8 +730,9 @@ await session.inbox.send({
   payload: "<your payload>", // Optional.
 });
 
-// Receive: wait up to 25 seconds, handle the pings, then acknowledge them.
-const pings = await session.inbox.fetch({ waitSeconds: 25 });
+// Receive from that inbox: wait up to 25 seconds, handle the pings, then
+// acknowledge them.
+const pings = await session.inbox.fetch("/pub/my-app/chat/", { waitSeconds: 25 });
 await session.inbox.acknowledge(pings);
 ```
 

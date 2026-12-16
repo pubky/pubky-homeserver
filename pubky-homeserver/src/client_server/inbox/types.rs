@@ -1,11 +1,6 @@
 //! Validated ping values and stored ping records.
 
-use pubky_common::{
-    capabilities::{Action, Capabilities},
-    crypto::PublicKey,
-    inbox::inbox_directory,
-    StoragePath,
-};
+use pubky_common::{crypto::PublicKey, inbox::inbox_directory, StoragePath};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -13,7 +8,6 @@ use super::limits::{PATH_MAX_BYTES, PAYLOAD_MAX_BYTES};
 use crate::{
     client_server::inbox::client_ip_hash::ClientIpHashes,
     constants::{PRIVATE_ROOT, PUBLIC_ROOT},
-    persistence::sql::like_pattern::starts_with_pattern,
 };
 
 /// An inbox of a recipient: the path of a `.inbox` marker file under `/pub/`
@@ -146,46 +140,19 @@ impl std::fmt::Display for PingCursor {
 }
 
 /// Which of a recipient's pending pings a fetch asks for.
+///
+/// A fetch reads one inbox. Its cost then depends on that inbox alone, not
+/// on the pings in the recipient's other inboxes, and the session's right to
+/// read is one check of one path.
 #[derive(Debug)]
 pub(crate) struct FetchQuery {
-    /// Only the pings in this inbox, if set.
-    pub inbox: Option<InboxPath>,
+    /// The inbox to read.
+    pub inbox: InboxPath,
     /// Only the pings received after this position, if set.
     pub after: Option<PingCursor>,
     /// At most this many pings: 1 to
     /// [`FETCH_LIMIT_MAX`](super::limits::FETCH_LIMIT_MAX).
     pub limit: u32,
-}
-
-/// The paths a session's capabilities cover for one action, in the form the
-/// database filters pings by. It covers what
-/// [`Capabilities::permits`] covers: a directory scope covers every path
-/// inside it, and a file scope only itself.
-#[derive(Debug, Default)]
-pub(crate) struct PathScope {
-    /// `LIKE` patterns of the directory scopes, with `\`, `_`, and `%`
-    /// escaped so they match literally.
-    pub directory_patterns: Vec<String>,
-    /// The file scopes, matched exactly.
-    pub files: Vec<String>,
-}
-
-impl PathScope {
-    pub(crate) fn of(capabilities: &Capabilities, action: Action) -> Self {
-        let mut scope = Self::default();
-        for capability in capabilities.iter() {
-            if !capability.actions().contains(&action) {
-                continue;
-            }
-            let path = capability.scope().as_str();
-            if capability.scope().is_directory() {
-                scope.directory_patterns.push(starts_with_pattern(path));
-            } else {
-                scope.files.push(path.to_owned());
-            }
-        }
-        scope
-    }
 }
 
 /// An opaque string of 1 to [`PAYLOAD_MAX_BYTES`] UTF-8 bytes, stored and

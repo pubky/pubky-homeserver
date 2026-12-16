@@ -59,8 +59,7 @@ pub(crate) enum FetchError {
     /// longer than a fetch waits.
     #[error("the limit or the wait is out of range")]
     InvalidQuery,
-    /// The fetch asks for one inbox, and the session's capabilities don't
-    /// allow reading it.
+    /// The session's capabilities don't allow reading the inbox.
     #[error("the session may not read this inbox")]
     InboxNotPermitted,
     /// The grant or the recipient has the maximum number of waiting long

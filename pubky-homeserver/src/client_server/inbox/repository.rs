@@ -18,8 +18,8 @@ use super::{
     capacity::PendingCounts,
     notifier::PING_CHANNEL,
     types::{
-        AcceptedPing, Acknowledgment, FetchQuery, InboxPath, PathScope, PendingPing, PingCursor,
-        PingPayload, PingSubmission,
+        AcceptedPing, Acknowledgment, FetchQuery, InboxPath, PendingPing, PingCursor, PingPayload,
+        PingSubmission,
     },
 };
 
@@ -54,19 +54,20 @@ pub(crate) async fn lock_pending_ping_to_replace(
     transaction: &mut PgConnection,
     ping: &PingSubmission,
 ) -> Result<bool, sqlx::Error> {
-    let pending_ping: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM inbox_pings
-         WHERE sender_pubky = $1 AND recipient_pubky = $2 AND path = $3
-           AND expires_at > now()
-         FOR UPDATE",
-    )
-    .bind(ping.sender.z32())
-    .bind(ping.recipient.z32())
-    .bind(ping.inbox.as_str())
-    .fetch_optional(transaction)
-    .await?;
+    let pending_ping: Option<i32> = sqlx::query_scalar(LOCK_PENDING_PING_TO_REPLACE)
+        .bind(ping.sender.z32())
+        .bind(ping.recipient.z32())
+        .bind(ping.inbox.as_str())
+        .fetch_optional(transaction)
+        .await?;
     Ok(pending_ping.is_some())
 }
+
+/// The statement of [`lock_pending_ping_to_replace`].
+const LOCK_PENDING_PING_TO_REPLACE: &str = "SELECT 1 FROM inbox_pings
+     WHERE sender_pubky = $1 AND recipient_pubky = $2 AND path = $3
+       AND expires_at > now()
+     FOR UPDATE";
 
 /// Whether `recipient`'s `inbox` is open: `recipient` is a user of this
 /// homeserver who isn't disabled and has a `.inbox` marker file there.
@@ -245,34 +246,39 @@ pub(crate) async fn notify_recipient(
     Ok(())
 }
 
-/// Returns the unexpired pings for `recipient` that `query` asks for and
-/// that lie in `scope`, oldest first. Expired pings are excluded even if
-/// cleanup hasn't deleted them yet.
+/// The statement of [`fetch_pending_pings`].
+///
+/// Every condition but the expiry is a condition on the index
+/// `inbox_pings_receive_order_idx`, so the statement reads only the rows it
+/// returns, however many pings the inbox or the recipient holds. The cursor
+/// is written with `coalesce` for that reason: PostgreSQL can reuse one plan
+/// for all parameters, and in that plan `$3 IS NULL OR ...` would be checked
+/// on every row of the inbox instead.
+const FETCH_PENDING_PINGS: &str =
+    "SELECT row_id, sender_pubky, path, revision, received_at, expires_at, payload
+     FROM inbox_pings
+     WHERE recipient_pubky = $1 AND path = $2 AND expires_at > now()
+       AND (received_at, row_id)
+           > (coalesce($3::timestamptz, '-infinity'), coalesce($4::bigint, 0))
+     ORDER BY received_at, row_id
+     LIMIT $5";
+
+/// Returns the unexpired pings in `recipient`'s inbox that `query` asks for,
+/// oldest first. Expired pings are excluded even if cleanup hasn't deleted
+/// them yet.
 pub(crate) async fn fetch_pending_pings(
     db: &PgPool,
     recipient: &PublicKey,
-    scope: &PathScope,
     query: &FetchQuery,
 ) -> Result<Vec<PendingPing>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT row_id, sender_pubky, path, revision, received_at, expires_at, payload
-         FROM inbox_pings
-         WHERE recipient_pubky = $1 AND expires_at > now()
-           AND (path LIKE ANY($2) OR path = ANY($3))
-           AND ($4::text IS NULL OR path = $4)
-           AND ($5::timestamptz IS NULL OR (received_at, row_id) > ($5, $6))
-         ORDER BY received_at, row_id
-         LIMIT $7",
-    )
-    .bind(recipient.z32())
-    .bind(&scope.directory_patterns)
-    .bind(&scope.files)
-    .bind(query.inbox.as_ref().map(InboxPath::as_str))
-    .bind(query.after.map(PingCursor::received_at))
-    .bind(query.after.map(PingCursor::row_id))
-    .bind(i64::from(query.limit))
-    .fetch_all(db)
-    .await
+    sqlx::query_as(FETCH_PENDING_PINGS)
+        .bind(recipient.z32())
+        .bind(query.inbox.as_str())
+        .bind(query.after.map(PingCursor::received_at))
+        .bind(query.after.map(PingCursor::row_id))
+        .bind(i64::from(query.limit))
+        .fetch_all(db)
+        .await
 }
 
 /// Deletes the acknowledged pings of `recipient` whose current revision
@@ -313,10 +319,8 @@ pub(crate) async fn delete_acknowledged_pings(
 
 #[cfg(test)]
 mod tests {
-    use pubky_common::{
-        capabilities::{Action, Capabilities, Capability},
-        crypto::Keypair,
-    };
+    use pubky_common::crypto::Keypair;
+    use serde_json::Value;
 
     use super::*;
     use crate::client_server::inbox::client_ip_hash::IpHashPepper;
@@ -325,15 +329,17 @@ mod tests {
         Keypair::random().public_key()
     }
 
-    /// A fetch of all pending pings a scope covers.
-    const EVERY_PING: FetchQuery = FetchQuery {
-        inbox: None,
-        after: None,
-        limit: 100,
-    };
-
     fn inbox() -> InboxPath {
         InboxPath::parse("/pub/test.app/.inbox").unwrap()
+    }
+
+    /// A fetch of the first 100 pending pings in [`inbox`].
+    fn every_ping() -> FetchQuery {
+        FetchQuery {
+            inbox: inbox(),
+            after: None,
+            limit: 100,
+        }
     }
 
     async fn store_ping_from(db: &PgPool, recipient: &PublicKey, client_ip: &str) {
@@ -358,43 +364,116 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn a_fetch_returns_the_pings_the_capabilities_permit_reading_and_no_others() {
+    async fn a_fetch_returns_the_pings_of_one_inbox_of_one_recipient() {
         let (_context, db) = crate::client_server::inbox::test_database().await;
         let recipient = random_identity();
-        for path in [
-            "/pub/a_b%/.inbox",
-            // Matches the first scope only if `_` and `%` act as wildcards.
-            "/pub/aXbYZ/.inbox",
-            "/priv/file/.inbox",
-            // Next to the file scope, but not it.
-            "/priv/file/deeper/.inbox",
-            "/pub/write-only/.inbox",
-        ] {
-            store_ping(
-                &db,
-                &recipient,
-                InboxPath::parse(path).unwrap(),
-                "203.0.113.7",
-            )
-            .await;
-        }
-        let capabilities: Capabilities = "/pub/a_b%/:rw,/priv/file/.inbox:r,/pub/write-only/:w"
-            .parse()
-            .unwrap();
-        let readable = |capabilities: &Capabilities| PathScope::of(capabilities, Action::Read);
+        let other_inbox = InboxPath::parse("/pub/test.app/other/.inbox").unwrap();
+        store_ping_from(&db, &recipient, "203.0.113.7").await;
+        store_ping(&db, &recipient, other_inbox, "203.0.113.7").await;
+        store_ping_from(&db, &random_identity(), "203.0.113.7").await;
 
-        let fetched = fetch_pending_pings(&db, &recipient, &readable(&capabilities), &EVERY_PING)
+        let fetched = fetch_pending_pings(&db, &recipient, &every_ping())
             .await
             .unwrap();
-        let inboxes: Vec<&str> = fetched.iter().map(|ping| ping.inbox.as_str()).collect();
-        assert_eq!(inboxes, ["/pub/a_b%/.inbox", "/priv/file/.inbox"]);
 
-        let no_capabilities = readable(&Capabilities::default());
-        let without_capabilities =
-            fetch_pending_pings(&db, &recipient, &no_capabilities, &EVERY_PING)
+        let inboxes: Vec<&str> = fetched.iter().map(|ping| ping.inbox.as_str()).collect();
+        assert_eq!(inboxes, [inbox().as_str()]);
+    }
+
+    /// The plan PostgreSQL reuses for all parameters of `statement`, whose
+    /// parameters have the types `parameter_types`, as `EXPLAIN` reports it.
+    /// Sequential and bitmap scans are off, because the planner prefers them
+    /// on a table as small as a test's.
+    async fn reused_plan(
+        transaction: &mut PgConnection,
+        statement: &str,
+        parameter_types: &str,
+        arguments: &str,
+    ) -> Value {
+        for setting in [
+            "SET LOCAL plan_cache_mode = force_generic_plan",
+            "SET LOCAL enable_seqscan = off",
+            "SET LOCAL enable_bitmapscan = off",
+        ] {
+            sqlx::query(setting)
+                .execute(&mut *transaction)
                 .await
                 .unwrap();
-        assert!(without_capabilities.is_empty());
+        }
+        sqlx::query(&format!(
+            "PREPARE explained({parameter_types}) AS {statement}"
+        ))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        sqlx::query_scalar(&format!(
+            "EXPLAIN (FORMAT JSON) EXECUTE explained({arguments})"
+        ))
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap()
+    }
+
+    /// The scan of `inbox_pings_receive_order_idx` in `plan`.
+    fn receive_order_index_scan(plan: &Value) -> &Value {
+        fn find(node: &Value) -> Option<&Value> {
+            if node["Index Name"] == "inbox_pings_receive_order_idx" {
+                return Some(node);
+            }
+            node["Plans"].as_array()?.iter().find_map(find)
+        }
+        find(&plan[0]["Plan"])
+            .unwrap_or_else(|| panic!("no scan of the receive-order index in {plan:#}"))
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_fetch_finds_its_inbox_and_its_cursor_in_the_index() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let mut transaction = db.begin().await.unwrap();
+
+        let plan = reused_plan(
+            &mut transaction,
+            FETCH_PENDING_PINGS,
+            "text, text, timestamptz, bigint, bigint",
+            "'recipient', '/pub/test.app/.inbox', NULL, NULL, 100",
+        )
+        .await;
+
+        // A condition in `Filter` is checked on every row the index returns:
+        // on every ping of the inbox, or of the recipient.
+        let scan = receive_order_index_scan(&plan);
+        let index_condition = scan["Index Cond"].as_str().unwrap();
+        assert!(index_condition.contains("path = $2"), "{scan:#}");
+        assert!(index_condition.contains("received_at"), "{scan:#}");
+        assert_eq!(scan["Filter"], "(expires_at > now())", "{scan:#}");
+    }
+
+    /// Where most inboxes hold about one ping, PostgreSQL rates the
+    /// receive-order index as cheap as the unique one for a statement that
+    /// looks for one sender's ping, and can use it. The test takes the
+    /// unique index away to see what the statement does then.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn the_receive_order_index_finds_one_senders_ping_without_reading_the_inbox() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let mut transaction = db.begin().await.unwrap();
+        sqlx::query("ALTER TABLE inbox_pings DROP CONSTRAINT inbox_pings_path_unique")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+
+        let plan = reused_plan(
+            &mut transaction,
+            LOCK_PENDING_PING_TO_REPLACE,
+            "text, text, text",
+            "'sender', 'recipient', '/pub/test.app/.inbox'",
+        )
+        .await;
+
+        let scan = receive_order_index_scan(&plan);
+        let index_condition = scan["Index Cond"].as_str().unwrap();
+        assert!(index_condition.contains("sender_pubky = $1"), "{scan:#}");
     }
 
     #[tokio::test]
@@ -568,8 +647,7 @@ mod tests {
         let mut began_second = db.begin().await.unwrap();
         lock_and_store_ping(&mut began_second, &recipient, "committed first").await;
         began_second.commit().await.unwrap();
-        let everything = PathScope::of(&Capabilities::from(vec![Capability::root()]), Action::Read);
-        let seen = fetch_pending_pings(&db, &recipient, &everything, &EVERY_PING)
+        let seen = fetch_pending_pings(&db, &recipient, &every_ping())
             .await
             .unwrap();
 
@@ -578,9 +656,9 @@ mod tests {
 
         let after_seen = FetchQuery {
             after: Some(PingCursor::of(seen[0].received_at, seen[0].row_id)),
-            ..EVERY_PING
+            ..every_ping()
         };
-        let newer = fetch_pending_pings(&db, &recipient, &everything, &after_seen)
+        let newer = fetch_pending_pings(&db, &recipient, &after_seen)
             .await
             .unwrap();
         let payloads: Vec<_> = newer.iter().map(|ping| ping.payload.as_deref()).collect();
@@ -598,33 +676,24 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let everything = PathScope::of(&Capabilities::from(vec![Capability::root()]), Action::Read);
 
-        let first = fetch_pending_pings(
-            &db,
-            &recipient,
-            &everything,
-            &FetchQuery {
-                limit: 1,
-                ..EVERY_PING
-            },
-        )
-        .await
-        .unwrap();
+        let first_only = FetchQuery {
+            limit: 1,
+            ..every_ping()
+        };
+        let first = fetch_pending_pings(&db, &recipient, &first_only)
+            .await
+            .unwrap();
         assert_eq!(first.len(), 1);
 
-        let second = fetch_pending_pings(
-            &db,
-            &recipient,
-            &everything,
-            &FetchQuery {
-                after: Some(PingCursor::of(first[0].received_at, first[0].row_id)),
-                limit: 1,
-                ..EVERY_PING
-            },
-        )
-        .await
-        .unwrap();
+        let next_after_first = FetchQuery {
+            after: Some(PingCursor::of(first[0].received_at, first[0].row_id)),
+            limit: 1,
+            ..every_ping()
+        };
+        let second = fetch_pending_pings(&db, &recipient, &next_after_first)
+            .await
+            .unwrap();
         assert_eq!(second.len(), 1);
         assert_ne!(second[0].row_id, first[0].row_id);
     }

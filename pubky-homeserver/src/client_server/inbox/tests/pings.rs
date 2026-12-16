@@ -29,6 +29,25 @@ async fn sender_and_recipient(app: &TestApp) -> (TestSender, TestRecipient) {
     (sender, recipient)
 }
 
+/// The paths of the pings in a fetch response, in order.
+fn paths_of(response_body: &Value) -> Vec<String> {
+    strings_of(response_body, "path")
+}
+
+/// The payloads of the pings in a fetch response, in order.
+fn payloads_of(response_body: &Value) -> Vec<String> {
+    strings_of(response_body, "payload")
+}
+
+fn strings_of(response_body: &Value, field: &str) -> Vec<String> {
+    response_body["pings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ping| ping[field].as_str().unwrap().to_owned())
+        .collect()
+}
+
 async fn send_ok(app: &TestApp, sender: &TestSender, ping: &Value) -> Value {
     let response = app.send_ping(sender, ping).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
@@ -308,21 +327,14 @@ async fn a_second_ping_to_an_inbox_replaces_the_first_and_an_outdated_acknowledg
 #[pubky_test_utils::test]
 async fn pings_are_returned_oldest_first_up_to_the_limit() {
     let app = TestApp::new().await;
-    let (sender, recipient) = sender_and_recipient(&app).await;
-    for name in ["a", "b", "c"] {
-        app.open_inbox(&recipient, &inbox_path(name)).await;
-        send_ok(&app, &sender, &ping(&recipient, name, name)).await;
+    let recipient = app.sign_up_recipient().await;
+    for payload in ["first", "second", "third"] {
+        send_ok(&app, &TestSender::new(), &ping(&recipient, "s1", payload)).await;
     }
 
-    let response = app.fetch(&recipient.grant_token, "?limit=2").await;
+    let response = app.fetch(&recipient.grant_token, "limit=2").await;
 
-    let paths: Vec<&str> = response.body["pings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|ping| ping["path"].as_str().unwrap())
-        .collect();
-    assert_eq!(paths, [inbox_path("a"), inbox_path("b")]);
+    assert_eq!(payloads_of(&response.body), ["first", "second"]);
 }
 
 #[tokio::test]
@@ -379,17 +391,17 @@ async fn invalid_sends_and_fetches_are_rejected() {
     assert_eq!(response.status, StatusCode::BAD_REQUEST);
     assert_eq!(response.error_code(), "invalid_request");
 
-    for query in [
-        "?limit=0",
-        "?limit=101",
-        "?wait=26",
-        "?other=1",
-        "?after=abc",
-        "?after=-1",
+    for parameters in [
+        "limit=0",
+        "limit=101",
+        "wait=26",
+        "other=1",
+        "after=abc",
+        "after=-1",
     ] {
-        let response = app.fetch(&recipient.grant_token, query).await;
-        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{query}");
-        assert_eq!(response.error_code(), "invalid_request", "{query}");
+        let response = app.fetch(&recipient.grant_token, parameters).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{parameters}");
+        assert_eq!(response.error_code(), "invalid_request", "{parameters}");
     }
 }
 
@@ -840,7 +852,7 @@ async fn a_waiting_fetch_wakes_when_a_ping_arrives() {
     let waiting = tokio::spawn({
         let app = Arc::clone(&app);
         let recipient = Arc::clone(&recipient);
-        async move { app.fetch(&recipient.grant_token, "?wait=20").await }
+        async move { app.fetch(&recipient.grant_token, "wait=20").await }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiting.is_finished(), "the fetch waits for a ping");
@@ -861,7 +873,7 @@ async fn a_waiting_fetch_finds_a_ping_whose_notification_was_lost_when_its_wait_
     let waiting = tokio::spawn({
         let app = Arc::clone(&app);
         let recipient = Arc::clone(&recipient);
-        async move { app.fetch(&recipient.grant_token, "?wait=2").await }
+        async move { app.fetch(&recipient.grant_token, "wait=2").await }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -879,7 +891,7 @@ async fn a_lost_listener_connection_wakes_the_waiting_fetches() {
     let waiting = tokio::spawn({
         let app = Arc::clone(&app);
         let recipient = Arc::clone(&recipient);
-        async move { app.fetch(&recipient.grant_token, "?wait=20").await }
+        async move { app.fetch(&recipient.grant_token, "wait=20").await }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     app.store_ping_without_notification(&recipient).await;
@@ -907,7 +919,7 @@ async fn a_waiting_fetch_times_out_with_an_empty_list() {
     let app = TestApp::new().await;
     let recipient = app.sign_up_recipient().await;
 
-    let response = app.fetch(&recipient.grant_token, "?wait=1").await;
+    let response = app.fetch(&recipient.grant_token, "wait=1").await;
 
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.body["pings"], json!([]));
@@ -922,7 +934,7 @@ async fn a_waiting_fetch_of_a_revoked_grant_gets_no_pings() {
     let waiting = tokio::spawn({
         let app = Arc::clone(&app);
         let recipient = Arc::clone(&recipient);
-        async move { app.fetch(&recipient.grant_token, "?wait=20").await }
+        async move { app.fetch(&recipient.grant_token, "wait=20").await }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -950,7 +962,7 @@ async fn shutdown_ends_waiting_fetches() {
     let waiting = tokio::spawn({
         let app = Arc::clone(&app);
         let recipient = Arc::clone(&recipient);
-        async move { app.fetch(&recipient.grant_token, "?wait=25").await }
+        async move { app.fetch(&recipient.grant_token, "wait=25").await }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -973,12 +985,12 @@ async fn a_long_poll_beyond_the_limit_is_rejected_while_the_oldest_is_young() {
         .map(|_| {
             let app = Arc::clone(&app);
             let recipient = Arc::clone(&recipient);
-            tokio::spawn(async move { app.fetch(&recipient.grant_token, "?wait=20").await })
+            tokio::spawn(async move { app.fetch(&recipient.grant_token, "wait=20").await })
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let rejected = app.fetch(&recipient.grant_token, "?wait=20").await;
+    let rejected = app.fetch(&recipient.grant_token, "wait=20").await;
 
     assert_eq!(rejected.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(rejected.error_code(), "rate_limited");
@@ -1212,15 +1224,21 @@ async fn a_sender_can_only_send_to_inboxes_its_grant_may_write() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn an_app_fetches_only_the_pings_its_grant_may_read() {
+async fn an_app_fetches_only_from_the_inboxes_its_grant_may_read() {
     let app = TestApp::new().await;
     let (sender, recipient) = sender_and_recipient(&app).await;
-    for path in [
-        "/pub/test.app/a/.inbox",
-        "/pub/other.app/b/.inbox",
-        "/priv/test.app/c/.inbox",
-        "/pub/test.app_evil/d/.inbox",
-    ] {
+    let in_a_readable_directory = "/pub/test.app/a/.inbox";
+    let a_readable_file = "/priv/test.app/c/.inbox";
+    let in_a_write_only_directory = "/pub/other.app/b/.inbox";
+    // Shares a prefix with the readable directory, but isn't inside it.
+    let next_to_the_readable_directory = "/pub/test.app_evil/d/.inbox";
+    let inboxes = [
+        in_a_readable_directory,
+        a_readable_file,
+        in_a_write_only_directory,
+        next_to_the_readable_directory,
+    ];
+    for path in inboxes {
         app.open_inbox(&recipient, path).await;
         send_ok(
             &app,
@@ -1234,21 +1252,21 @@ async fn an_app_fetches_only_the_pings_its_grant_may_read() {
             &recipient.root,
             vec![
                 Capability::read("/pub/test.app/").unwrap(),
-                Capability::read("/priv/test.app/c/.inbox").unwrap(),
+                Capability::read(a_readable_file).unwrap(),
                 Capability::write("/pub/other.app/").unwrap(),
             ],
         )
         .await;
 
-    let fetched = app.fetch(&scoped, "").await;
-
-    let paths: Vec<&str> = fetched.body["pings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|ping| ping["path"].as_str().unwrap())
-        .collect();
-    assert_eq!(paths, ["/pub/test.app/a/.inbox", "/priv/test.app/c/.inbox"]);
+    for path in [in_a_readable_directory, a_readable_file] {
+        let fetched = app.fetch_path(&scoped, path, "").await;
+        assert_eq!(paths_of(&fetched.body), [path]);
+    }
+    for path in [in_a_write_only_directory, next_to_the_readable_directory] {
+        let rejected = app.fetch_path(&scoped, path, "").await;
+        assert_eq!(rejected.status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(rejected.error_code(), "path_not_permitted", "{path}");
+    }
 }
 
 #[tokio::test]
@@ -1293,14 +1311,14 @@ async fn long_polls_are_limited_per_app() {
         .map(|_| {
             let app = Arc::clone(&app);
             let recipient = Arc::clone(&recipient);
-            tokio::spawn(async move { app.fetch(&recipient.grant_token, "?wait=20").await })
+            tokio::spawn(async move { app.fetch(&recipient.grant_token, "wait=20").await })
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let other = tokio::spawn({
         let app = Arc::clone(&app);
-        async move { app.fetch(&other_app, "?wait=1").await }
+        async move { app.fetch(&other_app, "wait=1").await }
     });
 
     let other = other.await.unwrap();
@@ -1362,47 +1380,34 @@ async fn deleting_a_user_deletes_the_pings_to_them() {
     assert_eq!(app.count_rows("inbox_pings").await, 0);
 }
 
-/// The paths of the pings in a fetch response, in order.
-fn paths_of(response_body: &Value) -> Vec<String> {
-    response_body["pings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|ping| ping["path"].as_str().unwrap().to_owned())
-        .collect()
-}
-
 #[tokio::test]
 #[pubky_test_utils::test]
 async fn a_fetch_after_a_cursor_returns_only_newer_pings() {
     let app = TestApp::new().await;
-    let (sender, recipient) = sender_and_recipient(&app).await;
-    for name in ["a", "b", "c"] {
-        app.open_inbox(&recipient, &inbox_path(name)).await;
-        send_ok(&app, &sender, &ping(&recipient, name, "x")).await;
+    let recipient = app.sign_up_recipient().await;
+    let first_sender = TestSender::new();
+    send_ok(&app, &first_sender, &ping(&recipient, "s1", "first")).await;
+    for payload in ["second", "third"] {
+        send_ok(&app, &TestSender::new(), &ping(&recipient, "s1", payload)).await;
     }
-    let first_page = app.fetch(&recipient.grant_token, "?limit=2").await;
-    assert_eq!(
-        paths_of(&first_page.body),
-        [inbox_path("a"), inbox_path("b")]
-    );
+    let first_page = app.fetch(&recipient.grant_token, "limit=2").await;
+    assert_eq!(payloads_of(&first_page.body), ["first", "second"]);
     let cursor = first_page.body["pings"][1]["cursor"].as_str().unwrap();
 
     // Nothing was acknowledged, and the fetch still moves on.
     let second_page = app
-        .fetch(&recipient.grant_token, &format!("?after={cursor}"))
+        .fetch(&recipient.grant_token, &format!("after={cursor}"))
         .await;
-    assert_eq!(paths_of(&second_page.body), [inbox_path("c")]);
+    assert_eq!(payloads_of(&second_page.body), ["third"]);
 
     // A replaced ping moves behind the cursor, so the client sees the new
     // version.
-    send_ok(&app, &sender, &ping(&recipient, "a", "newer")).await;
+    send_ok(&app, &first_sender, &ping(&recipient, "s1", "newer")).await;
     let cursor = second_page.body["pings"][0]["cursor"].as_str().unwrap();
     let third_page = app
-        .fetch(&recipient.grant_token, &format!("?after={cursor}"))
+        .fetch(&recipient.grant_token, &format!("after={cursor}"))
         .await;
-    assert_eq!(paths_of(&third_page.body), [inbox_path("a")]);
-    assert_eq!(third_page.body["pings"][0]["payload"], "newer");
+    assert_eq!(payloads_of(&third_page.body), ["newer"]);
 }
 
 #[tokio::test]
@@ -1421,7 +1426,7 @@ async fn a_waiting_fetch_after_a_cursor_wakes_only_for_newer_pings() {
         let app = Arc::clone(&app);
         let recipient = Arc::clone(&recipient);
         async move {
-            app.fetch(&recipient.grant_token, &format!("?wait=20&after={cursor}"))
+            app.fetch(&recipient.grant_token, &format!("wait=20&after={cursor}"))
                 .await
         }
     });
@@ -1443,7 +1448,7 @@ async fn a_waiting_fetch_after_a_cursor_wakes_only_for_newer_pings() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn a_fetch_can_be_limited_to_one_inbox_the_session_may_read() {
+async fn a_fetch_reads_the_one_inbox_it_names() {
     let app = TestApp::new().await;
     let (sender, recipient) = sender_and_recipient(&app).await;
     app.open_inbox(&recipient, &inbox_path("s2")).await;
@@ -1451,27 +1456,23 @@ async fn a_fetch_can_be_limited_to_one_inbox_the_session_may_read() {
     send_ok(&app, &sender, &ping(&recipient, "s2", "x")).await;
 
     let one_inbox = app
-        .fetch(
-            &recipient.grant_token,
-            &format!("?path={}", inbox_path("s2")),
-        )
+        .fetch_path(&recipient.grant_token, &inbox_path("s2"), "")
         .await;
     assert_eq!(paths_of(&one_inbox.body), [inbox_path("s2")]);
 
-    let not_an_inbox = app
-        .fetch(&recipient.grant_token, "?path=/pub/test.app/s2/")
-        .await;
-    assert_eq!(not_an_inbox.error_code(), "invalid_path");
-
-    let other_app = app
-        .grant_session_with(
-            &recipient.root,
-            vec![Capability::read("/pub/other.app/").unwrap()],
+    let without_an_inbox = app
+        .request(
+            Method::GET,
+            "/inbox/pings",
+            Some(&recipient.grant_token),
+            None,
         )
         .await;
-    let outside_the_grant = app
-        .fetch(&other_app, &format!("?path={}", inbox_path("s2")))
+    assert_eq!(without_an_inbox.status, StatusCode::BAD_REQUEST);
+    assert_eq!(without_an_inbox.error_code(), "invalid_request");
+
+    let not_an_inbox = app
+        .fetch_path(&recipient.grant_token, "/pub/test.app/s2/", "")
         .await;
-    assert_eq!(outside_the_grant.status, StatusCode::FORBIDDEN);
-    assert_eq!(outside_the_grant.error_code(), "path_not_permitted");
+    assert_eq!(not_an_inbox.error_code(), "invalid_path");
 }

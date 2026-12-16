@@ -16,7 +16,7 @@
 //!
 //! - **Receive** with your own session: [`PubkySession::inbox`] returns an
 //!   [`Inbox`] that opens and closes inboxes, and fetches and acknowledges the
-//!   pings your capabilities cover.
+//!   pings in the inboxes your capabilities cover.
 //! - **Send** with [`Inbox::send`]. It finds the recipient's homeserver and
 //!   sends the ping there, signed with your grant. You don't need an account
 //!   or a session there.
@@ -83,8 +83,8 @@ pub struct ReceivedPing {
     pub expires_at: String,
     /// The payload exactly as the sender submitted it, if it had one.
     pub payload: Option<String>,
-    /// The ping's position in the order you receive pings in. Pass it as
-    /// [`FetchOptions::after`] to fetch the pings after this one. Opaque:
+    /// The ping's position in the order its inbox returns pings in. Pass it
+    /// as [`FetchOptions::after`] to fetch the pings after this one. Opaque:
     /// don't parse or compare it.
     pub cursor: String,
 }
@@ -117,10 +117,6 @@ pub struct FetchOptions {
     /// [`MAX_FETCH_WAIT`], rounded up to whole seconds. `None` returns at
     /// once.
     pub wait: Option<Duration>,
-    /// Only the pings in this inbox: a directory such as `/pub/example.com/`,
-    /// ending in `/`. `None` returns pings from every inbox the session may
-    /// read.
-    pub inbox: Option<String>,
     /// Only the pings after the one with this [`ReceivedPing::cursor`]. Use
     /// it to read past pings you haven't acknowledged. `None` starts at the
     /// oldest pending ping.
@@ -192,10 +188,10 @@ fn whole_seconds_rounded_up(duration: Duration) -> u64 {
 
 /// **Experimental:** expect breaking changes in any release.
 ///
-/// Your inbox through your grant session: receive the pings your
-/// capabilities cover, and send pings to other users.
+/// Your inboxes through your grant session: receive the pings in the
+/// inboxes your capabilities cover, and send pings to other users.
 ///
-/// Run one receive loop per app: fetch, handle the pings, then acknowledge
+/// Run one receive loop per inbox: fetch, handle the pings, then acknowledge
 /// them. Reading doesn't remove pings, and acknowledging removes them for
 /// every device.
 #[derive(Clone, Debug)]
@@ -312,9 +308,12 @@ impl Inbox {
         read_json_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox send response").await
     }
 
-    /// Returns the pending pings this session may read, oldest first. With
-    /// [`FetchOptions::wait`], waits up to that long for a ping when none is
-    /// pending.
+    /// Returns the pending pings in the inbox in the directory `inbox`, such
+    /// as `/pub/example.com/`, oldest first. With [`FetchOptions::wait`],
+    /// waits up to that long for a ping when none is pending.
+    ///
+    /// A fetch reads one inbox. To receive from several, run one fetch loop
+    /// for each.
     ///
     /// Fetching doesn't remove pings: until you acknowledge them, the next
     /// fetch returns them again. To read past them, set
@@ -330,7 +329,7 @@ impl Inbox {
     ///   with status 401 for a signed-out session.
     /// - Transport errors, and [`RequestError::Oversized`] or
     ///   [`RequestError::DecodeJson`] for unexpected responses.
-    pub async fn fetch(&self, options: FetchOptions) -> Result<Vec<ReceivedPing>> {
+    pub async fn fetch(&self, inbox: &str, options: FetchOptions) -> Result<Vec<ReceivedPing>> {
         if options.wait.is_some_and(|wait| wait > MAX_FETCH_WAIT) {
             return Err(RequestError::Validation {
                 message: format!("an inbox fetch waits at most {MAX_FETCH_WAIT:?}"),
@@ -340,14 +339,12 @@ impl Inbox {
         let mut url = self.endpoint(wire::PINGS_ROUTE)?;
         {
             let mut query = url.query_pairs_mut();
+            query.append_pair("path", &marker_path(inbox)?);
             if let Some(limit) = options.limit {
                 query.append_pair("limit", &limit.to_string());
             }
             if let Some(wait) = options.wait {
                 query.append_pair("wait", &whole_seconds_rounded_up(wait).to_string());
-            }
-            if let Some(inbox) = &options.inbox {
-                query.append_pair("path", &marker_path(inbox)?);
             }
             if let Some(after) = &options.after {
                 query.append_pair("after", after);

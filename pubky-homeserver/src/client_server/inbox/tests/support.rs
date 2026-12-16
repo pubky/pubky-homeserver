@@ -292,18 +292,32 @@ impl TestApp {
             .await
     }
 
-    /// Fetches with `query`, for example `?wait=5`.
-    pub async fn fetch(&self, grant_token: &str, query: &str) -> TestResponse {
+    /// Fetches from the [`DEFAULT_INBOX`] with the other `parameters` of the
+    /// query, for example `wait=5&limit=1`, or none.
+    pub async fn fetch(&self, grant_token: &str, parameters: &str) -> TestResponse {
+        self.fetch_path(grant_token, &inbox_path(DEFAULT_INBOX), parameters)
+            .await
+    }
+
+    /// Fetches from the inbox whose `.inbox` file is at `marker_path`, with
+    /// the other `parameters` of the query.
+    pub async fn fetch_path(
+        &self,
+        grant_token: &str,
+        marker_path: &str,
+        parameters: &str,
+    ) -> TestResponse {
         self.request(
             Method::GET,
-            &format!("/inbox/pings{query}"),
+            &format!("/inbox/pings?path={marker_path}&{parameters}"),
             Some(grant_token),
             None,
         )
         .await
     }
 
-    /// The pending pings of the recipient, fetched at once.
+    /// The pending pings in the recipient's [`DEFAULT_INBOX`], fetched at
+    /// once.
     pub async fn pending(&self, recipient: &TestRecipient) -> Vec<Value> {
         let response = self.fetch(&recipient.grant_token, "").await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);

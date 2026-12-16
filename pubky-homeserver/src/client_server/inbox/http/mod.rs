@@ -220,8 +220,8 @@ struct FetchParameters {
     limit: Option<u32>,
     /// Seconds to wait for a ping if none is pending, 0 to 25. Defaults to 0.
     wait: Option<u32>,
-    /// Only the pings in the inbox at this path.
-    path: Option<String>,
+    /// The inbox to fetch from: the path of its `.inbox` file.
+    path: String,
     /// Only the pings after the one with this `cursor`.
     after: Option<String>,
 }
@@ -230,12 +230,7 @@ impl FetchParameters {
     /// The query and the wait these parameters ask for, with the defaults
     /// applied. The service checks their ranges.
     fn into_query_and_wait(self) -> Result<(FetchQuery, Duration), ApiError> {
-        let inbox = self
-            .path
-            .as_deref()
-            .map(InboxPath::parse)
-            .transpose()
-            .map_err(|_| ApiError::invalid_path())?;
+        let inbox = InboxPath::parse(&self.path).map_err(|_| ApiError::invalid_path())?;
         let after = self
             .after
             .as_deref()
@@ -264,12 +259,11 @@ fn pending_ping_response(ping: PendingPing) -> wire::PendingPing {
     }
 }
 
-/// Returns only pings whose paths the session may read. Disabled users can
-/// still fetch their pings.
+/// Returns the pings in the inbox at `path`, which the session must be
+/// allowed to read. Disabled users can still fetch their pings.
 ///
-/// Pings a client leaves unacknowledged stay at the front of the receive
-/// order. `after` lets it read past them, and `path` read one inbox apart
-/// from the others.
+/// Pings a client leaves unacknowledged stay at the front of the inbox's
+/// receive order. `after` lets it read past them.
 async fn fetch_pings(
     State(routes): State<InboxRoutes>,
     RecipientSession(session): RecipientSession,

@@ -313,10 +313,13 @@ session
     })
     .await?;
 
-// Receive: wait up to 25 seconds, store, then acknowledge.
+// Receive from that inbox: wait up to 25 seconds, store, then acknowledge.
 let pings = session
     .inbox()
-    .fetch(FetchOptions { wait: Some(Duration::from_secs(25)), ..FetchOptions::default() })
+    .fetch(
+        "/pub/my-app/chat/",
+        FetchOptions { wait: Some(Duration::from_secs(25)), ..FetchOptions::default() },
+    )
     .await?;
 session.inbox().acknowledge(&pings).await?;
 # Ok(()) }

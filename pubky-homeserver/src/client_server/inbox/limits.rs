@@ -31,10 +31,10 @@ pub(crate) const SEND_BODY_MAX_BYTES: usize =
 pub(crate) const ACK_BODY_MAX_BYTES: usize = 64 * 1024;
 
 /// Long polls one grant, that is one app on one device, can have waiting at
-/// once. A newer one ends the oldest. An app usually runs one receive loop;
-/// the rest leaves room for loops per inbox and for a client that loses track
-/// of its requests. A waiting poll ends by itself after [`MAX_WAIT_SECONDS`],
-/// so leaked ones clean themselves up.
+/// once. A newer one ends the oldest. A fetch reads one inbox, so an app runs
+/// one receive loop per inbox; the rest leaves room for a client that loses
+/// track of its requests. A waiting poll ends by itself after
+/// [`MAX_WAIT_SECONDS`], so leaked ones clean themselves up.
 pub(crate) const MAX_LONG_POLLS_PER_GRANT: usize = 16;
 
 /// Long polls one recipient can have waiting at once, across all their apps

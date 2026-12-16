@@ -142,17 +142,19 @@ pings they have, and close inboxes, but can't open new ones.
 
 ## Receive pings
 
-Receive with your grant session. A fetch returns the pending pings in every
-inbox your grant may read, oldest first, at most 100 at a time:
+Receive with your grant session. A fetch reads one inbox: pass the inbox's
+directory, and get its pending pings, oldest first, at most 100 at a time:
 
 ```js
-const pings = await session.inbox.fetch({ waitSeconds: 25 });
+const pings = await session.inbox.fetch("/pub/example.com/chat/", { waitSeconds: 25 });
 ```
 
-With `waitSeconds`, the fetch returns as soon as a ping is pending, or after
-that time with an empty list. The maximum is 25 seconds; set your HTTP client
-timeout above it. To fetch from one inbox only, add
-`inbox: "/pub/example.com/chat/"`.
+With `waitSeconds`, the fetch returns as soon as a ping is pending in that
+inbox, or after that time with an empty list. The maximum is 25 seconds; set
+your HTTP client timeout above it.
+
+If your app has several inboxes, fetch each one on its own; see
+[Receive from several inboxes](#receive-from-several-inboxes).
 
 A received ping looks like this:
 
@@ -171,7 +173,7 @@ A received ping looks like this:
 - `sender` is the sender's public key in z-base-32.
 - `revision` identifies this version of the ping. When the sender replaces the
   ping, the new one has another revision.
-- `cursor` is the ping's position in the order you receive pings in; see
+- `cursor` is the ping's position in the order its inbox returns pings in; see
   [Read past unacknowledged pings](#read-past-unacknowledged-pings).
 - `expiresAt` is rounded down to the second, so a fetch can still return a
   ping for up to a second after it.
@@ -184,9 +186,9 @@ returns the same pings.
 Handle each ping, then acknowledge it:
 
 ```js
-async function receivePings(session, handle) {
+async function receivePings(session, inbox, handle) {
   while (true) {
-    const pings = await session.inbox.fetch({ waitSeconds: 25 });
+    const pings = await session.inbox.fetch(inbox, { waitSeconds: 25 });
     for (const ping of pings) {
       await handle(ping);
     }
@@ -203,7 +205,7 @@ In Rust:
 
 ```rust
 let options = FetchOptions { wait: Some(MAX_FETCH_WAIT), ..Default::default() };
-let pings = session.inbox().fetch(options).await?;
+let pings = session.inbox().fetch("/pub/example.com/chat/", options).await?;
 // Handle the pings.
 session.inbox().acknowledge(&pings).await?;
 ```
@@ -213,6 +215,16 @@ In a real client, also handle errors as described in
 
 A request acknowledges at most 100 pings. If you pass more, the SDKs send them
 in several requests, one after the other.
+
+### Receive from several inboxes
+
+Run one receive loop for each inbox, at the same time. A ping to one inbox
+doesn't end a fetch that waits on another.
+
+An app can have 16 fetches waiting at once, so it can wait on up to 16 inboxes
+per device; see [Limits on waiting fetches](#limits-on-waiting-fetches). If
+your app needs more inboxes than that, wait on the ones in use and fetch the
+others without `waitSeconds` from time to time.
 
 ### When to acknowledge
 
@@ -234,13 +246,14 @@ doesn't remove the newer version. You receive it on your next fetch.
 
 ### Read past unacknowledged pings
 
-Unacknowledged pings stay at the front of the order, so a fetch keeps returning
-them. To get the pings after them, pass the last ping's `cursor` as `after`:
+Unacknowledged pings stay at the front of their inbox's order, so a fetch keeps
+returning them. To get the pings after them, pass the last ping's `cursor` as
+`after`:
 
 ```js
 let after; // Undefined starts at the oldest pending ping.
 while (true) {
-  const pings = await session.inbox.fetch({ waitSeconds: 25, after });
+  const pings = await session.inbox.fetch(inbox, { waitSeconds: 25, after });
   // Handle the pings, and acknowledge the ones you handled.
   if (pings.length > 0) after = pings.at(-1).cursor;
 }
@@ -257,7 +270,7 @@ way.
 ### Run one receiver at a time
 
 Acknowledging removes a ping for all of the user's devices, and two receivers
-of one app handle every ping twice. So run one receive loop per app and
+of one inbox handle every ping twice. So run one receive loop per inbox and
 account:
 
 - **In a browser**, coordinate tabs so that only one runs the loop.

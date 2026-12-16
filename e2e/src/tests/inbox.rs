@@ -64,10 +64,13 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
         let inbox = recipient.inbox();
         async move {
             inbox
-                .fetch(FetchOptions {
-                    wait: Some(Duration::from_secs(10)),
-                    ..FetchOptions::default()
-                })
+                .fetch(
+                    CHAT_INBOX,
+                    FetchOptions {
+                        wait: Some(Duration::from_secs(10)),
+                        ..FetchOptions::default()
+                    },
+                )
                 .await
         }
     });
@@ -89,7 +92,7 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
     recipient.inbox().acknowledge(&pings).await.unwrap();
     let remaining = recipient
         .inbox()
-        .fetch(FetchOptions::default())
+        .fetch(CHAT_INBOX, FetchOptions::default())
         .await
         .unwrap();
     assert!(remaining.is_empty());
@@ -107,13 +110,21 @@ async fn a_user_pings_their_own_inbox() {
         .await
         .unwrap();
 
-    let pings = user.inbox().fetch(FetchOptions::default()).await.unwrap();
+    let pings = user
+        .inbox()
+        .fetch(CHAT_INBOX, FetchOptions::default())
+        .await
+        .unwrap();
     assert_eq!(pings.len(), 1);
     assert_eq!(pings[0].sender, user.public_key().z32());
     assert_eq!(pings[0].payload.as_deref(), Some("note to self"));
 
     user.inbox().acknowledge(&pings).await.unwrap();
-    let remaining = user.inbox().fetch(FetchOptions::default()).await.unwrap();
+    let remaining = user
+        .inbox()
+        .fetch(CHAT_INBOX, FetchOptions::default())
+        .await
+        .unwrap();
     assert!(remaining.is_empty());
 }
 
@@ -134,7 +145,7 @@ async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
 
     let pings = recipient
         .inbox()
-        .fetch(FetchOptions::default())
+        .fetch(CHAT_INBOX, FetchOptions::default())
         .await
         .unwrap();
     assert!(pings.is_empty());
@@ -150,55 +161,69 @@ async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
 
 #[tokio::test]
 #[pubky_testnet::test]
-async fn a_recipient_reads_one_inbox_and_past_unacknowledged_pings() {
+async fn a_recipient_reads_each_inbox_on_its_own_and_past_unacknowledged_pings() {
     const NEWS_INBOX: &str = "/pub/inbox.e2e/news/";
     let testnet = EphemeralTestnet::builder().build().await.unwrap();
     let homeserver = testnet.homeserver_app().public_key();
     let sender = sign_up(&testnet, &homeserver).await;
     let recipient = sign_up(&testnet, &homeserver).await;
-    recipient.inbox().open(NEWS_INBOX).await.unwrap();
+    let inbox = recipient.inbox();
+    inbox.open(NEWS_INBOX).await.unwrap();
     sender
         .inbox()
-        .send(&chat_ping(&recipient, "x"))
+        .send(&chat_ping(&recipient, "first in chat"))
         .await
         .unwrap();
     sender
         .inbox()
         .send(&OutgoingPing {
             inbox: NEWS_INBOX.into(),
-            ..chat_ping(&recipient, "y")
+            ..chat_ping(&recipient, "news")
         })
         .await
         .unwrap();
-    let inbox = recipient.inbox();
+    // A second sender, so that the chat inbox holds two pings.
+    inbox
+        .send(&chat_ping(&recipient, "second in chat"))
+        .await
+        .unwrap();
+    let payloads = |pings: &[ReceivedPing]| -> Vec<Option<String>> {
+        pings.iter().map(|ping| ping.payload.clone()).collect()
+    };
 
     let news = inbox
-        .fetch(FetchOptions {
-            inbox: Some(NEWS_INBOX.into()),
-            ..FetchOptions::default()
-        })
+        .fetch(NEWS_INBOX, FetchOptions::default())
         .await
         .unwrap();
-    assert_eq!(news.len(), 1);
+    assert_eq!(payloads(&news), [Some("news".to_owned())]);
     assert_eq!(news[0].inbox, NEWS_INBOX);
 
-    let oldest = inbox
-        .fetch(FetchOptions {
-            limit: Some(1),
-            ..FetchOptions::default()
-        })
+    let oldest_in_chat = inbox
+        .fetch(
+            CHAT_INBOX,
+            FetchOptions {
+                limit: Some(1),
+                ..FetchOptions::default()
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(oldest[0].inbox, CHAT_INBOX);
+    assert_eq!(
+        payloads(&oldest_in_chat),
+        [Some("first in chat".to_owned())]
+    );
     // Nothing was acknowledged, and the cursor still moves on.
     let after_oldest = inbox
-        .fetch(FetchOptions {
-            after: Some(oldest[0].cursor.clone()),
-            ..FetchOptions::default()
-        })
+        .fetch(
+            CHAT_INBOX,
+            FetchOptions {
+                after: Some(oldest_in_chat[0].cursor.clone()),
+                ..FetchOptions::default()
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(after_oldest, news);
+    assert_eq!(payloads(&after_oldest), [Some("second in chat".to_owned())]);
 }
 
 #[tokio::test]
@@ -214,7 +239,10 @@ async fn more_pings_than_one_request_takes_are_acknowledged_in_several() {
         .await
         .unwrap();
     let inbox = recipient.inbox();
-    let pending = inbox.fetch(FetchOptions::default()).await.unwrap();
+    let pending = inbox
+        .fetch(CHAT_INBOX, FetchOptions::default())
+        .await
+        .unwrap();
     // 100 pings fill a request. The homeserver ignores these, because their
     // revision isn't pending, and the pending ping needs a second request.
     let not_pending = ReceivedPing {
@@ -226,7 +254,10 @@ async fn more_pings_than_one_request_takes_are_acknowledged_in_several() {
 
     inbox.acknowledge(&pings).await.unwrap();
 
-    let remaining = inbox.fetch(FetchOptions::default()).await.unwrap();
+    let remaining = inbox
+        .fetch(CHAT_INBOX, FetchOptions::default())
+        .await
+        .unwrap();
     assert!(remaining.is_empty());
 }
 

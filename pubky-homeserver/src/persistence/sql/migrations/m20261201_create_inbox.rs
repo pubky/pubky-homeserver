@@ -11,7 +11,7 @@ use crate::persistence::sql::migration::MigrationTrait;
 /// senders aren't users here, and the inbox's limits key on the text.
 pub struct M20261201CreateInboxMigration;
 
-const CREATE_INBOX_SCHEMA: [&str; 9] = [
+const CREATE_INBOX_SCHEMA: [&str; 8] = [
     r#"
 -- Pending pings. The path is the inbox's .inbox marker file in the
 -- recipient's storage, and scopes the ping by capability like that file.
@@ -41,10 +41,20 @@ CREATE TABLE inbox_pings (
 )
 "#,
     r#"
--- Fetches read a recipient's pings in receive order. A recipient's pings get
+-- A fetch reads one inbox's pings in receive order. A recipient's pings get
 -- increasing receive times, so the time alone orders them; row_id only keeps
 -- the order stable if a step of the database clock ever gives two the same.
-CREATE INDEX inbox_pings_receive_order_idx ON inbox_pings (recipient_pubky, received_at, row_id)
+--
+-- The index also finds an inbox's pings for the limits per inbox and when
+-- the inbox is closed, and a recipient's pings for the limit per recipient.
+--
+-- sender_pubky is in it for the statements that look for one sender's ping
+-- in an inbox: a send's replacement lookup, and acknowledgments. Where most
+-- inboxes hold about one ping, PostgreSQL rates this index as cheap for them
+-- as the unique one. With the sender in it, it then finds the ping in the
+-- index, instead of reading every ping of the inbox.
+CREATE INDEX inbox_pings_receive_order_idx
+    ON inbox_pings (recipient_pubky, path, received_at, row_id, sender_pubky)
 "#,
     r#"
 CREATE INDEX inbox_pings_expires_at_idx ON inbox_pings (expires_at)
@@ -53,11 +63,6 @@ CREATE INDEX inbox_pings_expires_at_idx ON inbox_pings (expires_at)
 -- The limits per origin IP count an origin site's pending pings, and its
 -- networks' pings among them.
 CREATE INDEX inbox_pings_origin_site_idx ON inbox_pings (origin_site_hash)
-"#,
-    r#"
--- The per-inbox limits count an inbox's pending pings, and closing an inbox
--- deletes them.
-CREATE INDEX inbox_pings_inbox_idx ON inbox_pings (recipient_pubky, path)
 "#,
     r#"
 -- Closing an inbox, by deleting its .inbox marker file, deletes its pings in

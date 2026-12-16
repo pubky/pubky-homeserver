@@ -76,10 +76,6 @@ pub struct FetchOptions {
     /// Seconds to wait for a ping if none is pending, 0 to 25. Defaults to 0.
     #[tsify(optional)]
     pub wait_seconds: Option<u32>,
-    /// Only the pings in this inbox: a directory such as `/pub/example.com/`,
-    /// ending in `/`. Defaults to every inbox the session may read.
-    #[tsify(optional)]
-    pub inbox: Option<String>,
     /// Only the pings after the one with this `cursor`. Use it to read past
     /// pings you haven't acknowledged. Defaults to the oldest pending ping.
     #[tsify(optional)]
@@ -122,7 +118,7 @@ pub struct AcceptedPing {
 /// Your inbox through your grant session: open and close inboxes, receive the
 /// pings your capabilities cover, and send pings to other users.
 ///
-/// Run one receive loop per app: fetch, handle the pings, then acknowledge
+/// Run one receive loop per inbox: fetch, handle the pings, then acknowledge
 /// them.
 #[wasm_bindgen]
 pub struct Inbox(pub(crate) pubky::Inbox);
@@ -175,13 +171,21 @@ impl Inbox {
         })
     }
 
-    /// Pending pings this session may read, oldest first. With `waitSeconds`,
-    /// waits up to that long for a ping when none is pending.
+    /// Pending pings in the inbox in the directory `inbox`, such as
+    /// `/pub/example.com/`, oldest first. With `waitSeconds`, waits up to
+    /// that long for a ping when none is pending.
+    ///
+    /// A fetch reads one inbox. To receive from several, run one fetch loop
+    /// for each.
     ///
     /// Fetching doesn't remove pings: until you acknowledge them, the next
     /// fetch returns them again. To read past them, pass the last ping's
     /// `cursor` as `after`.
-    pub async fn fetch(&self, options: Option<Ts<FetchOptions>>) -> JsResult<Ts<ReceivedPings>> {
+    pub async fn fetch(
+        &self,
+        inbox: String,
+        options: Option<Ts<FetchOptions>>,
+    ) -> JsResult<Ts<ReceivedPings>> {
         let options = options
             .as_ref()
             .map(deserialize_ts)
@@ -189,14 +193,16 @@ impl Inbox {
             .unwrap_or_default();
         let pings = self
             .0
-            .fetch(pubky::FetchOptions {
-                limit: options.limit,
-                wait: options
-                    .wait_seconds
-                    .map(|seconds| Duration::from_secs(u64::from(seconds))),
-                inbox: options.inbox,
-                after: options.after,
-            })
+            .fetch(
+                &inbox,
+                pubky::FetchOptions {
+                    limit: options.limit,
+                    wait: options
+                        .wait_seconds
+                        .map(|seconds| Duration::from_secs(u64::from(seconds))),
+                    after: options.after,
+                },
+            )
             .await?;
         serialize_ts(&ReceivedPings(
             pings.into_iter().map(ReceivedPing::from).collect(),

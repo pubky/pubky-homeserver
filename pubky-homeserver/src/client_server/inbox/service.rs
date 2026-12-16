@@ -25,8 +25,8 @@ use super::{
     repository,
     send_rate::AdmittedSend,
     types::{
-        parse_public_key, AcceptedPing, Acknowledgment, FetchQuery, InboxPath, PathScope,
-        PendingPing, PingPayload, PingSubmission, SendOutcome,
+        parse_public_key, AcceptedPing, Acknowledgment, FetchQuery, InboxPath, PendingPing,
+        PingPayload, PingSubmission, SendOutcome,
     },
     Inbox,
 };
@@ -177,9 +177,9 @@ impl Inbox {
         }
     }
 
-    /// Returns the pending pings of `recipient` that `query` asks for and
-    /// `capabilities` allow reading, waiting up to `wait` for one to arrive
-    /// if there are none.
+    /// Returns the pending pings of `recipient` in the inbox that `query`
+    /// names, which `capabilities` must allow reading, waiting up to `wait`
+    /// for one to arrive if there are none.
     ///
     /// The fetch checks the database when it starts, when a notification for
     /// the recipient wakes it, and once more when its wait ends. It doesn't
@@ -191,8 +191,9 @@ impl Inbox {
     /// cancelled, or when a newer long poll of the same grant ends it. No
     /// database connection is held while waiting, and each check of the
     /// database takes a query slot; see [`query_slots`](super::query_slots).
-    /// A ping the query doesn't ask for wakes the fetch too, which then finds
-    /// nothing new and waits again.
+    /// A ping the query doesn't ask for, for example one to another inbox of
+    /// the recipient, wakes the fetch too, which then finds nothing new and
+    /// waits again.
     ///
     /// The caller must check the recipient's session again before it returns
     /// the pings, because the session can end while the fetch waits.
@@ -200,10 +201,9 @@ impl Inbox {
     /// # Errors
     /// - [`FetchError::InvalidQuery`] if `query.limit` isn't 1 to
     ///   [`FETCH_LIMIT_MAX`], or `wait` exceeds [`MAX_WAIT_SECONDS`].
-    /// - [`FetchError::InboxNotPermitted`] if the query asks for one inbox
-    ///   that `capabilities` don't allow reading. Such an inbox would look
-    ///   empty forever otherwise; the caller learns nothing about the inbox
-    ///   from the error.
+    /// - [`FetchError::InboxNotPermitted`] if `capabilities` don't allow
+    ///   reading the inbox. The caller learns nothing about the inbox from
+    ///   the error.
     /// - [`FetchError::TooManyLongPolls`] instead of waiting, if the grant or
     ///   the recipient has too many waiting polls that can't be ended; see
     ///   [`LongPolls`](super::long_polls::LongPolls).
@@ -222,12 +222,9 @@ impl Inbox {
         if !limit_is_valid || wait > Duration::from_secs(MAX_WAIT_SECONDS.into()) {
             return Err(FetchError::InvalidQuery);
         }
-        if let Some(inbox) = &query.inbox {
-            if !capabilities.permits(inbox.as_storage_path(), Action::Read) {
-                return Err(FetchError::InboxNotPermitted);
-            }
+        if !capabilities.permits(query.inbox.as_storage_path(), Action::Read) {
+            return Err(FetchError::InboxNotPermitted);
         }
-        let scope = PathScope::of(capabilities, Action::Read);
 
         let deadline = Instant::now() + wait;
         // Subscribe before the first fetch when waiting is allowed, so a ping
@@ -240,7 +237,7 @@ impl Inbox {
         loop {
             let pending = {
                 let _query_slot = self.query_slots.acquire().await?;
-                repository::fetch_pending_pings(&self.db, recipient, &scope, query).await?
+                repository::fetch_pending_pings(&self.db, recipient, query).await?
             };
             let wait_is_over = Instant::now() >= deadline
                 || shutdown.is_cancelled()
