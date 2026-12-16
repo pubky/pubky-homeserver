@@ -187,6 +187,9 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
   poll. Each waiting poll checks the database when it starts, when a ping to
   the recipient is created or replaced, and when its wait ends. It doesn't
   check in between, so an idle poll costs two queries however long it waits.
+  A poll has at most one check running or waiting at a time, however many
+  pings arrive meanwhile. So one account never has more than 64 checks in
+  line, and delays other recipients by at most that many.
 
 ### Inboxes keep apps apart
 

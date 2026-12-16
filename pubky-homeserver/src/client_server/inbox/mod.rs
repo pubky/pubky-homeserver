@@ -70,6 +70,9 @@
 //!   and the wait still wakes the request.
 //! - **Notifications are only hints.** A woken fetch reads the database.
 //!   Notifications carry the recipient's identity, never payloads or paths.
+//!   A woken fetch finds those in the table, and PostgreSQL lets every role
+//!   of the database listen to a notification, also one that can't read the
+//!   table.
 //! - **A lost notification only delays a ping.** A waiting fetch reads the
 //!   database once more when its wait ends, and the listener wakes every
 //!   waiting fetch when it is connected again after a failure.

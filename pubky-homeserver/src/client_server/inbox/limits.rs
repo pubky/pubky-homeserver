@@ -39,8 +39,10 @@ pub(crate) const MAX_LONG_POLLS_PER_GRANT: usize = 16;
 
 /// Long polls one recipient can have waiting at once, across all their apps
 /// and devices. Bounds the load one account causes: every ping to the
-/// recipient makes each of their waiting polls check the database. Beyond
-/// it, a new poll is rejected: it never ends another app's poll.
+/// recipient makes each of their waiting polls check the database. A poll
+/// has at most one check running or waiting for a query slot, however many
+/// pings arrive meanwhile, so one account never has more checks in line than
+/// this. Beyond it, a new poll is rejected: it never ends another app's poll.
 pub(crate) const MAX_LONG_POLLS_PER_RECIPIENT: usize = 64;
 
 /// How long a long poll waits before a newer one can end it. Until then, a
