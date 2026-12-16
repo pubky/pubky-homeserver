@@ -73,8 +73,8 @@ cors_headers = true
 # `key` defines who is rate limited.
 #  - "ip" applies one quota per IPv4 address or IPv6 /64 prefix.
 #  - "user" limits based on the user pubkey. Requires the endpoint to have authentication.
-# `burst` is a temporary allowance of quota that is added to the limit.
-#   By default, burst is equal the quota rate.
+# `burst` is the most requests accepted at once, refilled at the quota's rate.
+#   By default, it equals the quota's $rate. A lower burst is stricter.
 # `whitelist` exempts individual IP addresses or user pubkeys from this rule.
 #  An IPv6 entry exempts only that address. Other addresses in its /64 still
 #  share the quota.
@@ -82,15 +82,15 @@ cors_headers = true
 # Built-in limits. A request counts against every limit it matches, so a
 # sign-in also counts against the "/**" limit.
 #
-#   method  path                   quota    key  purpose
-#   GET     /signup_tokens/*       10r/m    ip   slows brute-forcing of invite codes
-#   GET     /account               60r/m    ip   each read costs a database lookup
-#   POST    /signup                10r/m    ip   account creation
-#   POST    /auth/grant/signup     10r/m    ip   account creation
-#   POST    /session               20r/m    ip   sign-in
-#   POST    /auth/grant/session    20r/m    ip   sign-in
-#   POST    /auth/grant/reconnect  20r/m    ip   sign-in
-#   *       /**                    6000r/m  ip   every request, including storage
+#   method  path                   quota    burst  key  purpose
+#   GET     /signup_tokens/*       10r/m    -      ip   slows brute-forcing of invite codes
+#   GET     /account               60r/m    -      ip   each read costs a database lookup
+#   POST    /signup                10r/m    -      ip   account creation
+#   POST    /auth/grant/signup     10r/m    -      ip   account creation
+#   POST    /session               20r/m    -      ip   sign-in
+#   POST    /auth/grant/session    20r/m    -      ip   sign-in
+#   POST    /auth/grant/reconnect  20r/m    -      ip   sign-in
+#   *       /**                    6000r/m  1000   ip   every request, including storage
 #
 # Your entries are added to the built-in limits. An entry with the same
 # `method` and `path` as a built-in limit replaces it; write the whole rule,
@@ -102,7 +102,7 @@ cors_headers = true
 # all visitors count as one client and share these limits.
 #
 # Replace a built-in limit: allow 120 account reads per minute per IP, and
-# no limit for one trusted address.
+# exempt one trusted address from it. The "/**" limit still applies to that address.
 [[drive.rate_limits]]
 path = "/account"
 method = "GET"

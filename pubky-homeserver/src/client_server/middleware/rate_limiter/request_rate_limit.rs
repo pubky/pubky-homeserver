@@ -184,6 +184,7 @@ fn warn_if_local_proxy_is_limited(req: &Request<Body>, key: &LimitKey) {
 mod tests {
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{atomic::AtomicUsize, Arc},
         time::Duration,
     };
 
@@ -202,6 +203,8 @@ mod tests {
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
     use tower_cookies::CookieManagerLayer;
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
 
     use crate::client_server::client_identity::{
         with_http_header_identity, ClientIdentityAcceptor, HeaderClientIp,
@@ -217,27 +220,49 @@ mod tests {
 
     use super::*;
 
-    /// Whether a `direct` listener warns about a client at `ip` that exceeds an IP limit.
-    fn warns_about_local_proxy(ip: &str) -> bool {
-        let layer = RequestRateLimitLayer::from_path_limits(vec![ip_limit()]).unwrap();
-        let identity = DirectClientIdentity::new("test");
-        for _ in 0..2 {
-            let mut request = Request::post("/upload").body(Body::empty()).unwrap();
-            request
-                .extensions_mut()
-                .insert(HeaderClientIp(ip.parse().unwrap()));
-            request.extensions_mut().insert(identity.clone());
-            let _ = check_request_count_limits(&layer.limits, &request);
+    /// Counts the warnings logged while it is the subscriber.
+    struct WarningCounter(Arc<AtomicUsize>);
+
+    impl<S: Subscriber> tracing_subscriber::Layer<S> for WarningCounter {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() == Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        identity.proxy_warned.load(Ordering::Relaxed)
+    }
+
+    /// The number of warnings logged when two `direct` listeners each reject a
+    /// client at `ip` several times.
+    fn warnings_from_two_direct_listeners(ip: &str) -> usize {
+        let layer = RequestRateLimitLayer::from_path_limits(vec![ip_limit()]).unwrap();
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(WarningCounter(warnings.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            for listener in ["first", "second"] {
+                let identity = DirectClientIdentity::new(listener);
+                let rejections = (0..4)
+                    .filter(|_| {
+                        let mut request = Request::post("/upload").body(Body::empty()).unwrap();
+                        request
+                            .extensions_mut()
+                            .insert(HeaderClientIp(ip.parse().unwrap()));
+                        request.extensions_mut().insert(identity.clone());
+                        check_request_count_limits(&layer.limits, &request).is_err()
+                    })
+                    .count();
+                assert!(rejections > 1, "{listener}: {rejections}");
+            }
+        });
+        warnings.load(Ordering::Relaxed)
     }
 
     #[tokio::test]
-    async fn warns_when_an_ip_limit_rejects_a_loopback_client_in_direct_mode() {
-        assert!(warns_about_local_proxy("127.0.0.1"));
-        assert!(warns_about_local_proxy("::1"));
+    async fn warns_once_per_direct_listener_that_limits_a_loopback_client() {
+        assert_eq!(warnings_from_two_direct_listeners("127.0.0.1"), 2);
+        assert_eq!(warnings_from_two_direct_listeners("::1"), 2);
         // A remote client is itself, not a proxy on this machine.
-        assert!(!warns_about_local_proxy("203.0.113.1"));
+        assert_eq!(warnings_from_two_direct_listeners("203.0.113.1"), 0);
     }
 
     #[tokio::test]

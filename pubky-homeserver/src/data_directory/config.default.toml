@@ -57,11 +57,13 @@ key = "ip"
 # costs a database lookup even when the token is invalid.
 # Deliberately generous for now, so that clients fetching many files from one
 # address (such as Nexus indexing in the browser) are not throttled. Lower it
-# once their request rates are known.
+# once their request rates are known. The burst stops one address from sending a
+# whole minute's requests at once.
 [[drive.rate_limits]]
 path = "/**"
 method = "*"
 quota = "6000r/m"
+burst = 1000
 key = "ip"
 
 [default_quotas]

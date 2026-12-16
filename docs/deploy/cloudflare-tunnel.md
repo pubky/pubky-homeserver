@@ -65,6 +65,11 @@ The ingress rule sends traffic for your domain to the homeserver's internal HTTP
 Edit `~/.pubky/config.toml`:
 
 ```toml
+[drive]
+# Required: take each visitor's address from the header Cloudflare sets.
+# cloudflared connects from this machine, so trust only 127.0.0.1.
+icann_client_identity = { mode = "http_header", header = "CF-Connecting-IP", trusted_proxies = ["127.0.0.1/32"] }
+
 [pkdns]
 # Set to 443 since Cloudflare terminates TLS and browsers connect
 # on the standard HTTPS port.
@@ -80,11 +85,10 @@ icann_domain = "YOUR_DOMAIN"
 # Pubky TLS is not used with this setup.
 ```
 
-By default, visitors share the tunnel's IP-based limits. To use individual
-client IPs, configure
-[HTTP header mode](../DEPLOY.md#client-addresses-and-rate-limits) with
-`CF-Connecting-IP` and trust only the connector's source address.
-User-based limits remain separate.
+`icann_client_identity` is required. Without it, the homeserver sees every
+visitor as `cloudflared`, so they all share the built-in rate limits and one
+visitor can use up the sign-ins for everyone. See
+[Client addresses and rate limits](../DEPLOY.md#client-addresses-and-rate-limits).
 
 Restart the homeserver after editing `config.toml`. See [Run](../INSTALL.md#run) in the install guide.
 
@@ -145,7 +149,8 @@ See the [common production notes](post-setup.md#production-notes), plus:
 The tunnel is reaching Cloudflare but can't connect to the homeserver locally. Verify the homeserver is running and listening on port 6286:
 
 ```bash
-curl -I http://127.0.0.1:6286
+# The homeserver answers 400 to requests without the header.
+curl -I http://127.0.0.1:6286 -H "CF-Connecting-IP: 127.0.0.1"
 sudo ss -tlnp | grep 6286
 ```
 
