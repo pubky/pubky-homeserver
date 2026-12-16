@@ -163,10 +163,20 @@ impl Inbox {
     /// so if they waited in line for the slots, a flood of them could keep
     /// recipients from fetching and acknowledging. If the measurement fails,
     /// it logs that instead.
+    ///
+    /// An inbox is measured at most once in a few seconds, however many pings
+    /// it rejects in that time. A flood then doesn't keep a query slot busy,
+    /// and one flooded inbox doesn't fill the metrics.
     async fn measure_full_inbox(&self, ping: &PingSubmission) {
+        let inbox = (ping.recipient.clone(), ping.inbox.clone());
+        let now = std::time::Instant::now();
+        if self.measured_full_inboxes.remembers(&inbox, now) {
+            return;
+        }
         let Some(_query_slot) = self.query_slots.try_acquire() else {
             return;
         };
+        self.measured_full_inboxes.remember(inbox, now);
         match repository::inbox_origin_spread(&self.db, &ping.recipient, &ping.inbox).await {
             Ok(spread) => self.metrics.record_full_inbox(
                 spread.origins,
@@ -362,9 +372,9 @@ async fn store_ping_in(
         SendOutcome::Replaced
     } else {
         let now = std::time::Instant::now();
-        capacity.check_before_counting(&ping.sender_origin, now)?;
+        capacity.check_before_counting(ping, now)?;
         let counts = repository::count_pending_pings(transaction, ping).await?;
-        capacity.check_room_for_new_ping(&counts, &ping.sender_origin, now)?;
+        capacity.check_room_for_new_ping(&counts, ping, now)?;
         SendOutcome::Created
     };
 

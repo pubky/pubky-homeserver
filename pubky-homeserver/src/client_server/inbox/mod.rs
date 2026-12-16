@@ -87,9 +87,9 @@
 //! - **Fetches hide expired pings themselves.** Correctness doesn't depend on
 //!   cleanup progress.
 //! - **Capacity counts pending rows, not counters.** Acknowledgment, expiry,
-//!   and cleanup free capacity just by deleting or expiring rows. Only an
-//!   origin IP that was found at its limit stays rejected for a few seconds
-//!   after it has room again; see [`full_origins`].
+//!   and cleanup free capacity just by deleting or expiring rows. Only a
+//!   limit that a count found reached stays reached for a few seconds after
+//!   there is room again; see [`short_memory`].
 //! - **Every send takes its locks in one order: sender, then recipient**, in
 //!   the database and in the in-memory queues, so sends can't deadlock.
 //! - **A ping is charged to the origin it was sent from, and a replacement
@@ -110,7 +110,6 @@ mod capacity;
 mod cleanup;
 mod client_ip_hash;
 mod error;
-mod full_origins;
 mod http;
 mod keyed_queue;
 mod limits;
@@ -125,6 +124,7 @@ mod repository;
 mod send_queue;
 mod send_rate;
 mod service;
+mod short_memory;
 #[cfg(test)]
 mod tests;
 mod ttl;
@@ -153,7 +153,9 @@ use self::{
     query_slots::QuerySlots,
     send_queue::SendQueues,
     send_rate::SendRateLimit,
+    short_memory::ShortMemory,
     ttl::TtlPolicy,
+    types::InboxPath,
 };
 use crate::{client_server::auth::AuthState, observability::Metrics, InboxToml};
 
@@ -177,6 +179,8 @@ pub(crate) struct Inbox {
     query_slots: QuerySlots,
     ip_hash_pepper: IpHashPepper,
     ttl_policy: TtlPolicy,
+    /// The full inboxes measured for the metrics a moment ago.
+    measured_full_inboxes: ShortMemory<(PublicKey, InboxPath)>,
     metrics: InboxMetrics,
     /// Stops the background tasks when the last clone is dropped.
     _stop_background_tasks: Arc<DropGuard>,
@@ -228,6 +232,7 @@ impl Inbox {
             query_slots: QuerySlots::new(POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT),
             ip_hash_pepper: IpHashPepper::derive_from(keypair),
             ttl_policy: TtlPolicy::new(config),
+            measured_full_inboxes: ShortMemory::default(),
             metrics: inbox_metrics,
             _stop_background_tasks: Arc::new(stop_background_tasks),
         })

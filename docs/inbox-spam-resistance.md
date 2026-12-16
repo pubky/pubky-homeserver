@@ -119,12 +119,8 @@ ping beyond it gets `429 ip_limit`.
 - **It counts rows without a lock.** A lock per origin would make all users
   behind one shared address send one at a time. Sends from one address at the
   same moment can therefore exceed the limit by a few pings.
-- **An origin found at its limit isn't counted again for 10 seconds.** The
-  count reads every pending ping of the origin, up to 32,000 for a `/48`. An
-  origin at its limit could otherwise keep sending new pings, and each would
-  be counted only to be rejected. So its new pings get `429 ip_limit` without
-  a count for 10 seconds, also if it got room again meanwhile. Replacements
-  aren't affected.
+- **An origin found at its limit isn't counted again for 10 seconds;** see
+  [A reached limit isn't counted again for 10 seconds](#a-reached-limit-isnt-counted-again-for-10-seconds).
 
 #### Pending pings per origin IP in one inbox
 
@@ -143,8 +139,9 @@ once they hold half, to 13. A new ping beyond the allowance gets `429 ip_limit`.
   recipient's inboxes together reach their limit.
 - **An IPv6 `/48` gets the same allowance, not 16 times as much.** Otherwise a
   free `/48` could hold 800 of an inbox's 1,000 slots.
-- **It's exact.** Every send to a recipient holds the recipient's lock, which
-  covers all their inboxes.
+- **It's exact when it's counted.** Every send to a recipient holds the
+  recipient's lock, which covers all their inboxes. A share found reached
+  isn't counted again for 10 seconds.
 
 #### Send rate per origin IP
 
@@ -249,9 +246,29 @@ them. A full inbox comes before the origin's share of it: no origin has room
 in a full inbox, and the sender should learn that switching networks won't
 help. A sender who clears one limit can therefore run into the next.
 
-One case differs: while an origin isn't counted again because it was just
-found at its limit, its new pings get `429 ip_limit` even from a sender who
-has also reached the sender's limit.
+### A reached limit isn't counted again for 10 seconds
+
+The homeserver finds out whether a new ping fits by counting pending pings:
+those of its sender, of its origin, and of its recipient. The count reads
+every one of them, up to 32,000 for an origin `/48` and 5,000 for a recipient.
+Whoever is at a limit could keep sending new pings, and each would be counted
+only to be rejected. The sends that can't succeed would then cost the most.
+
+So the homeserver remembers each limit that a count finds reached for 10
+seconds, and rejects new pings that would exceed it without counting:
+
+- **It covers every limit on pending pings:** per sender, per origin, per
+  recipient, per inbox, and an origin's share of an inbox.
+- **Replacements aren't affected.** They never count against a limit.
+- **Room that opens up shows after at most 10 seconds.** A new ping can be
+  rejected for that long after the recipient acknowledged pings, or pings
+  expired. These responses have a `Retry-After` of 60 seconds, so a client
+  that waits for it doesn't notice.
+- **The limit a sender is told can differ from the order above.** A
+  remembered limit is reported without a count. A limit that is reached but
+  not remembered yet is reported by the next count only, also if it comes
+  earlier in the order.
+- **It's kept in memory, per replica**, like the send rates.
 
 A send to a closed inbox gets `404 inbox_not_found` before any of them, and
 the send rates are checked before the inbox is looked up.
@@ -356,7 +373,9 @@ for the metrics. That query takes one of the connections of fetches and
 acknowledgments only if one is free at that moment, and never waits for one.
 Otherwise the inbox goes unmeasured. Sends need no account, so if they waited
 in line there, a flood of them could keep recipients from fetching and
-acknowledging.
+acknowledging. An inbox is measured at most once in 10 seconds, however many
+pings it rejects in that time, so the metrics count full inboxes, not rejected
+pings.
 
 So sends use up to 2 connections and these queries 1. The fourth is for the
 inbox's background tasks, which count the pending pings and delete the

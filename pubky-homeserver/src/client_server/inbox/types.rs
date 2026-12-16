@@ -23,7 +23,7 @@ use crate::{
 ///
 /// The database's triggers that delete a closed inbox's pings match the same
 /// file name; see the migration `m20261201_create_inbox`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct InboxPath(StoragePath);
 
 #[derive(Debug, thiserror::Error)]

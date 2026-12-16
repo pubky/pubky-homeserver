@@ -770,6 +770,174 @@ async fn a_network_found_at_its_limit_can_replace_but_stays_rejected_for_a_momen
     );
 }
 
+/// Acknowledges every pending ping in the recipient's inbox `name`.
+async fn acknowledge_all(app: &TestApp, recipient: &TestRecipient, name: &str) {
+    let pending = app
+        .fetch_path(&recipient.grant_token, &inbox_path(name), "")
+        .await;
+    let pings = pending.body["pings"].as_array().unwrap();
+    let acknowledged = app.acknowledge(&recipient.grant_token, pings).await;
+    assert_eq!(acknowledged.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_recipient_found_full_takes_replacements_but_stays_full_for_a_moment() {
+    let app = TestApp::with_inbox_config(|inbox| {
+        inbox.max_pending_per_inbox = 1;
+        inbox.max_pending_per_recipient = 2;
+    })
+    .await;
+    let recipient = app.sign_up_recipient().await;
+    for name in ["s2", "s3"] {
+        app.open_inbox(&recipient, &inbox_path(name)).await;
+    }
+    let sender = TestSender::new();
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &TestSender::new(), &ping(&recipient, "s2", "x")).await;
+    let new_ping_to_an_empty_inbox = || async {
+        app.send_ping(&TestSender::new(), &ping(&recipient, "s3", "x"))
+            .await
+    };
+
+    // This new ping is counted, which finds the recipient at its limit.
+    let found_full = new_ping_to_an_empty_inbox().await;
+    assert_eq!(found_full.error_code(), "inbox_full");
+
+    send_ok(&app, &sender, &ping(&recipient, "s1", "replacement")).await;
+
+    // The recipient has room again, but isn't counted again yet.
+    for name in ["s1", "s2"] {
+        acknowledge_all(&app, &recipient, name).await;
+    }
+    assert_eq!(app.count_rows("inbox_pings").await, 0);
+    let still_rejected = new_ping_to_an_empty_inbox().await;
+    assert_eq!(still_rejected.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(still_rejected.error_code(), "inbox_full");
+
+    let other_recipient = app.sign_up_recipient().await;
+    send_ok(&app, &TestSender::new(), &ping(&other_recipient, "s1", "x")).await;
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn an_inbox_found_full_stays_full_for_a_moment_and_other_inboxes_take_pings() {
+    let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_per_inbox = 1).await;
+    let recipient = app.sign_up_recipient().await;
+    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    send_ok(&app, &TestSender::new(), &ping(&recipient, "s1", "x")).await;
+
+    // This new ping is counted, which finds the inbox at its limit.
+    let found_full = app
+        .send_ping(&TestSender::new(), &ping(&recipient, "s1", "x"))
+        .await;
+    assert_eq!(found_full.error_code(), "inbox_full");
+
+    // The inbox has room again, but isn't counted again yet.
+    acknowledge_all(&app, &recipient, "s1").await;
+    let still_rejected = app
+        .send_ping(&TestSender::new(), &ping(&recipient, "s1", "x"))
+        .await;
+    assert_eq!(still_rejected.error_code(), "inbox_full");
+
+    send_ok(&app, &TestSender::new(), &ping(&recipient, "s2", "x")).await;
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn an_origin_found_at_its_share_of_an_inbox_stays_rejected_there_for_a_moment() {
+    let app = TestApp::with_inbox_config(|inbox| {
+        inbox.max_pending_per_origin_ip_per_inbox = 1;
+    })
+    .await;
+    let recipient = app.sign_up_recipient().await;
+    let origin = "198.51.100.7";
+    let new_ping_from = |client_ip: &'static str| {
+        let ping = ping(&recipient, "s1", "x");
+        let app = &app;
+        async move {
+            app.send_ping_from(client_ip, &TestSender::new(), &ping)
+                .await
+        }
+    };
+    let sent = new_ping_from(origin).await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+
+    // This new ping is counted, which finds the origin at its share.
+    let found_at_its_share = new_ping_from(origin).await;
+    assert_eq!(found_at_its_share.error_code(), "ip_limit");
+
+    // The origin has room in the inbox again, but isn't counted again yet.
+    acknowledge_all(&app, &recipient, "s1").await;
+    let still_rejected = new_ping_from(origin).await;
+    assert_eq!(still_rejected.error_code(), "ip_limit");
+
+    let from_another_origin = new_ping_from("198.51.100.8").await;
+    assert_eq!(
+        from_another_origin.status,
+        StatusCode::OK,
+        "{}",
+        from_another_origin.body
+    );
+}
+
+/// A count reports the sender's limit before the others. If only the
+/// reported limit were remembered, a sender at its own limit could have a
+/// full inbox counted again with every ping.
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_full_inbox_is_remembered_also_when_the_count_reports_the_senders_limit() {
+    let app = TestApp::with_inbox_config(|inbox| {
+        inbox.max_pending_per_sender = 1;
+        inbox.max_pending_per_inbox = 1;
+    })
+    .await;
+    let recipient = app.sign_up_recipient().await;
+    let other_recipient = app.sign_up_recipient().await;
+    send_ok(&app, &TestSender::new(), &ping(&recipient, "s1", "x")).await;
+    let sender_at_its_limit = TestSender::new();
+    send_ok(
+        &app,
+        &sender_at_its_limit,
+        &ping(&other_recipient, "s1", "x"),
+    )
+    .await;
+
+    let counted = app
+        .send_ping(&sender_at_its_limit, &ping(&recipient, "s1", "x"))
+        .await;
+    assert_eq!(counted.error_code(), "sender_limit");
+
+    // The inbox has room again, and another sender still finds it full.
+    acknowledge_all(&app, &recipient, "s1").await;
+    let from_another_sender = app
+        .send_ping(&TestSender::new(), &ping(&recipient, "s1", "x"))
+        .await;
+    assert_eq!(from_another_sender.error_code(), "inbox_full");
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_full_inbox_is_measured_once_however_many_pings_it_rejects_in_a_moment() {
+    let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_per_inbox = 1).await;
+    let recipient = app.sign_up_recipient().await;
+    send_ok(&app, &TestSender::new(), &ping(&recipient, "s1", "x")).await;
+
+    for _ in 0..3 {
+        let rejected = app
+            .send_ping(&TestSender::new(), &ping(&recipient, "s1", "x"))
+            .await;
+        assert_eq!(rejected.error_code(), "inbox_full");
+    }
+
+    let text = app.context.metrics.render().unwrap();
+    let measurements = text
+        .lines()
+        .find(|line| line.starts_with("inbox_full_inbox_origins_count{"))
+        .and_then(|line| line.rsplit(' ').next());
+    assert_eq!(measurements, Some("1"), "{text}");
+}
+
 #[tokio::test]
 #[pubky_test_utils::test]
 async fn the_networks_of_one_ipv6_site_share_16_times_one_networks_allowance() {

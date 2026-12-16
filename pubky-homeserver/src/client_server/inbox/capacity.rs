@@ -9,18 +9,22 @@
 //! counting at once, even before cleanup deletes it.
 //!
 //! Counting reads every row it counts, so a new ping that is known not to
-//! fit is rejected without a count; see
-//! [`PingCapacity::check_before_counting`].
+//! fit is rejected without a count: every limit that a count finds reached
+//! is remembered for a few seconds; see
+//! [`PingCapacity::check_before_counting`]. So whoever is at a limit can stay
+//! rejected for those seconds after it has room again.
 
 use std::time::Instant;
 
+use pubky_common::crypto::PublicKey;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    client_ip_hash::{ClientIpHashes, SITE_ALLOWANCE_MULTIPLIER},
-    full_origins::FullOrigins,
+    client_ip_hash::{ClientIpHash, SITE_ALLOWANCE_MULTIPLIER},
     pending_ping_total::PendingPingTotal,
+    short_memory::ShortMemory,
+    types::{InboxPath, PingSubmission},
 };
 use crate::InboxToml;
 
@@ -30,10 +34,51 @@ pub(crate) struct PingCapacity {
     limits: PendingPingLimits,
     /// The homeserver-wide limit, checked approximately.
     total: PendingPingTotal,
-    /// The origin networks and sites that a count found at their limit a
-    /// moment ago.
-    full_networks: FullOrigins,
-    full_sites: FullOrigins,
+    /// The limits that a count found reached a moment ago.
+    reached_limits: ShortMemory<ReachedLimit>,
+}
+
+/// A limit on pending pings that a count found reached: which limit, and
+/// whose.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ReachedLimit {
+    Sender(PublicKey),
+    OriginNetwork(ClientIpHash),
+    OriginSite(ClientIpHash),
+    Recipient(PublicKey),
+    Inbox(PublicKey, InboxPath),
+    /// The share of one origin site in one inbox.
+    OriginInInbox(ClientIpHash, PublicKey, InboxPath),
+}
+
+impl ReachedLimit {
+    /// Every limit a new `ping` can reach, in the order they're reported in;
+    /// see [`PendingPingLimits::check_room_for_one_more`].
+    fn each_of(ping: &PingSubmission) -> [Self; 6] {
+        let recipient = || ping.recipient.clone();
+        let inbox = || ping.inbox.clone();
+        let origin_site = || ping.sender_origin.site.clone();
+        [
+            Self::Sender(ping.sender.clone()),
+            Self::OriginNetwork(ping.sender_origin.network.clone()),
+            Self::OriginSite(origin_site()),
+            Self::Recipient(recipient()),
+            Self::Inbox(recipient(), inbox()),
+            Self::OriginInInbox(origin_site(), recipient(), inbox()),
+        ]
+    }
+
+    /// The error that reports this limit.
+    fn error(&self) -> CapacityExceeded {
+        match self {
+            Self::Sender(_) => CapacityExceeded::Sender,
+            Self::OriginNetwork(_) => CapacityExceeded::OriginNetwork,
+            Self::OriginSite(_) => CapacityExceeded::OriginSite,
+            Self::Recipient(_) => CapacityExceeded::Recipient,
+            Self::Inbox(..) => CapacityExceeded::Inbox,
+            Self::OriginInInbox(..) => CapacityExceeded::OriginInInbox,
+        }
+    }
 }
 
 /// The exact limits, checked against [`PendingCounts`] under the sender's and
@@ -120,57 +165,57 @@ impl PingCapacity {
                 per_origin_in_inbox: config.max_pending_per_origin_ip_per_inbox,
             },
             total: PendingPingTotal::start(db, config.max_pending_total, shutdown),
-            full_networks: FullOrigins::default(),
-            full_sites: FullOrigins::default(),
+            reached_limits: ShortMemory::default(),
         }
     }
 
     /// Checks what is known at `now` without a query: that the homeserver as
-    /// a whole has room for a new ping, and that no count found the network
-    /// or the site of `origin` at its limit a moment ago. Call it before
-    /// counting the pending pings, so a ping that can't fit anyway doesn't
-    /// pay for the count.
+    /// a whole has room for the new `ping`, and that no count found a limit
+    /// of `ping` reached a moment ago. Call it before counting the pending
+    /// pings, so a ping that can't fit anyway doesn't pay for the count.
     ///
-    /// A full homeserver is reported before the other limits. A remembered
-    /// origin is reported even if the sender has also reached its own limit.
+    /// A full homeserver is reported first, then the remembered limits in
+    /// the order of [`PendingPingLimits::check_room_for_one_more`]. A limit
+    /// that is reached but not remembered isn't reported here, so the
+    /// reported limit can be another than a count would report.
     pub(crate) fn check_before_counting(
         &self,
-        origin: &ClientIpHashes,
+        ping: &PingSubmission,
         now: Instant,
     ) -> Result<(), CapacityExceeded> {
         if self.total.is_at_limit() {
             return Err(CapacityExceeded::Service);
         }
-        if self.full_networks.is_remembered(&origin.network, now) {
-            return Err(CapacityExceeded::OriginNetwork);
+        let remembered = ReachedLimit::each_of(ping)
+            .into_iter()
+            .find(|limit| self.reached_limits.remembers(limit, now));
+        match remembered {
+            Some(limit) => Err(limit.error()),
+            None => Ok(()),
         }
-        if self.full_sites.is_remembered(&origin.site, now) {
-            return Err(CapacityExceeded::OriginSite);
-        }
-        Ok(())
     }
 
-    /// Checks that a new ping from `origin` fits, given the pending pings
-    /// counted at `now` that it would add to. Call it under the sender's and
-    /// the recipient's capacity locks, so their counts can't change before
-    /// the ping is created. The counts per origin across inboxes aren't
-    /// locked; see
-    /// [`count_pending_pings`](super::repository::count_pending_pings).
+    /// Checks that the new `ping` fits, given the pending pings counted at
+    /// `now` that it would add to. Call it under the sender's and the
+    /// recipient's capacity locks, so their counts can't change before the
+    /// ping is created. The counts per origin across inboxes aren't locked;
+    /// see [`count_pending_pings`](super::repository::count_pending_pings).
     ///
-    /// Remembers an origin network or site that the counts show at its
-    /// limit, whichever limit is reported, so that
-    /// [`Self::check_before_counting`] rejects its next new pings.
+    /// Remembers every limit that the counts show reached, not only the one
+    /// it reports, so that [`Self::check_before_counting`] rejects the next
+    /// new pings that would exceed one of them. Remembering only the reported
+    /// limit would let a sender at its own limit, which is reported first,
+    /// have a full recipient or origin counted again with every ping.
     pub(crate) fn check_room_for_new_ping(
         &self,
         counts: &PendingCounts,
-        origin: &ClientIpHashes,
+        ping: &PingSubmission,
         now: Instant,
     ) -> Result<(), CapacityExceeded> {
-        if self.limits.origin_network_is_full(counts) {
-            self.full_networks.remember(&origin.network, now);
-        }
-        if self.limits.origin_site_is_full(counts) {
-            self.full_sites.remember(&origin.site, now);
+        for limit in ReachedLimit::each_of(ping) {
+            if self.limits.is_reached(&limit, counts) {
+                self.reached_limits.remember(limit, now);
+            }
         }
         self.limits.check_room_for_one_more(counts)
     }
@@ -198,7 +243,7 @@ impl PendingPingLimits {
     /// origin has room in a full inbox: senders then learn that the inbox is
     /// full, not that their network is, and the full-inbox metrics see it.
     fn check_room_for_one_more(&self, counts: &PendingCounts) -> Result<(), CapacityExceeded> {
-        if counts.sender >= u64::from(self.per_sender) {
+        if self.sender_is_full(counts) {
             return Err(CapacityExceeded::Sender);
         }
         if self.origin_network_is_full(counts) {
@@ -207,10 +252,10 @@ impl PendingPingLimits {
         if self.origin_site_is_full(counts) {
             return Err(CapacityExceeded::OriginSite);
         }
-        if counts.recipient >= u64::from(self.per_recipient) {
+        if self.recipient_is_full(counts) {
             return Err(CapacityExceeded::Recipient);
         }
-        if counts.inbox >= u64::from(self.per_inbox) {
+        if self.inbox_is_full(counts) {
             return Err(CapacityExceeded::Inbox);
         }
         if !self.origin_has_room_in_inbox(counts) {
@@ -219,12 +264,36 @@ impl PendingPingLimits {
         Ok(())
     }
 
+    /// Whether `counts` show `limit` reached.
+    fn is_reached(&self, limit: &ReachedLimit, counts: &PendingCounts) -> bool {
+        match limit {
+            ReachedLimit::Sender(_) => self.sender_is_full(counts),
+            ReachedLimit::OriginNetwork(_) => self.origin_network_is_full(counts),
+            ReachedLimit::OriginSite(_) => self.origin_site_is_full(counts),
+            ReachedLimit::Recipient(_) => self.recipient_is_full(counts),
+            ReachedLimit::Inbox(..) => self.inbox_is_full(counts),
+            ReachedLimit::OriginInInbox(..) => !self.origin_has_room_in_inbox(counts),
+        }
+    }
+
+    fn sender_is_full(&self, counts: &PendingCounts) -> bool {
+        counts.sender >= u64::from(self.per_sender)
+    }
+
     fn origin_network_is_full(&self, counts: &PendingCounts) -> bool {
         counts.origin_network >= u64::from(self.per_origin_network)
     }
 
     fn origin_site_is_full(&self, counts: &PendingCounts) -> bool {
         counts.origin_site >= u64::from(self.per_origin_site)
+    }
+
+    fn recipient_is_full(&self, counts: &PendingCounts) -> bool {
+        counts.recipient >= u64::from(self.per_recipient)
+    }
+
+    fn inbox_is_full(&self, counts: &PendingCounts) -> bool {
+        counts.inbox >= u64::from(self.per_inbox)
     }
 
     /// Whether the origin site can add one more ping to the inbox. Alone in an
