@@ -7,15 +7,15 @@
 //! usually pointing to new content elsewhere. The recipient's homeserver
 //! stores the payload as you send it, so encrypt it if it's private.
 //!
-//! An app opens an inbox in a directory of the user's storage with
-//! [`Inbox::open`], for example `/pub/example.com/`, which writes a `.inbox`
+//! An app creates an inbox in a directory of the user's storage with
+//! [`Inbox::create`], for example `/pub/example.com/`, which writes a `.inbox`
 //! file there. Senders then ping that directory. The inbox is scoped like the
 //! file: sending needs write capability on it, fetching read capability, and
 //! acknowledging write capability, so each app sees only its own pings. Each
 //! sender holds at most one pending ping per inbox; a newer one replaces it.
 //!
 //! - **Receive** with your own session: [`PubkySession::inbox`] returns an
-//!   [`Inbox`] that opens and closes inboxes, and fetches and acknowledges the
+//!   [`Inbox`] that creates and deletes inboxes, and fetches and acknowledges the
 //!   pings in the inboxes your capabilities cover.
 //! - **Send** with [`Inbox::send`]. It finds the recipient's homeserver and
 //!   sends the ping there, signed with your grant. You don't need an account
@@ -81,7 +81,7 @@ pub struct ReceivedPing {
     /// The sender: the identity whose grant signed the ping, as the
     /// homeserver verified it.
     pub sender: PublicKey,
-    /// The inbox the ping arrived in: the directory an app opened, such as
+    /// The inbox the ping arrived in: the directory of an inbox, such as
     /// `/pub/example.com/`.
     pub inbox: String,
     /// The version of the ping in its inbox. An acknowledgment names it.
@@ -139,7 +139,8 @@ impl From<ReceivedPing> for PingAcknowledgment {
 pub struct OutgoingPing {
     /// The recipient.
     pub recipient: PublicKey,
-    /// The recipient's inbox: a directory an app of theirs opened, such as
+    /// The recipient's inbox: a directory where an app of theirs created an
+    /// inbox, such as
     /// `/pub/example.com/`, ending in `/`. Your grant needs write capability
     /// on its `.inbox` file. A newer ping to the same inbox replaces your
     /// pending one.
@@ -158,7 +159,7 @@ pub struct OutgoingPing {
 pub struct InboxFetchOptions {
     /// Maximum number of pings, 1 to 100. `None` returns up to 100.
     pub limit: Option<u32>,
-    /// How long to wait for a ping if none is pending, up to
+    /// How long to wait for a ping if the fetch has none to return, up to
     /// [`MAX_INBOX_FETCH_WAIT`], rounded up to whole seconds. `None` returns at
     /// once.
     ///
@@ -167,8 +168,8 @@ pub struct InboxFetchOptions {
     /// it early.
     pub wait: Option<Duration>,
     /// Only the pings after the one with this [`ReceivedPing::cursor`]. Use
-    /// it to read past pings you haven't acknowledged. `None` starts at the
-    /// oldest pending ping.
+    /// it to read past pings you haven't acknowledged, and to wait for new
+    /// ones. `None` starts at the oldest pending ping.
     pub after: Option<String>,
 }
 
@@ -210,7 +211,7 @@ impl ReceivedPing {
     }
 }
 
-/// The path of the `.inbox` file that opens the inbox in the directory
+/// The path of the `.inbox` file that makes the inbox in the directory
 /// `inbox`.
 ///
 /// # Errors
@@ -247,8 +248,8 @@ fn whole_seconds_rounded_up(duration: Duration) -> u64 {
 /// **Experimental:** expect breaking changes in any release. See
 /// [the inbox guide](https://github.com/pubky/pubky-homeserver/blob/main/docs/INBOX.md).
 ///
-/// The inbox client of a session, from [`PubkySession::inbox`]. It opens and
-/// closes the user's inboxes, receives the pings in the inboxes that the
+/// The inbox client of a session, from [`PubkySession::inbox`]. It creates
+/// and deletes the user's inboxes, receives the pings in the inboxes that the
 /// session's capabilities cover, and sends pings to other users.
 ///
 /// Run one receive loop per inbox: fetch, handle the pings, then acknowledge
@@ -269,7 +270,7 @@ fn whole_seconds_rounded_up(duration: Duration) -> u64 {
 ///   `inbox_full`, which says what to do next, and
 ///   [`RequestError::retry_after`] the `Retry-After` delay.
 /// - **The session was signed out, or its grant expired:** the SDK tries to
-///   refresh it first, so opening, closing, fetching, and acknowledging
+///   refresh it first, so creating, deleting, fetching, and acknowledging
 ///   return
 ///   [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh)
 ///   with status 401.
@@ -294,9 +295,13 @@ impl PubkySession {
 }
 
 impl Inbox {
-    /// Opens an inbox in the directory `inbox`, such as `/pub/example.com/` or
-    /// `/priv/example.com/`, by writing its `.inbox` file. Senders can then
-    /// ping that directory. Opening an open inbox keeps its pings.
+    /// Creates an inbox in the directory `inbox`, such as `/pub/example.com/`
+    /// or `/priv/example.com/`, by writing its `.inbox` file. Senders can
+    /// then ping that directory.
+    ///
+    /// The inbox stays until you [delete](Self::delete) it, also while your
+    /// app isn't running. Create it once; creating an inbox that exists keeps
+    /// its pings.
     ///
     /// Anyone can tell whether an inbox exists by sending to it, also under
     /// `/priv/`. For an inbox only your contacts should know of, use a
@@ -307,7 +312,7 @@ impl Inbox {
     ///   [inbox directory](Inbox#inbox-directories).
     /// - The storage errors of writing a file, for example `403` without write
     ///   capability on the directory.
-    pub async fn open(&self, inbox: &str) -> Result<()> {
+    pub async fn create(&self, inbox: &str) -> Result<()> {
         self.session
             .storage()
             .put(marker_path(inbox)?.as_str(), Vec::<u8>::new())
@@ -315,16 +320,19 @@ impl Inbox {
         Ok(())
     }
 
-    /// Closes the inbox in the directory `inbox` by deleting its `.inbox`
-    /// file. The homeserver deletes the inbox's pending pings with it, and
-    /// rejects new ones.
+    /// Deletes the inbox in the directory `inbox`, and its pending pings with
+    /// it, by deleting its `.inbox` file. The homeserver then rejects new
+    /// pings to that directory.
+    ///
+    /// This isn't a cleanup step for when your app stops: delete an inbox
+    /// only when the app won't receive there anymore.
     ///
     /// # Errors
     /// - [`RequestError::Validation`] if `inbox` isn't an
     ///   [inbox directory](Inbox#inbox-directories).
     /// - The storage errors of deleting a file, for example `404` if the
-    ///   inbox isn't open.
-    pub async fn close(&self, inbox: &str) -> Result<()> {
+    ///   inbox doesn't exist.
+    pub async fn delete(&self, inbox: &str) -> Result<()> {
         self.session
             .storage()
             .delete(marker_path(inbox)?.as_str())
@@ -332,13 +340,18 @@ impl Inbox {
         Ok(())
     }
 
-    /// Sends `ping` to its recipient: resolves the recipient's homeserver and
-    /// sends the ping there, signed with this session's grant. The signature
-    /// is what authenticates you to that homeserver, so you need no account or
-    /// session there.
+    /// Sends `ping` to its recipient, where it replaces the ping you have
+    /// pending in the same inbox, if any. The recipient gets your latest ping
+    /// to an inbox, not every one you sent: a ping says that something is
+    /// new, so keep the messages themselves elsewhere, for example in your
+    /// storage.
     ///
-    /// Creates the ping in its inbox, or replaces your pending ping there.
-    /// Both look the same, so retrying is safe.
+    /// Resolves the recipient's homeserver and sends the ping there, signed
+    /// with this session's grant. The signature is what authenticates you to
+    /// that homeserver, so you need no account or session there.
+    ///
+    /// A new ping and a replacement get the same response, so retrying is
+    /// safe.
     ///
     /// The homeserver accepts a signed ping for 120 seconds, so your clock
     /// must be roughly right.
@@ -388,15 +401,17 @@ impl Inbox {
     }
 
     /// Returns the pending pings in the inbox in the directory `inbox`, such
-    /// as `/pub/example.com/`, oldest first. With [`InboxFetchOptions::wait`],
-    /// waits up to that long for a ping when none is pending.
+    /// as `/pub/example.com/`, oldest first. Fetching doesn't remove them:
+    /// until you acknowledge a ping, every fetch returns it again.
+    ///
+    /// With [`InboxFetchOptions::wait`], the fetch waits up to that long, but
+    /// only if it has no ping to return. Pings you haven't acknowledged count,
+    /// so the fetch returns them at once instead of waiting for a new one. To
+    /// wait for pings you haven't seen, pass the last ping's
+    /// [`cursor`](ReceivedPing::cursor) as [`InboxFetchOptions::after`].
     ///
     /// A fetch reads one inbox. To receive from several, run one fetch loop
     /// for each.
-    ///
-    /// Fetching doesn't remove pings: until you acknowledge them, the next
-    /// fetch returns them again. To read past them, set
-    /// [`InboxFetchOptions::after`].
     ///
     /// # Errors
     /// - [`RequestError::Validation`] if `wait` exceeds
@@ -463,11 +478,14 @@ impl Inbox {
             .collect()
     }
 
-    /// Removes `pings` from the inbox, but only in the revision you received:
-    /// a ping its sender replaced since stays pending. Needs write capability
-    /// on each inbox's `.inbox` file; pings outside it, unknown, and repeated
-    /// entries are ignored. Acknowledge only pings you no longer need the
-    /// homeserver to keep.
+    /// Deletes `pings` from their inboxes. No device or app of the user
+    /// receives them again, and their senders aren't told. Acknowledge only
+    /// pings you no longer need the homeserver to keep.
+    ///
+    /// A ping is deleted only in the revision you received: one its sender
+    /// replaced since stays pending. Needs write capability on each inbox's
+    /// `.inbox` file; pings outside it, unknown, and repeated entries are
+    /// ignored.
     ///
     /// Pass the pings a fetch returned, as `acknowledge(&pings)`, or the
     /// [`PingAcknowledgment`]s you kept of them.

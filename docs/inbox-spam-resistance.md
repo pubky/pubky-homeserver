@@ -198,9 +198,9 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
 An inbox is a `.inbox` file that the recipient's app writes in a directory of
 their storage, and a ping's path is that file's path. Sends to any other path
 get `404 inbox_not_found`, so strangers can only reach inboxes that the
-recipient's apps opened. Deleting the file closes the inbox and deletes its
+recipient's apps created. Deleting the file deletes the inbox and its
 pending pings, in the same transaction. A send locks the file's row while it
-stores its ping, so a close waits for it and can't leave a ping behind.
+stores its ping, so the delete waits for it and can't leave a ping behind.
 
 The file scopes the inbox's pings: sending needs `w` on it, fetching `r`, and
 acknowledging `w`. A send has the capabilities of the grant that signed it. So
@@ -219,7 +219,7 @@ An inbox holds at most 1,000 pending pings by default
 (`inbox.max_pending_per_inbox`), and all of a recipient's inboxes together at
 most 5,000 (`inbox.max_pending_per_recipient`). These limits protect the
 homeserver, not the recipient: they stop one account from growing without end,
-however many inboxes its apps open. When either is reached, new pings get
+however many inboxes its apps create. When either is reached, new pings get
 `429 inbox_full`.
 
 The total isn't shared out among origins. An origin's share is counted in each
@@ -233,7 +233,7 @@ recipient; see
   would let an attacker push out real pings.
 
 A recipient recovers by acknowledging pings, including junk ones, or by
-closing an inbox, which deletes its pings.
+deleting an inbox, which deletes its pings.
 
 ### Which limit a sender is told
 
@@ -275,7 +275,7 @@ seconds, and rejects new pings that would exceed it without counting:
   earlier in the order.
 - **It's kept in memory, per replica**, like the send rates.
 
-A send to a closed inbox gets `404 inbox_not_found` before any of them, and
+A send to a deleted inbox gets `404 inbox_not_found` before any of them, and
 the send rates are checked before the inbox is looked up.
 
 ### 4. Homeserver-wide backstops
@@ -342,7 +342,8 @@ and keeps no record of the proofs it has seen.
 - **A captured request can only send its own ping again.** That replaces the
   sender's pending ping in that inbox with the captured one, also if the
   sender sent a newer one meanwhile. If the recipient acknowledged the ping
-  meanwhile, or closed and reopened the inbox, it stores the ping again.
+  meanwhile, or deleted the inbox and created it again, it stores the ping
+  again.
 - **Capturing a request takes whoever ends its TLS connection:** the
   homeserver or its reverse proxy, which can drop or delay pings anyway.
 - **Recording proofs would cost a database write per send**, and a table that
@@ -500,14 +501,14 @@ hours with many origins, attackers have more addresses than the limit stops.
 
 An origin's share is counted in each inbox on its own, and the recipient's
 total of 5,000 isn't shared out among origins. The same addresses can therefore
-hold a share in every inbox a recipient has opened.
+hold a share in every inbox a recipient has.
 
 With more than five inboxes, the total is reached before the inboxes are full.
 The more inboxes there are, the fewer pings each one needs by then, and the
 fewer addresses that takes. With the default limits, keeping new senders out
 of all of a recipient's inboxes takes:
 
-| Inboxes the recipient opened | Addresses or `/48`s |
+| Inboxes the recipient has | Addresses or `/48`s |
 | --- | --- |
 | 5 or fewer | About 240, which fill every inbox |
 | 10 | About 20 |
@@ -519,12 +520,12 @@ out of inboxes that aren't full, too.
 
 The effect is the same as for a full inbox. Senders with a pending ping can
 still replace it, others get `429 inbox_full`, and the recipient recovers by
-acknowledging pings or closing inboxes.
+acknowledging pings or deleting inboxes.
 
 The total stays a plain count because it protects the homeserver, not the
 recipient. How many inboxes a user has is up to their apps, so
 [docs/INBOX.md](INBOX.md#keep-your-inbox-from-filling-up) tells app developers
-to open only the inboxes they need.
+to create only the inboxes they need.
 
 ### Many addresses can fill the homeserver-wide ping cap
 

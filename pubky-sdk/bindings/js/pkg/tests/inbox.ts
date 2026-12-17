@@ -15,13 +15,13 @@ const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkd
 const CHAT = "/pub/inbox.test/chat/";
 const NEWS = "/pub/inbox.test/news/";
 
-/** Signs up a new user and opens their chat and news inboxes. */
+/** Signs up a new user and creates their chat and news inboxes. */
 async function signUp(sdk: Pubky) {
   const signer = sdk.signer(Keypair.random());
   await signer.signup(HOMESERVER);
   const session = await signer.signin("inbox.test");
-  await session.inbox.open(CHAT);
-  await session.inbox.open(NEWS);
+  await session.inbox.create(CHAT);
+  await session.inbox.create(NEWS);
   return session;
 }
 
@@ -61,19 +61,19 @@ test("inbox: a sender pings a recipient who fetches and acknowledges it", async 
   t.end();
 });
 
-test("inbox: a closed inbox loses its pings and rejects new ones", async t => {
+test("inbox: a deleted inbox loses its pings and rejects new ones", async t => {
   const sdk = Pubky.testnet();
   const sender = await signUp(sdk);
   const recipient = await signUp(sdk);
   const ping = { recipient: recipient.info.publicKey.z32(), inbox: CHAT };
   await sender.inbox.send(ping);
 
-  await recipient.inbox.close(CHAT);
+  await recipient.inbox.delete(CHAT);
 
-  t.deepEqual(await recipient.inbox.fetch(CHAT), [], "closing deletes the pings");
+  t.deepEqual(await recipient.inbox.fetch(CHAT), [], "deleting the inbox deletes its pings");
   try {
     await sender.inbox.send(ping);
-    t.fail("sending to a closed inbox must fail");
+    t.fail("sending to a deleted inbox must fail");
   } catch (error) {
     assertPubkyError(t, error);
     t.equal(getStatusCode(error), 404);

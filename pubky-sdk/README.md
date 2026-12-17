@@ -263,11 +263,15 @@ The high-level Rust storage APIs and JavaScript `Client.fetch` do this automatic
 
 ## Inbox
 
-Send small pings to other users, and receive your own. An app opens an inbox in
-a directory of its user's storage, and senders ping that directory.
+Send small pings to other users, and receive your own. An app creates an inbox
+in a directory of its user's storage, and senders ping that directory.
 Sending and acknowledging need write capability on the inbox, fetching read
 capability. `Inbox::send` finds the recipient's homeserver and sends the ping
 there, signed with your grant. See [the inbox guide](../docs/INBOX.md).
+
+A ping says that something is new; it isn't a message queue. A sender's newer
+ping to an inbox replaces their pending one, and an inbox stays, with its
+pings, until you delete it.
 
 > [!WARNING]
 > The inbox is experimental. Expect breaking changes in any release.
@@ -275,10 +279,11 @@ there, signed with your grant. See [the inbox guide](../docs/INBOX.md).
 ```rust no_run
 use pubky::{InboxFetchOptions, MAX_INBOX_FETCH_WAIT, OutgoingPing, PubkySession, PublicKey};
 # async fn run(session: PubkySession, recipient: PublicKey) -> pubky::Result<()> {
-// Open an inbox, so others can ping you there.
-session.inbox().open("/pub/my-app/chat/").await?;
+// Create an inbox once, so others can ping you there. It stays until you
+// delete it.
+session.inbox().create("/pub/my-app/chat/").await?;
 
-// Send to another user's inbox.
+// Send to another user's inbox. This replaces your pending ping there.
 session
     .inbox()
     .send(&OutgoingPing {
@@ -290,7 +295,7 @@ session
     .await?;
 
 // Receive from that inbox: wait for a ping as long as the homeserver allows,
-// handle the pings, then acknowledge them.
+// handle the pings, then acknowledge them, which deletes them.
 let pings = session
     .inbox()
     .fetch(

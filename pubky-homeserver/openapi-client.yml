@@ -109,7 +109,7 @@ info:
     An inbox is a `.inbox` file that the recipient's app writes with `PUT` in
     a directory under `/pub/` or `/priv/`; its content is ignored. A ping's
     path is that file's path, such as `/pub/example.com/.inbox`. Deleting the
-    file closes the inbox and deletes its pending pings.
+    file deletes the inbox and its pending pings.
 
     - **Senders** can be users of any homeserver and need no session here.
       Each send carries the sender's grant and a custom proof that contains

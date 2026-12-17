@@ -28,7 +28,7 @@ pub struct ReceivedPing {
     /// The sender's public key in z-base-32: the identity whose grant signed
     /// the ping, as the homeserver verified it.
     pub sender: String,
-    /// The inbox the ping arrived in: the directory an app opened, such as
+    /// The inbox the ping arrived in: the directory of an inbox, such as
     /// `/pub/example.com/`.
     pub inbox: String,
     /// The version of the ping in its inbox. An acknowledgment names it.
@@ -111,15 +111,16 @@ pub struct InboxFetchOptions {
     /// Maximum number of pings, 1 to 100. Defaults to 100.
     #[tsify(optional)]
     pub limit: Option<u32>,
-    /// Seconds to wait for a ping if none is pending, 0 to 25, which is
-    /// `Inbox.maxWaitSeconds()`. Defaults to 0.
+    /// Seconds to wait for a ping if the fetch has none to return, 0 to 25,
+    /// which is `Inbox.maxWaitSeconds()`. Defaults to 0.
     ///
     /// A waiting fetch times out 10 seconds after its wait, whatever the
     /// client's `requestTimeout` is.
     #[tsify(optional)]
     pub wait_seconds: Option<u32>,
     /// Only the pings after the one with this `cursor`. Use it to read past
-    /// pings you haven't acknowledged. Defaults to the oldest pending ping.
+    /// pings you haven't acknowledged, and to wait for new ones. Defaults to
+    /// the oldest pending ping.
     #[tsify(optional)]
     pub after: Option<String>,
 }
@@ -131,7 +132,8 @@ pub struct OutgoingPing {
     /// The recipient's public key in z-base-32, with or without the `pubky`
     /// prefix.
     pub recipient: String,
-    /// The recipient's inbox: a directory an app of theirs opened, such as
+    /// The recipient's inbox: a directory where an app of theirs created an
+    /// inbox, such as
     /// `/pub/example.com/`, ending in `/`. Your grant needs write capability
     /// on its `.inbox` file. A newer ping to the same inbox replaces your
     /// pending one.
@@ -160,7 +162,7 @@ pub struct AcceptedPing {
 /// Experimental: expect breaking changes in any release. See
 /// [the inbox guide](https://github.com/pubky/pubky-homeserver/blob/main/docs/INBOX.md).
 ///
-/// The inbox client of a session, from `session.inbox`. It opens and closes
+/// The inbox client of a session, from `session.inbox`. It creates and deletes
 /// the user's inboxes, receives the pings in the inboxes that the session's
 /// capabilities cover, and sends pings to other users.
 ///
@@ -196,32 +198,44 @@ impl Session {
 
 #[wasm_bindgen]
 impl Inbox {
-    /// Opens an inbox in the directory `inbox`, such as `/pub/example.com/`,
+    /// Creates an inbox in the directory `inbox`, such as `/pub/example.com/`,
     /// by writing its `.inbox` file. Senders can then ping that directory.
-    /// Opening an open inbox keeps its pings.
+    ///
+    /// The inbox stays until you delete it, also while your app isn't
+    /// running. Create it once; creating an inbox that exists keeps its
+    /// pings.
     ///
     /// Anyone can tell whether an inbox exists by sending to it, also under
     /// `/priv/`. For an inbox only your contacts should know of, use a
     /// directory with a random name and share it with them.
-    pub async fn open(&self, inbox: String) -> JsResult<()> {
-        self.0.open(&inbox).await?;
+    pub async fn create(&self, inbox: String) -> JsResult<()> {
+        self.0.create(&inbox).await?;
         Ok(())
     }
 
-    /// Closes the inbox in the directory `inbox` by deleting its `.inbox`
-    /// file. The homeserver deletes its pending pings and rejects new ones.
-    pub async fn close(&self, inbox: String) -> JsResult<()> {
-        self.0.close(&inbox).await?;
-        Ok(())
-    }
-
-    /// Sends a ping to its recipient: finds the recipient's homeserver and
-    /// sends the ping there, signed with this session's grant. You need no
-    /// account or session there.
+    /// Deletes the inbox in the directory `inbox`, and its pending pings with
+    /// it, by deleting its `.inbox` file. The homeserver then rejects new
+    /// pings to that directory.
     ///
-    /// Creates the ping in its inbox, or replaces your pending ping there.
-    /// Retrying is safe. The homeserver accepts a signed ping for 120
-    /// seconds, so the device's clock must be roughly right.
+    /// This isn't a cleanup step for when your app stops: delete an inbox
+    /// only when the app won't receive there anymore.
+    pub async fn delete(&self, inbox: String) -> JsResult<()> {
+        self.0.delete(&inbox).await?;
+        Ok(())
+    }
+
+    /// Sends a ping to its recipient, where it replaces the ping you have
+    /// pending in the same inbox, if any. The recipient gets your latest ping
+    /// to an inbox, not every one you sent: a ping says that something is
+    /// new, so keep the messages themselves elsewhere, for example in your
+    /// storage.
+    ///
+    /// Finds the recipient's homeserver and sends the ping there, signed with
+    /// this session's grant. You need no account or session there.
+    ///
+    /// A new ping and a replacement get the same response, so retrying is
+    /// safe. The homeserver accepts a signed ping for 120 seconds, so the
+    /// device's clock must be roughly right.
     pub async fn send(&self, ping: Ts<OutgoingPing>) -> JsResult<Ts<AcceptedPing>> {
         let accepted = self.0.send(&outgoing_ping(&ping)?).await?;
         serialize_ts(&AcceptedPing {
@@ -231,15 +245,16 @@ impl Inbox {
     }
 
     /// Pending pings in the inbox in the directory `inbox`, such as
-    /// `/pub/example.com/`, oldest first. With `waitSeconds`, waits up to
-    /// that long for a ping when none is pending.
+    /// `/pub/example.com/`, oldest first. Fetching doesn't remove them: until
+    /// you acknowledge a ping, every fetch returns it again.
+    ///
+    /// With `waitSeconds`, the fetch waits up to that long, but only if it
+    /// has no ping to return. Pings you haven't acknowledged count, so the
+    /// fetch returns them at once instead of waiting for a new one. To wait
+    /// for pings you haven't seen, pass the last ping's `cursor` as `after`.
     ///
     /// A fetch reads one inbox. To receive from several, run one fetch loop
     /// for each.
-    ///
-    /// Fetching doesn't remove pings: until you acknowledge them, the next
-    /// fetch returns them again. To read past them, pass the last ping's
-    /// `cursor` as `after`.
     pub async fn fetch(
         &self,
         inbox: String,
@@ -268,10 +283,13 @@ impl Inbox {
         ))
     }
 
-    /// Removes the pings in the revision you received. A ping its sender
+    /// Deletes the pings from their inboxes. No device or app of the user
+    /// receives them again, and their senders aren't told. Acknowledge only
+    /// pings you no longer need the homeserver to keep.
+    ///
+    /// A ping is deleted only in the revision you received: one its sender
     /// replaced since stays pending. Needs write capability on each inbox's
-    /// `.inbox` file; others are ignored. Acknowledge only pings you no
-    /// longer need the homeserver to keep.
+    /// `.inbox` file; others are ignored.
     ///
     /// Pass the pings a fetch returned, or objects with their `sender`,
     /// `inbox`, and `revision`.

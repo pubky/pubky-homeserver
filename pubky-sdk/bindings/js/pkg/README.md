@@ -720,25 +720,33 @@ JavaScript examples and the verification contract.
 > [!WARNING]
 > The inbox is experimental. Expect breaking changes in any release.
 
-Send small pings to other users, and receive your own. An app opens an inbox in
-a directory of its user's storage, and senders ping that directory. Sending and
-acknowledging need write capability on the inbox, fetching read capability.
+Send small pings to other users, and receive your own. An app creates an inbox
+in a directory of its user's storage, and senders ping that directory. Sending
+and acknowledging need write capability on the inbox, fetching read capability.
+
+A ping says that something is new; it isn't a message queue. A sender's newer
+ping to an inbox replaces their pending one, and an inbox stays, with its
+pings, until you delete it.
 
 ```js
-// Open an inbox, so others can ping you there.
-await session.inbox.open("/pub/my-app/chat/");
+// Create an inbox once, so others can ping you there. It stays until you
+// delete it.
+await session.inbox.create("/pub/my-app/chat/");
 
-// Send to another user's inbox. The SDK finds the recipient's homeserver and
-// sends the ping there, signed with your grant.
+// Send to another user's inbox. This replaces your pending ping there. The SDK
+// finds the recipient's homeserver and sends the ping there, signed with your
+// grant.
 await session.inbox.send({
   recipient: recipient.z32(),
   inbox: "/pub/my-app/chat/",
   payload: "<your payload>", // Optional.
 });
 
-// Receive from that inbox: wait up to 25 seconds, handle the pings, then
-// acknowledge them.
-const pings = await session.inbox.fetch("/pub/my-app/chat/", { waitSeconds: 25 });
+// Receive from that inbox: wait as long as the homeserver allows, handle the
+// pings, then acknowledge them, which deletes them.
+const pings = await session.inbox.fetch("/pub/my-app/chat/", {
+  waitSeconds: Inbox.maxWaitSeconds(),
+});
 await session.inbox.acknowledge(pings);
 ```
 

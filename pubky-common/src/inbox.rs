@@ -26,7 +26,7 @@ pub const PINGS_ROUTE: &str = "/inbox/pings";
 /// The route that acknowledges pings (`POST`).
 pub const ACKNOWLEDGMENTS_ROUTE: &str = "/inbox/pings/ack";
 
-/// The name of the file that opens an inbox in its directory. An inbox's path
+/// The name of the file that makes its directory an inbox. An inbox's path
 /// on the wire is this file's path; see [`inbox_marker_path`].
 pub const INBOX_MARKER_FILE_NAME: &str = ".inbox";
 

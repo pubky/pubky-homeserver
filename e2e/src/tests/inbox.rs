@@ -13,11 +13,11 @@ use pubky_testnet::EphemeralTestnet;
 
 use crate::tests::legacy_cookie_session;
 
-/// The inbox every test user opens.
+/// The inbox every test user creates.
 const CHAT_INBOX: &str = "/pub/inbox.e2e/chat/";
 
 /// Signs a new user up at `homeserver`, signs them in with a root grant
-/// session, and opens their [`CHAT_INBOX`].
+/// session, and creates their [`CHAT_INBOX`].
 async fn sign_up(testnet: &EphemeralTestnet, homeserver: &PublicKey) -> PubkySession {
     sign_up_with(&testnet.sdk().unwrap(), homeserver).await
 }
@@ -30,7 +30,7 @@ async fn sign_up_with(pubky: &Pubky, homeserver: &PublicKey) -> PubkySession {
         .signin(ClientId::new("inbox.e2e").unwrap())
         .await
         .unwrap();
-    session.inbox().open(CHAT_INBOX).await.unwrap();
+    session.inbox().create(CHAT_INBOX).await.unwrap();
     session
 }
 
@@ -175,7 +175,7 @@ async fn a_ping_is_acknowledged_by_its_sender_inbox_and_revision_alone() {
 
 #[tokio::test]
 #[pubky_testnet::test]
-async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
+async fn deleting_an_inbox_deletes_its_pings_and_rejects_new_ones() {
     let testnet = EphemeralTestnet::builder().build().await.unwrap();
     let homeserver = testnet.homeserver_app().public_key();
     let sender = sign_up(&testnet, &homeserver).await;
@@ -186,7 +186,7 @@ async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
         .await
         .unwrap();
 
-    recipient.inbox().close(CHAT_INBOX).await.unwrap();
+    recipient.inbox().delete(CHAT_INBOX).await.unwrap();
 
     let pings = recipient
         .inbox()
@@ -213,7 +213,7 @@ async fn a_recipient_reads_each_inbox_on_its_own_and_past_unacknowledged_pings()
     let sender = sign_up(&testnet, &homeserver).await;
     let recipient = sign_up(&testnet, &homeserver).await;
     let inbox = recipient.inbox();
-    inbox.open(NEWS_INBOX).await.unwrap();
+    inbox.create(NEWS_INBOX).await.unwrap();
     sender
         .inbox()
         .send(&chat_ping(&recipient, "first in chat"))
@@ -391,7 +391,7 @@ async fn more_pings_than_one_request_takes_are_acknowledged_in_several() {
 
 #[tokio::test]
 #[pubky_testnet::test]
-async fn an_inbox_that_could_never_receive_is_not_opened() {
+async fn an_inbox_that_could_never_receive_is_not_created() {
     let testnet = EphemeralTestnet::builder().build().await.unwrap();
     let homeserver = testnet.homeserver_app().public_key();
     let recipient = sign_up(&testnet, &homeserver).await;
@@ -399,7 +399,7 @@ async fn an_inbox_that_could_never_receive_is_not_opened() {
     // homeserver delivers pings to.
     let too_long = format!("/pub/{}/", "k".repeat(244));
 
-    let error = recipient.inbox().open(&too_long).await.unwrap_err();
+    let error = recipient.inbox().create(&too_long).await.unwrap_err();
 
     assert!(
         matches!(error, Error::Request(RequestError::Validation { .. })),

@@ -5,7 +5,7 @@
 > and the `[inbox]` configuration in any release, without a migration path.
 > Pending pings might not survive an upgrade.
 
-Apps open inboxes in their users' storage on the homeserver. Other users send
+Apps create inboxes in their users' storage on the homeserver. Other users send
 small pings to an inbox, and the recipient's apps fetch and acknowledge them.
 This guide is for application developers who send and receive pings. For exact
 request and response formats, see the `Inbox` routes in
@@ -35,7 +35,7 @@ The inbox keeps a ping until one of these happens:
 
 - The recipient acknowledges it.
 - The sender replaces it with a newer ping to the same inbox.
-- The recipient closes the inbox.
+- The recipient deletes the inbox.
 - It expires. The sender chooses when; see [Choose an expiry](#choose-an-expiry).
 
 Keep these delivery rules in mind:
@@ -55,46 +55,56 @@ Keep these delivery rules in mind:
 - **Acknowledging removes a ping for every device** of the recipient; see
   [Run one receiver at a time](#run-one-receiver-at-a-time).
 
-## Open an inbox
+## Create an inbox
 
 An inbox is a directory in the user's storage that contains a file named
-`.inbox`. The file is a marker: while it exists, the homeserver accepts pings
-for that directory. Its content is ignored.
+`.inbox`. The file is a marker: while it exists, the inbox exists, and the
+homeserver accepts pings for that directory. Its content is ignored.
 
 ```text
 /pub/example.com/chat/.inbox    makes /pub/example.com/chat/ an inbox
 ```
 
-Opening an inbox writes the marker file. Your app needs `w` on the directory,
+Creating an inbox writes the marker file. Your app needs `w` on the directory,
 as for any other file it writes there:
 
 ```js
-await session.inbox.open("/pub/example.com/chat/");
+await session.inbox.create("/pub/example.com/chat/");
 ```
 
-In Rust, use `session.inbox().open("/pub/example.com/chat/")`. The directory
-must be under `/pub/` or `/priv/` and end in `/`. Opening an inbox that is
-already open keeps its pings.
+In Rust, use `session.inbox().create("/pub/example.com/chat/")`. The directory
+must be under `/pub/` or `/priv/` and end in `/`.
+
+An inbox stays until you delete it, also while your app isn't running, and
+keeps receiving pings. Create it once, for example when the user first signs
+in. Creating an inbox that exists keeps its pings.
 
 Pings aren't files. They don't appear in the directory or in the events
 stream, and you read them through the inbox API; see
 [Receive pings](#receive-pings).
 
-Close an inbox when your app no longer receives there. Closing deletes the
-marker file, and the homeserver deletes the inbox's pending pings with it.
-Senders then get `404 inbox_not_found`.
+### Delete an inbox
+
+Delete an inbox only when your app won't receive there anymore. Deleting
+removes the marker file, and the homeserver deletes the inbox's pending pings
+with it. Senders then get `404 inbox_not_found`.
 
 ```js
-await session.inbox.close("/pub/example.com/chat/");
+await session.inbox.delete("/pub/example.com/chat/");
 ```
 
-Deleting the `.inbox` file any other way, for example with a storage `DELETE`,
-closes the inbox in the same way.
+Don't delete an inbox when your app stops or the user signs out: the pings
+that would have waited for the next start are lost.
 
-An app can open several inboxes, one per purpose, for example one for chat
+Deleting the `.inbox` file any other way, for example with a storage `DELETE`,
+deletes the inbox in the same way.
+
+### Use several inboxes
+
+An app can create several inboxes, one per purpose, for example one for chat
 messages and one for follow requests. The path of each `.inbox` file can be at
-most 255 bytes. The SDKs refuse to open an inbox with a longer one, because it
-could never receive a ping.
+most 255 bytes. The SDKs refuse to create an inbox with a longer one, because
+it could never receive a ping.
 
 ### Who can use an inbox
 
@@ -104,7 +114,7 @@ inbox's `.inbox` file. A capability on a directory covers the files in it, so
 
 | Action | Whose grant | Capability on the `.inbox` file |
 | --- | --- | --- |
-| Open or close the inbox | Recipient's | `w` |
+| Create or delete the inbox | Recipient's | `w` |
 | Send a ping to it | Sender's | `w` |
 | Fetch its pings | Recipient's | `r` |
 | Acknowledge its pings | Recipient's | `w` |
@@ -116,12 +126,12 @@ pings stay pending until they expire.
 
 ### Keep an inbox private
 
-Anyone can tell whether an inbox exists by sending a ping to it: an open inbox
+Anyone can tell whether an inbox exists by sending a ping to it: an inbox
 accepts it, any other directory returns `404 inbox_not_found`. This holds for
 `/priv/` as well. Under `/pub/`, the `.inbox` file is also publicly listed, like
 every other file there.
 
-For an inbox that only your contacts should know about, open it in a directory
+For an inbox that only your contacts should know about, create it in a directory
 with a random name, such as `/priv/example.com/inbox-k3j9x2/`, and share the
 directory with them privately.
 
@@ -135,10 +145,10 @@ Pings live on the **recipient's** homeserver:
   need no account or session there: your app signs each ping with its grant,
   and the recipient's homeserver verifies the signature.
 
-A homeserver accepts pings only for its own users' open inboxes. Sending to
-anyone else, to a directory without an open inbox, or to a disabled user fails
+A homeserver accepts pings only for its own users' inboxes. Sending to
+anyone else, to a directory without an inbox, or to a disabled user fails
 with `404 inbox_not_found`. Disabled users can still fetch and acknowledge the
-pings they have, and close inboxes, but can't open new ones.
+pings they have, and delete inboxes, but can't create new ones.
 
 ## Receive pings
 
@@ -149,10 +159,14 @@ directory, and get its pending pings, oldest first, at most 100 at a time:
 const pings = await session.inbox.fetch("/pub/example.com/chat/", { waitSeconds: 25 });
 ```
 
-With `waitSeconds`, the fetch returns as soon as a ping is pending in that
-inbox, or after that time with an empty list. The maximum is 25 seconds: in
-the SDKs, `Inbox.maxWaitSeconds()` in JavaScript and `MAX_INBOX_FETCH_WAIT` in
-Rust.
+With `waitSeconds`, a fetch that has no ping to return waits up to that long
+for one, and returns an empty list if none arrives. The maximum is 25 seconds:
+in the SDKs, `Inbox.maxWaitSeconds()` in JavaScript and `MAX_INBOX_FETCH_WAIT`
+in Rust.
+
+A fetch that has a ping to return never waits. Pings you haven't acknowledged
+count, so a waiting fetch doesn't wait for new pings while old ones are
+pending; see [Run a receive loop](#run-a-receive-loop).
 
 The SDKs give a waiting fetch its own timeout of 10 seconds more than its
 wait, so a shorter request timeout of your client doesn't end it early. If you
@@ -188,31 +202,55 @@ returns the same pings.
 
 ### Run a receive loop
 
-Handle each ping, then acknowledge it:
+Fetch the pings after the last one you received, handle each, and acknowledge
+the ones you're done with:
 
 ```js
 async function receivePings(session, inbox, handle) {
+  let after; // Undefined starts at the oldest pending ping.
   while (true) {
-    const pings = await session.inbox.fetch(inbox, { waitSeconds: Inbox.maxWaitSeconds() });
+    const pings = await session.inbox.fetch(inbox, {
+      waitSeconds: Inbox.maxWaitSeconds(),
+      after,
+    });
+    const done = [];
     for (const ping of pings) {
-      await handle(ping);
+      if (await handle(ping)) done.push(ping);
     }
-    if (pings.length > 0) await session.inbox.acknowledge(pings);
+    if (done.length > 0) await session.inbox.acknowledge(done);
+    if (pings.length > 0) after = pings.at(-1).cursor;
   }
 }
 ```
 
 `handle` is your application's code. Typically, it fetches the content the ping
-points to. It must be safe to repeat, because a ping can arrive more than once,
-for example when your app stops between handling a ping and acknowledging it.
+points to. It returns whether the ping can be acknowledged; see
+[When to acknowledge](#when-to-acknowledge). It must be safe to repeat, because
+a ping can arrive more than once, for example when your app stops between
+handling a ping and acknowledging it.
+
+Pass `after`, even if you acknowledge every ping today. Without it, one ping
+that stays unacknowledged makes every fetch return at once with the same
+pings, and the loop repeats without a pause until the homeserver answers
+`429 rate_limited`.
 
 In Rust:
 
 ```rust
-let options = InboxFetchOptions { wait: Some(MAX_INBOX_FETCH_WAIT), ..Default::default() };
-let pings = session.inbox().fetch("/pub/example.com/chat/", options).await?;
-// Handle the pings.
-session.inbox().acknowledge(&pings).await?;
+let mut after = None;
+loop {
+    let options = InboxFetchOptions {
+        wait: Some(MAX_INBOX_FETCH_WAIT),
+        after: after.clone(),
+        ..Default::default()
+    };
+    let pings = session.inbox().fetch("/pub/example.com/chat/", options).await?;
+    // Handle the pings. This example is done with all of them.
+    session.inbox().acknowledge(&pings).await?;
+    if let Some(last) = pings.last() {
+        after = Some(last.cursor.clone());
+    }
+}
 ```
 
 In a real client, also handle errors as described in
@@ -238,10 +276,11 @@ loop should, then checks that inbox every 5 seconds.
 
 ### When to acknowledge
 
-Acknowledge a ping once you no longer need the homeserver to keep it. An
-acknowledged ping is gone from the inbox.
+Acknowledging deletes a ping from its inbox. None of the user's devices or
+apps receives it again, and its sender isn't told. So acknowledge a ping once
+you no longer need the homeserver to keep it.
 
-- **You handled it:** acknowledge it, as in the loop above.
+- **You handled it:** acknowledge it.
 - **You can never handle it**, for example because its payload is malformed:
   acknowledge it anyway. Otherwise it stays pending until it expires.
 - **You can't handle it right now**, for example because the sender's
@@ -260,18 +299,10 @@ doesn't remove the newer version. You receive it on your next fetch.
 
 ### Read past unacknowledged pings
 
-Unacknowledged pings stay at the front of their inbox's order, so a fetch keeps
-returning them. To get the pings after them, pass the last ping's `cursor` as
-`after`:
-
-```js
-let after; // Undefined starts at the oldest pending ping.
-while (true) {
-  const pings = await session.inbox.fetch(inbox, { waitSeconds: 25, after });
-  // Handle the pings, and acknowledge the ones you handled.
-  if (pings.length > 0) after = pings.at(-1).cursor;
-}
-```
+Unacknowledged pings stay at the front of their inbox's order, so a fetch
+without `after` keeps returning them. The loop in
+[Run a receive loop](#run-a-receive-loop) gets the pings after them, because it
+passes the last ping's `cursor` as `after`.
 
 A fetch without `after` starts at the oldest pending ping again. Fetch that way
 when your app starts, and whenever you retry the pings you left behind. A ping
@@ -291,7 +322,7 @@ account:
 - **Across devices**, have each client take a storage lock (WebDAV `LOCK`) on a
   file your app agrees on, such as `/pub/example.com/chat/receiver.lock`,
   before it starts its loop, and refresh the lock while the loop runs. The file
-  doesn't need to exist. Don't lock the `.inbox` file itself, or closing the
+  doesn't need to exist. Don't lock the `.inbox` file itself, or deleting the
   inbox needs the lock token.
 
 The device that handles a ping must leave the result where the user's other
@@ -303,10 +334,10 @@ Each inbox holds a limited number of pending pings, 1,000 by default, and all
 of an account's inboxes together hold 5,000. Unknown senders can fill an inbox
 while you're offline, which delays pings from people you know. So don't leave
 pings unacknowledged for longer than you need to, including pings from senders
-you don't recognize. Close inboxes your app no longer reads: their pings count
+you don't recognize. Delete inboxes your app no longer reads: their pings count
 toward the account's total until they expire.
 
-Open only the inboxes you need. Every sender network gets a share of each
+Create only the inboxes you need. Every sender network gets a share of each
 inbox, so the more inboxes an account has, the fewer networks it takes to
 reach the account's total and keep new senders out of all its inboxes. With
 the default limits, that takes about 240 networks for an account with up to 5
@@ -353,6 +384,11 @@ These limits are fixed. An operator can add limits per network on top; see
 Send with your grant session. The SDK finds the recipient's homeserver, signs
 the ping with your grant, and sends it there.
 
+A ping replaces the one you have pending in the same inbox. The recipient gets
+your latest ping to an inbox, not every one you sent. So don't send each
+message as a ping: write the messages to your storage, and send a ping that
+says there's something new.
+
 ```js
 await session.inbox.send({
   recipient: recipient.z32(),
@@ -364,10 +400,11 @@ await session.inbox.send({
 
 In Rust, use `session.inbox().send(&OutgoingPing { .. })`.
 
-- `inbox` is a directory where the recipient's app opened an inbox, ending in
-  `/`. Agree on it in your app, or learn it from the recipient. Your grant needs
-  `w` on its `.inbox` file, or the send fails with `403 path_not_permitted`.
-  Each sender has at most one pending ping per inbox, so a new one replaces it.
+- `inbox` is a directory where the recipient's app created an inbox, ending in
+  `/`. Agree on it in your app, or learn it from the recipient. Your own grant
+  needs `w` on the same path, the inbox's `.inbox` file, although the file is
+  in the recipient's storage. Otherwise the send fails with
+  `403 path_not_permitted`.
 - `payload` is optional: an opaque string of 1 to 512 bytes in UTF-8, without
   NUL characters. The homeserver stores and delivers it unchanged, so your
   application chooses the encoding. With Base64, a payload carries at most 384
@@ -536,8 +573,8 @@ These responses depend on the state of the inbox, the limits, or your session:
 | `401 unauthenticated` | For a fetch or acknowledgment: the grant session ended. Refresh it, or sign the user in again. The SDKs have tried to refresh it by then, and report this as a credential-refresh error with status 401, not as a server error. |
 | `401 invalid_authentication` | For a send: the homeserver rejected the ping's proof. The grant expired, the device's clock is off by more than the homeserver accepts, the proof names another homeserver, or the proof is malformed. |
 | `413 credential_too_large` | For a send: your grant is larger than 16 KiB. Request fewer capabilities. |
-| `403 path_not_permitted` | Your grant doesn't cover the inbox's `.inbox` file: it needs `w` to send, and `r` to fetch from that inbox. |
-| `404 inbox_not_found` | The recipient has no open inbox in that directory on this homeserver. Check the directory, or look up their homeserver again. |
+| `403 path_not_permitted` | Your grant doesn't cover the path of the inbox's `.inbox` file: it needs `w` to send, and `r` to fetch from that inbox. A sender's own grant must cover the path too, although the inbox is the recipient's. |
+| `404 inbox_not_found` | The recipient has no inbox in that directory on this homeserver. Check the directory, or look up their homeserver again. |
 | `429 sender_limit` | You have 100 pending pings to all recipients together. Pings to a recipient who was disabled since count until they expire. |
 | `429 inbox_full` | The inbox holds 1,000 pending pings, or the recipient's inboxes hold 5,000 together. |
 | `429 ip_limit` | Pings sent from your network have reached their limit; see [Switch networks](#switch-networks). |
