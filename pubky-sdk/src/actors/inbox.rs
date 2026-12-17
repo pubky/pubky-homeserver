@@ -40,7 +40,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     GrantSessionView, Pkdns, PubkySession, Result,
     client::{homeserver_url, user_endpoint_url},
-    errors::{AuthError, RequestError},
+    custom_pop::CustomPopError,
+    errors::{AuthError, Error, RequestError},
     util::{read_json_body, read_response_body},
 };
 
@@ -409,9 +410,14 @@ impl Inbox {
     ///   [inbox directory](Inbox#inbox-directories), its TTL is zero, or the
     ///   recipient has no published homeserver.
     /// - [`Error::Authentication`](crate::errors::Error::Authentication) if
-    ///   the session can't sign the ping: it isn't grant-backed, or its grant
-    ///   expired or is a child grant. No request is sent then. Sign the user
-    ///   in again.
+    ///   the session can't sign the ping. No ping is sent then.
+    ///   - It isn't grant-backed, its grant expired, or its signing key is
+    ///     gone: sign the user in again.
+    ///   - Its grant is a child grant, which can't send yet.
+    ///   - Signing failed, which a browser's key store can cause: retry.
+    ///
+    ///   All but a missing key and a failed signature are found before the
+    ///   recipient's homeserver is looked up.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
     ///   `401 invalid_authentication` for a wrong clock,
     ///   `403 path_not_permitted` when your grant can't write to the inbox,
@@ -419,9 +425,14 @@ impl Inbox {
     ///   `429 inbox_full`.
     /// - Pkarr and transport errors.
     pub async fn send(&self, ping: &OutgoingPing) -> Result<AcceptedPing> {
-        // Check what needs no network before the lookup.
+        // Check what needs no network before the lookup, which can take
+        // seconds and fails in its own way if the recipient has no homeserver.
         let ping_to_sign = ping_to_sign(ping)?;
         let grant = self.grant_session()?;
+        grant
+            .check_can_create_custom_pop()
+            .await
+            .map_err(signing_error)?;
 
         let client = self.session.client();
         let homeserver = Pkdns::with_client(client.clone())
@@ -435,7 +446,7 @@ impl Inbox {
         let proof = grant
             .create_custom_pop(to_json(&proof_data))
             .await
-            .map_err(|error| AuthError::Validation(format!("couldn't sign the ping: {error}")))?;
+            .map_err(signing_error)?;
 
         // The ping goes to the recipient's homeserver itself, not to a user's
         // `_pubky` name, and carries no session: the proof authenticates it.
@@ -637,6 +648,20 @@ fn ping_to_sign(ping: &OutgoingPing) -> Result<SignedPing> {
     })
 }
 
+/// The error of a ping that couldn't be signed.
+///
+/// A failure of the browser's session coordination keeps the error it came
+/// with, for example a storage error, so callers can still tell it apart.
+/// Every other failure means that this session can't sign.
+fn signing_error(error: CustomPopError) -> Error {
+    match error {
+        CustomPopError::SessionState(source) => *source,
+        cannot_sign => {
+            AuthError::Validation(format!("couldn't sign the ping: {cannot_sign}")).into()
+        }
+    }
+}
+
 /// A wire value as JSON. The inbox's wire types hold only strings, numbers,
 /// and JSON, so they always serialize.
 fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
@@ -646,7 +671,13 @@ fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::errors::Error;
+    use crate::{
+        GrantCredential, PubkyHttpClient,
+        actors::auth::grant::{
+            credential::{GrantChain, now_unix},
+            custom_pop::tests::credential,
+        },
+    };
 
     #[test]
     fn a_fetch_sets_a_request_timeout_only_to_outlast_its_wait() {
@@ -692,6 +723,52 @@ mod tests {
         check_read_timeout_allows(wait, None).unwrap();
         // A fetch that doesn't wait is an ordinary request.
         check_read_timeout_allows(Duration::ZERO, Some(SECOND)).unwrap();
+    }
+
+    /// A ping to a recipient who has no homeserver, sent with the session of
+    /// `credential` and a client that can't look anything up.
+    async fn send_to_a_recipient_without_a_homeserver(credential: GrantCredential) -> Error {
+        let mut client = PubkyHttpClient::builder();
+        client.isolated_pkarr_test();
+        let session = PubkySession::from_grant_credential(client.build().unwrap(), credential);
+        let ping = OutgoingPing {
+            recipient: pubky_common::crypto::Keypair::random().public_key(),
+            inbox: "/pub/example.com/chat/".into(),
+            payload: None,
+            ttl: None,
+        };
+        session.inbox().send(&ping).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_cannot_sign_is_reported_before_the_recipient_is_looked_up() {
+        let (expired, _) = credential();
+        expired.state.lock().await.grant_claims.exp = now_unix();
+        let (mut child, _) = credential();
+        child.chain = GrantChain::Child {
+            parent_jws: "a parent grant".into(),
+        };
+
+        for cannot_sign in [expired, child] {
+            let error = send_to_a_recipient_without_a_homeserver(cannot_sign).await;
+
+            // The lookup would fail as a request or a Pkarr error.
+            assert!(matches!(error, Error::Authentication(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_failed_session_coordination_keeps_its_own_error() {
+        let storage_failure = Error::Request(RequestError::Validation {
+            message: "the key store is unavailable".into(),
+        });
+
+        let error = signing_error(CustomPopError::SessionState(Box::new(storage_failure)));
+
+        assert!(
+            matches!(error, Error::Request(RequestError::Validation { .. })),
+            "{error}"
+        );
     }
 
     #[test]

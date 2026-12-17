@@ -429,9 +429,15 @@ proof a ping needs
 ([#887](https://github.com/pubky/pubky-homeserver/issues/887)). They can still
 receive.
 
-When a session can't sign a ping, because of a child grant or an expired one,
-the SDKs report an authentication error and send nothing. Sign the user in
-again.
+When a session can't sign a ping, the SDKs report an authentication error and
+send no ping:
+
+- **The grant expired, or its signing key is gone:** sign the user in again.
+- **The grant is a child grant:** it can't send yet, as described above.
+- **Signing failed,** which a browser's key store can cause: try again.
+
+The SDKs find an expired grant and a child grant before they look up the
+recipient's homeserver.
 
 A session without a grant, such as a deprecated cookie session, can't send,
 fetch, or acknowledge. The SDKs report that as an authentication error too,
