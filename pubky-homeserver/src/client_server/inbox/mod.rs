@@ -64,8 +64,12 @@
 //! - **One statement creates or replaces a ping.** The unique constraint on
 //!   `(sender, recipient, path)` and `ON CONFLICT` leave exactly one pending
 //!   ping per sender and inbox, also where an expired one is still stored.
-//! - **Creation and replacement look the same to the sender**, so it can't
-//!   tell whether the recipient acknowledged an earlier ping.
+//! - **Creation and replacement get the same response**, so an accepted
+//!   send doesn't tell the sender whether the recipient acknowledged its
+//!   earlier ping. A rejected one does: a replacement passes no capacity
+//!   check, so a sender that is told a limit is reached knows that its ping
+//!   to that inbox is no longer pending. A sender at its own limit can test
+//!   that whenever it likes; `docs/INBOX.md` says so.
 //! - **Subscribe before the first fetch.** A ping committed between the fetch
 //!   and the wait still wakes the request.
 //! - **Notifications are only hints.** A woken fetch reads the database.

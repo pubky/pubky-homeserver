@@ -76,7 +76,10 @@ impl RequestRateLimit {
         now: Instant,
     ) -> Result<(), RateLimited> {
         // Check the recipient before taking anything, so a request the
-        // recipient's rate rejects doesn't use up the grant's.
+        // recipient's rate rejects doesn't use up the grant's. Two requests
+        // at the same instant can both pass this check with one of the
+        // recipient's left: the second then uses up one of its grant's and
+        // is rejected below. That costs a grant at most one per such pair.
         self.per_recipient.check(recipient, now)?;
         // Take from the grant before the recipient. A grant over its own
         // rate then can't use up the recipient's, which the user's other

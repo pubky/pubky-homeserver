@@ -241,6 +241,16 @@ that stays unacknowledged makes every fetch return at once with the same
 pings, and the loop repeats without a pause until the homeserver answers
 `429 rate_limited`.
 
+Two things this loop leaves to you:
+
+- **A ping that `handle` declines isn't fetched again by this loop,** because
+  `after` has moved past it. To retry such pings, fetch without `after` from
+  time to time, for example every few minutes, or when the reason for
+  declining is gone.
+- **If `handle` or a request throws, the loop ends.** The pings it handled in
+  that round aren't acknowledged, so they arrive again. Catch errors, wait as
+  [Handle errors](#handle-errors) describes, and continue.
+
 In Rust:
 
 ```rust
@@ -312,7 +322,8 @@ without `after` keeps returning them. The loop in
 passes the last ping's `cursor` as `after`.
 
 A fetch without `after` starts at the oldest pending ping again. Fetch that way
-when your app starts, and whenever you retry the pings you left behind. A ping
+when your app starts, and whenever you retry the pings you left behind; the
+loop doesn't do that by itself. A ping
 that its sender replaces moves to the end of the order, so you receive the new
 version after any cursor.
 
@@ -595,7 +606,7 @@ These responses depend on the state of the inbox, the limits, or your session:
 | `429 rate_limited` | You send more than 30 pings a minute or 10 at once, the homeserver is busy with other sends to this recipient, your app or account has too many waiting fetches, or it fetches or acknowledges too often; see [Limits on how often you fetch and acknowledge](#limits-on-how-often-you-fetch-and-acknowledge). |
 | `429 ip_rate_limited` | Your network sends too often, counting rejected sends too; see [Switch networks](#switch-networks). |
 | `503 service_capacity_exceeded` | The homeserver holds its maximum number of pings. |
-| `503 storage_unavailable` | The homeserver's database is busy or unavailable. Wait for the `Retry-After` delay, then retry. Wait longer each time it fails again. |
+| `503 storage_unavailable` | The homeserver's database is busy or unavailable. Wait for the `Retry-After` delay, then retry. Wait longer each time it fails again, and add a random part to the wait, so that clients don't all retry at the same moment. |
 
 Every `429` and `503` has a `Retry-After` delay. Keep the ping queued and retry
 after it. A receive loop waits for it too before it fetches or acknowledges
