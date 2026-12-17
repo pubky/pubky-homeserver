@@ -19,6 +19,30 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum rows deleted per statement, so no single statement holds locks long.
 const BATCH_SIZE: u32 = 1000;
 
+/// Deletes up to `$1` expired pings, the longest expired first.
+///
+/// The subquery picks and locks the pings to delete. It's written as an
+/// array, so PostgreSQL runs it once per statement, before it looks for the
+/// rows to delete. Written as `row_id IN (SELECT ...)`, PostgreSQL may join
+/// the table with the subquery and run the subquery once for every row it
+/// considers. It did where its statistics were out of date: with a plan it
+/// kept from when nothing was expired, and for a table it took for almost
+/// empty. A statement then ran for seconds to minutes, and sends to the
+/// inboxes of the pings it had locked waited for it.
+///
+/// A send can replace an expired ping at the same time. A ping whose row a
+/// send has locked is skipped, so neither waits for the other. One that a
+/// send replaced since the statement began is checked again when it's
+/// locked, and is no longer expired.
+const DELETE_EXPIRED_PINGS: &str = "DELETE FROM inbox_pings
+     WHERE row_id = ANY(ARRAY(
+         SELECT row_id FROM inbox_pings
+         WHERE expires_at <= now()
+         ORDER BY expires_at
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED
+     ))";
+
 /// Runs cleanup every [`CLEANUP_INTERVAL`] until `shutdown` is cancelled.
 /// A failed run is logged and retried at the next interval. `metrics` counts
 /// the deleted pings and the failed runs.
@@ -58,19 +82,11 @@ async fn clean_up(db: &PgPool, metrics: &InboxMetrics) {
 async fn delete_expired_pings(db: &PgPool) -> Result<u64, sqlx::Error> {
     let mut total_deleted = 0;
     loop {
-        // The outer condition repeats the inner one on purpose. A send can
-        // replace an expired ping while the statement waits for its row. Then
-        // PostgreSQL rechecks only the outer condition, so without it the new
-        // ping would be deleted.
-        let deleted = sqlx::query(
-            "DELETE FROM inbox_pings
-             WHERE row_id IN (SELECT row_id FROM inbox_pings WHERE expires_at <= now() LIMIT $1)
-               AND expires_at <= now()",
-        )
-        .bind(i64::from(BATCH_SIZE))
-        .execute(db)
-        .await?
-        .rows_affected();
+        let deleted = sqlx::query(DELETE_EXPIRED_PINGS)
+            .bind(i64::from(BATCH_SIZE))
+            .execute(db)
+            .await?
+            .rows_affected();
         total_deleted += deleted;
         if deleted < u64::from(BATCH_SIZE) {
             return Ok(total_deleted);
@@ -111,6 +127,104 @@ mod tests {
             .unwrap();
         assert_eq!(paths, ["/pub/a/s2"]);
         assert_eq!(metrics.sample("inbox_pings_expired_total"), 1.0);
+    }
+
+    /// Inserts `count` pings that expired a second ago.
+    async fn insert_expired_pings(db: &PgPool, count: u32) {
+        sqlx::query(
+            "INSERT INTO inbox_pings
+                 (sender_pubky, recipient_pubky, path, revision, payload, received_at, expires_at,
+                  origin_network_hash, origin_site_hash)
+             SELECT 'sender' || number, 'b', '/pub/a/s1', gen_random_uuid(), 'x', now(),
+                    now() - interval '1 second',
+                    decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex')
+             FROM generate_series(1, $1) AS number",
+        )
+        .bind(i64::from(count))
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn count_pings(db: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM inbox_pings")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_run_deletes_more_expired_pings_than_one_statement_takes() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let more_than_two_batches = 2 * BATCH_SIZE + 500;
+        insert_expired_pings(&db, more_than_two_batches).await;
+
+        let deleted = delete_expired_pings(&db).await.unwrap();
+
+        assert_eq!(deleted, u64::from(more_than_two_batches));
+        assert_eq!(count_pings(&db).await, 0);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_run_skips_a_ping_that_a_send_is_replacing_without_waiting_for_the_send() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        insert_expired_pings(&db, 3).await;
+        let mut replacing_send = db.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE inbox_pings SET expires_at = now() + interval '1 hour'
+             WHERE sender_pubky = 'sender1'",
+        )
+        .execute(&mut *replacing_send)
+        .await
+        .unwrap();
+
+        let run = tokio::time::timeout(Duration::from_secs(2), delete_expired_pings(&db));
+        let deleted = run
+            .await
+            .expect("the run doesn't wait for the send")
+            .unwrap();
+
+        assert_eq!(deleted, 2);
+        replacing_send.commit().await.unwrap();
+        let kept: Vec<String> = sqlx::query_scalar("SELECT sender_pubky FROM inbox_pings")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        assert_eq!(kept, ["sender1"]);
+    }
+
+    /// PostgreSQL once ran the subquery that picks the expired pings once for
+    /// every row it considered deleting. As an `InitPlan`, it runs once per
+    /// statement, whatever plan PostgreSQL chooses for the rest.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn the_statement_picks_the_expired_pings_once() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let mut transaction = db.begin().await.unwrap();
+
+        let plan = crate::client_server::inbox::reused_plan(
+            &mut transaction,
+            DELETE_EXPIRED_PINGS,
+            "bigint",
+            "1000",
+        )
+        .await;
+
+        // The picked pings are an input of the scan that deletes them, not
+        // one side of a join with it.
+        let relationships_of_the_deletes_inputs: Vec<&str> = plan[0]["Plan"]["Plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|input| input["Parent Relationship"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            relationships_of_the_deletes_inputs,
+            ["InitPlan", "Outer"],
+            "{plan:#}"
+        );
     }
 
     #[tokio::test]

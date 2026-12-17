@@ -46,10 +46,10 @@ pub(crate) async fn lock_capacity(
 /// replace. An expired ping at the path doesn't count.
 ///
 /// Locks that ping's row until the transaction ends, so it's still there
-/// when the submission replaces it: an acknowledgment or the cleanup that
-/// would delete it waits, and then finds the new revision and expiry
-/// instead. A replacement skips the capacity checks, so it must never turn
-/// into the creation of a ping.
+/// when the submission replaces it: an acknowledgment that would delete it
+/// waits, and then finds the new revision instead, and cleanup skips a
+/// locked row. A replacement skips the capacity checks, so it must never
+/// turn into the creation of a ping.
 pub(crate) async fn lock_pending_ping_to_replace(
     transaction: &mut PgConnection,
     ping: &PingSubmission,
@@ -323,7 +323,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::client_server::inbox::client_ip_hash::IpHashPepper;
+    use crate::client_server::inbox::{client_ip_hash::IpHashPepper, reused_plan};
 
     fn random_identity() -> PublicKey {
         Keypair::random().public_key()
@@ -378,40 +378,6 @@ mod tests {
 
         let inboxes: Vec<&str> = fetched.iter().map(|ping| ping.inbox.as_str()).collect();
         assert_eq!(inboxes, [inbox().as_str()]);
-    }
-
-    /// The plan PostgreSQL reuses for all parameters of `statement`, whose
-    /// parameters have the types `parameter_types`, as `EXPLAIN` reports it.
-    /// Sequential and bitmap scans are off, because the planner prefers them
-    /// on a table as small as a test's.
-    async fn reused_plan(
-        transaction: &mut PgConnection,
-        statement: &str,
-        parameter_types: &str,
-        arguments: &str,
-    ) -> Value {
-        for setting in [
-            "SET LOCAL plan_cache_mode = force_generic_plan",
-            "SET LOCAL enable_seqscan = off",
-            "SET LOCAL enable_bitmapscan = off",
-        ] {
-            sqlx::query(setting)
-                .execute(&mut *transaction)
-                .await
-                .unwrap();
-        }
-        sqlx::query(&format!(
-            "PREPARE explained({parameter_types}) AS {statement}"
-        ))
-        .execute(&mut *transaction)
-        .await
-        .unwrap();
-        sqlx::query_scalar(&format!(
-            "EXPLAIN (FORMAT JSON) EXECUTE explained({arguments})"
-        ))
-        .fetch_one(&mut *transaction)
-        .await
-        .unwrap()
     }
 
     /// The scan of `inbox_pings_receive_order_idx` in `plan`.

@@ -290,3 +290,38 @@ async fn test_database() -> (Arc<crate::AppContext>, PgPool) {
     let db = context.sql_db.pool().clone();
     (context, db)
 }
+
+/// The plan PostgreSQL reuses for all parameters of `statement`, whose
+/// parameters have the types `parameter_types`, as `EXPLAIN` reports it in
+/// JSON. Sequential and bitmap scans are off, because the planner prefers
+/// them on a table as small as a test's.
+#[cfg(test)]
+async fn reused_plan(
+    transaction: &mut sqlx::PgConnection,
+    statement: &str,
+    parameter_types: &str,
+    arguments: &str,
+) -> serde_json::Value {
+    for setting in [
+        "SET LOCAL plan_cache_mode = force_generic_plan",
+        "SET LOCAL enable_seqscan = off",
+        "SET LOCAL enable_bitmapscan = off",
+    ] {
+        sqlx::query(setting)
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+    }
+    sqlx::query(&format!(
+        "PREPARE explained({parameter_types}) AS {statement}"
+    ))
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    sqlx::query_scalar(&format!(
+        "EXPLAIN (FORMAT JSON) EXECUTE explained({arguments})"
+    ))
+    .fetch_one(&mut *transaction)
+    .await
+    .unwrap()
+}
