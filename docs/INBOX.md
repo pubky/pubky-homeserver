@@ -226,6 +226,11 @@ per device; see [Limits on waiting fetches](#limits-on-waiting-fetches). If
 your app needs more inboxes than that, wait on the ones in use and fetch the
 others without `waitSeconds` from time to time.
 
+A 17th loop doesn't break the other 16. Each of its fetches checks its inbox
+once, returns the pings it finds, and otherwise gets `429 rate_limited`
+instead of waiting. A loop that waits for the `Retry-After` delay, as every
+loop should, then checks that inbox every 5 seconds.
+
 ### When to acknowledge
 
 Acknowledge a ping once you no longer need the homeserver to keep it. An
@@ -301,12 +306,17 @@ inboxes, about 20 for one with 10, and 7 for one with 20; see
 
 ### Limits on waiting fetches
 
-Each app, that is each grant, can have 16 waiting fetches at once. Another one
-ends the app's oldest, which returns at once with what's pending, usually an
-empty list, once the oldest has waited 5 seconds. Until then, the new one gets
-`429 rate_limited`; wait for the `Retry-After` delay before you retry. An
-account can have 64 waiting fetches across all its apps and devices; beyond
-that, new ones get `429 rate_limited` and never end another app's fetch.
+Each app, that is each grant, can have 16 waiting fetches at once, and an
+account 64 across all its apps and devices. A fetch beyond either limit
+doesn't wait, and never ends a fetch that is waiting:
+
+- If pings are pending in its inbox, it returns them, like a fetch without
+  `waitSeconds`.
+- Otherwise it gets `429 rate_limited` with a `Retry-After` delay of 5
+  seconds. Wait for the delay before you retry.
+
+A waiting fetch frees its place when it returns, and when your client closes
+its connection.
 
 ### Limits on how often you fetch and acknowledge
 

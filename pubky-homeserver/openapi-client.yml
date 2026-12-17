@@ -1577,10 +1577,12 @@ paths:
         If no ping is pending in the inbox and `wait` is above zero, the
         request waits up to `wait` seconds for one. It also ends early,
         usually with nothing, when the server shuts down. Set your HTTP client
-        and proxy timeouts above the wait. A grant can have 16 waiting requests; another one ends the
-        grant's oldest once it waited 5 seconds, and until then gets
-        `429 rate_limited`. An account can have 64 waiting requests across its
-        grants; beyond that, new ones get `429 rate_limited`.
+        and proxy timeouts above the wait.
+
+        A grant can have 16 waiting requests, and an account 64 across its
+        grants. A request beyond either limit doesn't wait: it returns the
+        pings that are pending, or gets `429 rate_limited` if there are none.
+        It never ends a waiting request.
 
         The grant session is checked again before pings are returned, so a
         session signed out or revoked during the wait gets `401`.
@@ -1647,10 +1649,10 @@ paths:
                 "$ref": "#/components/schemas/InboxError"
         '429':
           description: |-
-            `rate_limited`: the grant has 16 waiting fetches and the oldest is
-            younger than 5 seconds, or the account has 64. Or the grant starts
-            more than 150 fetches a minute or 60 at once, or the account more
-            than 300 a minute or 120 at once. Retry after `Retry-After`.
+            `rate_limited`: no ping is pending, and the grant has 16 waiting
+            fetches or the account has 64. Or the grant starts more than 150
+            fetches a minute or 60 at once, or the account more than 300 a
+            minute or 120 at once. Retry after `Retry-After`.
           headers:
             Retry-After:
               "$ref": "#/components/headers/InboxRetryAfter"

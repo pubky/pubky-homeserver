@@ -63,7 +63,7 @@ pub(crate) enum FetchError {
     #[error("the session may not read this inbox")]
     InboxNotPermitted,
     /// The grant or the recipient has the maximum number of waiting long
-    /// polls, and none can be ended yet.
+    /// polls.
     #[error("too many long polls are waiting for the same grant or recipient")]
     TooManyLongPolls(TooManyLongPolls),
     /// The fetch's query didn't get a slot in time.

@@ -179,13 +179,15 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
   sender can't replace them.
 - At most 30 sends a minute and 10 at once per sender.
 - At most 16 waiting long polls per grant, that is per app on one device.
-  Another one ends the app's oldest, once it has waited 5 seconds; until then,
-  the new one gets `429 rate_limited`. Otherwise more receive loops than the
-  limit, such as browser tabs, would end each other in a busy loop.
+  Another one gets `429 rate_limited` with a `Retry-After` of 5 seconds, after
+  it checked its inbox once. It never ends a waiting poll: a fetch reads one
+  inbox, so an app runs one receive loop per inbox, and loops beyond the limit
+  that ended each other would all poll again at once and use up the app's
+  fetch rate.
 - At most 64 waiting long polls per recipient across all their apps and
-  devices. Beyond that, a new poll is rejected; it never ends another app's
-  poll. Each waiting poll checks the database when it starts, when a ping to
-  the recipient is created or replaced, and when its wait ends. It doesn't
+  devices. Beyond that, a new poll is rejected in the same way. Each waiting
+  poll checks the database when it starts, when a ping to the recipient is
+  created or replaced, and when its wait ends. It doesn't
   check in between, so an idle poll costs two queries however long it waits.
   A poll has at most one check running or waiting at a time, however many
   pings arrive meanwhile. So one account never has more than 64 checks in

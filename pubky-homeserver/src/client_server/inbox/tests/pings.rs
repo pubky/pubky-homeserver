@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::support::{inbox_path, ping, TestApp, TestRecipient, TestResponse, TestSender};
 use crate::client_server::inbox::{
     limits::{
-        MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT,
+        LONG_POLL_RETRY_AFTER, MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT,
         REQUEST_BURST_PER_RECIPIENT, STATEMENT_TIMEOUT, STORAGE_RETRY_AFTER_SECONDS,
     },
     Inbox,
@@ -1202,9 +1202,12 @@ async fn shutdown_ends_waiting_fetches() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn a_long_poll_beyond_the_limit_is_rejected_while_the_oldest_is_young() {
+async fn a_waiting_fetch_beyond_the_apps_limit_is_rejected_after_it_checked_its_inbox() {
     let app = Arc::new(TestApp::new().await);
-    let recipient = Arc::new(app.sign_up_recipient().await);
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    let recipient = Arc::new(recipient);
+    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    send_ok(&app, &sender, &ping(&recipient, "s2", "x")).await;
     let polls: Vec<_> = (0..MAX_LONG_POLLS_PER_GRANT)
         .map(|_| {
             let app = Arc::clone(&app);
@@ -1214,10 +1217,21 @@ async fn a_long_poll_beyond_the_limit_is_rejected_while_the_oldest_is_young() {
         .collect();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let rejected = app.fetch(&recipient.grant_token, "wait=20").await;
+    let on_an_empty_inbox = app.fetch(&recipient.grant_token, "wait=20").await;
+    let on_an_inbox_with_a_ping = app
+        .fetch_path(&recipient.grant_token, &inbox_path("s2"), "wait=20")
+        .await;
 
-    assert_eq!(rejected.status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(rejected.error_code(), "rate_limited");
+    assert_eq!(on_an_empty_inbox.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(on_an_empty_inbox.error_code(), "rate_limited");
+    assert_eq!(
+        on_an_empty_inbox.retry_after(),
+        LONG_POLL_RETRY_AFTER.as_secs()
+    );
+    // A receive loop without a place still gets its pings, by trying again.
+    assert_eq!(paths_of(&on_an_inbox_with_a_ping.body), [inbox_path("s2")]);
+    // The rejected fetches ended none of the waiting ones.
+    assert!(polls.iter().all(|poll| !poll.is_finished()));
     app.shutdown.cancel();
     for poll in polls {
         poll.await.unwrap();

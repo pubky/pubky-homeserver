@@ -31,10 +31,10 @@ pub(crate) const SEND_BODY_MAX_BYTES: usize =
 pub(crate) const ACK_BODY_MAX_BYTES: usize = 64 * 1024;
 
 /// Long polls one grant, that is one app on one device, can have waiting at
-/// once. A newer one ends the oldest. A fetch reads one inbox, so an app runs
-/// one receive loop per inbox; the rest leaves room for a client that loses
-/// track of its requests. A waiting poll ends by itself after
-/// [`MAX_WAIT_SECONDS`], so leaked ones clean themselves up.
+/// once. Beyond it, a new poll is rejected. A fetch reads one inbox, so an
+/// app runs one receive loop per inbox, and this is how many inboxes it can
+/// wait on. A waiting poll ends by itself after [`MAX_WAIT_SECONDS`], so
+/// leaked ones clean themselves up.
 pub(crate) const MAX_LONG_POLLS_PER_GRANT: usize = 16;
 
 /// Long polls one recipient can have waiting at once, across all their apps
@@ -45,11 +45,12 @@ pub(crate) const MAX_LONG_POLLS_PER_GRANT: usize = 16;
 /// this. Beyond it, a new poll is rejected: it never ends another app's poll.
 pub(crate) const MAX_LONG_POLLS_PER_RECIPIENT: usize = 64;
 
-/// How long a long poll waits before a newer one can end it. Until then, a
-/// poll beyond [`MAX_LONG_POLLS_PER_GRANT`] is rejected. An ended poll checks
-/// the database once more before it returns, so this bounds how often taking
-/// over a place can cause that check.
-pub(crate) const MIN_WAIT_BEFORE_ENDING: Duration = Duration::from_secs(5);
+/// `Retry-After` of a fetch rejected because its grant or its recipient has
+/// the maximum number of long polls waiting. The rejected fetch has checked
+/// its inbox once, so a receive loop without a place that retries after this
+/// delay checks its inbox this often. Each try takes a fetch from the
+/// grant's request rate, which this delay keeps a small share of.
+pub(crate) const LONG_POLL_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// Sends that can be running or waiting at once for one sender, and for one
 /// recipient. Beyond it, a send is rejected right away instead of waiting.

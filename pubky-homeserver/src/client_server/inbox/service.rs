@@ -228,9 +228,9 @@ impl Inbox {
     /// ends, at the latest.
     ///
     /// The wait ends early, with whatever is pending, when `shutdown` is
-    /// cancelled, or when a newer long poll of the same grant ends it. No
-    /// database connection is held while waiting, and each check of the
-    /// database takes a query slot; see [`query_slots`](super::query_slots).
+    /// cancelled. No database connection is held while waiting, and each
+    /// check of the database takes a query slot; see
+    /// [`query_slots`](super::query_slots).
     /// A ping the query doesn't ask for, for example one to another inbox of
     /// the recipient, wakes the fetch too, which then finds nothing new and
     /// waits again.
@@ -245,8 +245,9 @@ impl Inbox {
     ///   reading the inbox. The caller learns nothing about the inbox from
     ///   the error.
     /// - [`FetchError::TooManyLongPolls`] instead of waiting, if the grant or
-    ///   the recipient has too many waiting polls that can't be ended; see
-    ///   [`LongPolls`](super::long_polls::LongPolls).
+    ///   the recipient has the maximum number of polls waiting; see
+    ///   [`LongPolls`](super::long_polls::LongPolls). The fetch has checked
+    ///   the inbox once by then, and found nothing.
     /// - [`FetchError::NoQuerySlot`] if a check of the database gets no query
     ///   slot in time.
     pub(super) async fn fetch_pings(
@@ -270,33 +271,30 @@ impl Inbox {
         // Subscribe before the first fetch when waiting is allowed, so a ping
         // committed between the fetch and the wait still wakes this request.
         let subscription = (!wait.is_zero()).then(|| self.notifier.subscribe(recipient));
-        // Registered only once the fetch actually waits, so fetches that
-        // return at once never end another poll.
-        let mut long_poll: Option<LongPoll> = None;
+        // Taken only once the fetch actually waits, so fetches that return
+        // at once need no place among the long polls.
+        let mut long_poll_place: Option<LongPoll> = None;
 
         loop {
             let pending = {
                 let _query_slot = self.query_slots.acquire().await?;
                 repository::fetch_pending_pings(&self.db, recipient, query).await?
             };
-            let wait_is_over = Instant::now() >= deadline
-                || shutdown.is_cancelled()
-                || long_poll.as_ref().is_some_and(LongPoll::is_ended);
+            let wait_is_over = Instant::now() >= deadline || shutdown.is_cancelled();
             if !pending.is_empty() || wait_is_over {
                 return Ok(FetchedPings {
                     pings: pending,
-                    waited: long_poll.is_some(),
+                    waited: long_poll_place.is_some(),
                 });
             }
 
-            if long_poll.is_none() {
-                let started = self
+            if long_poll_place.is_none() {
+                let place = self
                     .long_polls
-                    .start_waiting(recipient, grant, std::time::Instant::now())
+                    .start_waiting(recipient, grant)
                     .map_err(FetchError::TooManyLongPolls)?;
-                long_poll = Some(started);
+                long_poll_place = Some(place);
             }
-            let long_poll = long_poll.as_ref().expect("the poll was registered above");
             let subscription = subscription
                 .as_ref()
                 .expect("a waiting fetch always subscribed before the first check");
@@ -304,7 +302,6 @@ impl Inbox {
                 () = subscription.notified() => {}
                 () = tokio::time::sleep_until(deadline) => {}
                 () = shutdown.cancelled() => {}
-                () = long_poll.ended() => {}
             }
         }
     }
