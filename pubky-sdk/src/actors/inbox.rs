@@ -47,7 +47,7 @@ use reqwest::{Method, RequestBuilder, Response, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Pkdns, PubkySession, Result,
+    GrantSessionView, Pkdns, PubkySession, Result,
     client::{homeserver_url, user_endpoint_url},
     errors::{AuthError, RequestError},
     util::{read_json_body, read_response_body},
@@ -73,9 +73,9 @@ const FETCH_WAIT_MARGIN: Duration = Duration::from_secs(10);
 /// A pending ping, as its recipient receives it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceivedPing {
-    /// The sender's public key in z-base-32: the identity whose grant signed
-    /// the ping, as the homeserver verified it.
-    pub sender: String,
+    /// The sender: the identity whose grant signed the ping, as the
+    /// homeserver verified it.
+    pub sender: PublicKey,
     /// The inbox the ping arrived in: the directory an app opened, such as
     /// `/pub/example.com/`.
     pub inbox: String,
@@ -137,7 +137,7 @@ impl ReceivedPing {
     ///
     /// # Errors
     /// [`RequestError::DecodeJson`] if the homeserver's path isn't the path
-    /// of an `.inbox` file.
+    /// of an `.inbox` file, or its sender isn't a public key.
     fn from_wire(ping: wire::PendingPing) -> Result<Self> {
         let Some(inbox) = wire::inbox_directory(&ping.path) else {
             return Err(RequestError::DecodeJson {
@@ -148,8 +148,17 @@ impl ReceivedPing {
             }
             .into());
         };
+        let Ok(sender) = PublicKey::try_from_z32(&ping.sender) else {
+            return Err(RequestError::DecodeJson {
+                message: format!(
+                    "the homeserver sent a ping whose sender isn't a public key: {:?}",
+                    ping.sender
+                ),
+            }
+            .into());
+        };
         Ok(Self {
-            sender: ping.sender,
+            sender,
             inbox: inbox.to_owned(),
             revision: ping.revision,
             received_at: ping.received_at,
@@ -273,7 +282,8 @@ impl Inbox {
     ///   is zero, or the recipient has no published homeserver.
     /// - [`Error::Authentication`](crate::errors::Error::Authentication) if
     ///   the session can't sign the ping: it isn't grant-backed, or its grant
-    ///   expired or is a child grant. Sign the user in again.
+    ///   expired or is a child grant. No request is sent then. Sign the user
+    ///   in again.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
     ///   `401 invalid_authentication` for a wrong clock,
     ///   `403 path_not_permitted` when your grant can't write to the inbox,
@@ -283,10 +293,7 @@ impl Inbox {
     pub async fn send(&self, ping: &OutgoingPing) -> Result<AcceptedPing> {
         // Check what needs no network before the lookup.
         let signed_ping = signed_ping(ping)?;
-        let grant = self
-            .session
-            .as_grant()
-            .ok_or_else(|| AuthError::Validation("sending a ping needs a grant session".into()))?;
+        let grant = self.grant_session()?;
 
         let client = self.session.client();
         let homeserver = Pkdns::with_client(client.clone())
@@ -327,6 +334,8 @@ impl Inbox {
     /// # Errors
     /// - [`RequestError::Validation`] if `wait` exceeds [`MAX_FETCH_WAIT`], or
     ///   `inbox` doesn't end in `/`.
+    /// - [`Error::Authentication`](crate::errors::Error::Authentication) if
+    ///   the session isn't grant-backed. No request is sent then.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
     ///   `403 path_not_permitted` for an `inbox` the session can't read, or
     ///   `429 rate_limited` when this app has too many waiting fetches or
@@ -336,6 +345,7 @@ impl Inbox {
     /// - Transport errors, and [`RequestError::Oversized`] or
     ///   [`RequestError::DecodeJson`] for unexpected responses.
     pub async fn fetch(&self, inbox: &str, options: FetchOptions) -> Result<Vec<ReceivedPing>> {
+        self.grant_session()?;
         if options.wait.is_some_and(|wait| wait > MAX_FETCH_WAIT) {
             return Err(RequestError::Validation {
                 message: format!("an inbox fetch waits at most {MAX_FETCH_WAIT:?}"),
@@ -392,7 +402,9 @@ impl Inbox {
     ///
     /// # Errors
     /// - [`RequestError::Validation`] if a ping's `inbox` isn't a directory
-    ///   path. No request is sent then.
+    ///   path, and
+    ///   [`Error::Authentication`](crate::errors::Error::Authentication) if
+    ///   the session isn't grant-backed. No request is sent then.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
     ///   `429 rate_limited` when this app acknowledges too often.
     /// - [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh)
@@ -402,11 +414,12 @@ impl Inbox {
     /// If a request fails, the pings of the requests before it stay
     /// acknowledged. Acknowledging all of them again is safe.
     pub async fn acknowledge(&self, pings: &[ReceivedPing]) -> Result<()> {
+        self.grant_session()?;
         let entries = pings
             .iter()
             .map(|ping| {
                 Ok(wire::Acknowledgment {
-                    sender: ping.sender.clone(),
+                    sender: ping.sender.z32(),
                     path: marker_path(&ping.inbox)?,
                     revision: ping.revision.clone(),
                 })
@@ -427,6 +440,18 @@ impl Inbox {
             read_response_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox acknowledgment").await?;
         }
         Ok(())
+    }
+
+    /// This session's grant. Only a grant can sign a ping, and the homeserver
+    /// answers a fetch or an acknowledgment of any other session with
+    /// `401 unauthenticated`, which reads as if the session had ended.
+    ///
+    /// # Errors
+    /// [`AuthError::Validation`] if the session isn't grant-backed.
+    fn grant_session(&self) -> Result<GrantSessionView<'_>> {
+        self.session
+            .as_grant()
+            .ok_or_else(|| AuthError::Validation("the inbox needs a grant session".into()).into())
     }
 
     fn endpoint(&self, path: &str) -> Result<Url> {
@@ -542,9 +567,19 @@ mod tests {
         ReceivedPing::from_wire(wire_ping_at("/pub/example.com/chat/file")).unwrap_err();
     }
 
+    #[test]
+    fn a_received_ping_whose_sender_is_not_a_public_key_is_rejected() {
+        let ping = wire::PendingPing {
+            sender: "not a public key".into(),
+            ..wire_ping_at("/pub/example.com/chat/.inbox")
+        };
+
+        ReceivedPing::from_wire(ping).unwrap_err();
+    }
+
     fn wire_ping_at(path: &str) -> wire::PendingPing {
         wire::PendingPing {
-            sender: "s".into(),
+            sender: pubky_common::crypto::Keypair::random().public_key().z32(),
             path: path.into(),
             revision: "1".into(),
             received_at: "t".into(),

@@ -3,12 +3,14 @@
 
 use std::time::Duration;
 
-use pubky_testnet::pubky::errors::{Error, RequestError};
+use pubky_testnet::pubky::errors::{AuthError, Error, RequestError};
 use pubky_testnet::pubky::{
     ClientId, FetchOptions, Keypair, OutgoingPing, Pubky, PubkySession, ReceivedPing, StatusCode,
 };
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
+
+use crate::tests::legacy_cookie_session;
 
 /// The inbox every test user opens.
 const CHAT_INBOX: &str = "/pub/inbox.e2e/chat/";
@@ -87,7 +89,7 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
 
     let pings = waiting.await.unwrap().unwrap();
     assert_eq!(pings.len(), 1);
-    assert_eq!(pings[0].sender, sender.public_key().z32());
+    assert_eq!(pings[0].sender, sender.public_key());
     assert_eq!(pings[0].inbox, CHAT_INBOX);
     assert_eq!(pings[0].payload.as_deref(), Some("ciphertext"));
 
@@ -118,7 +120,7 @@ async fn a_user_pings_their_own_inbox() {
         .await
         .unwrap();
     assert_eq!(pings.len(), 1);
-    assert_eq!(pings[0].sender, user.public_key().z32());
+    assert_eq!(pings[0].sender, user.public_key());
     assert_eq!(pings[0].payload.as_deref(), Some("note to self"));
 
     user.inbox().acknowledge(&pings).await.unwrap();
@@ -226,6 +228,34 @@ async fn a_recipient_reads_each_inbox_on_its_own_and_past_unacknowledged_pings()
         .await
         .unwrap();
     assert_eq!(payloads(&after_oldest), [Some("second in chat".to_owned())]);
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_session_without_a_grant_is_told_so_before_any_request() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let recipient = sign_up(&testnet, &homeserver).await;
+    let pubky = testnet.sdk().unwrap();
+    let signer = pubky.signer(Keypair::random());
+    signer.signup(&homeserver, None).await.unwrap();
+    let inbox = legacy_cookie_session(&pubky, &signer).await.inbox();
+
+    let errors = [
+        inbox.send(&chat_ping(&recipient, "x")).await.unwrap_err(),
+        inbox
+            .fetch(CHAT_INBOX, FetchOptions::default())
+            .await
+            .unwrap_err(),
+        inbox.acknowledge(&[]).await.unwrap_err(),
+    ];
+
+    for error in errors {
+        assert!(
+            matches!(error, Error::Authentication(AuthError::Validation(_))),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ pub struct ReceivedPing {
 impl From<pubky::ReceivedPing> for ReceivedPing {
     fn from(ping: pubky::ReceivedPing) -> Self {
         Self {
-            sender: ping.sender,
+            sender: ping.sender.z32(),
             inbox: ping.inbox,
             revision: ping.revision,
             received_at: ping.received_at,
@@ -46,18 +46,27 @@ impl From<pubky::ReceivedPing> for ReceivedPing {
     }
 }
 
-impl From<ReceivedPing> for pubky::ReceivedPing {
-    fn from(ping: ReceivedPing) -> Self {
-        Self {
-            sender: ping.sender,
+impl TryFrom<ReceivedPing> for pubky::ReceivedPing {
+    type Error = PubkyError;
+
+    fn try_from(ping: ReceivedPing) -> JsResult<Self> {
+        Ok(Self {
+            sender: public_key(&ping.sender)?,
             inbox: ping.inbox,
             revision: ping.revision,
             received_at: ping.received_at,
             expires_at: ping.expires_at,
             payload: ping.payload,
             cursor: ping.cursor,
-        }
+        })
     }
+}
+
+/// The public key that `value` names, as z-base-32 with or without the
+/// `pubky` prefix: what `PublicKey.z32()` and `PublicKey.toString()` return.
+fn public_key(value: &str) -> JsResult<pubky::PublicKey> {
+    pubky::PublicKey::try_from(value)
+        .map_err(|error| PubkyError::new(PubkyErrorName::InvalidInput, error))
 }
 
 /// A list of received pings: what `Inbox.fetch` returns and
@@ -89,7 +98,8 @@ pub struct FetchOptions {
 #[derive(Deserialize, Tsify)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OutgoingPing {
-    /// The recipient's public key in z-base-32.
+    /// The recipient's public key in z-base-32, with or without the `pubky`
+    /// prefix.
     pub recipient: String,
     /// The recipient's inbox: a directory an app of theirs opened, such as
     /// `/pub/example.com/`, ending in `/`. Your grant needs write capability
@@ -222,7 +232,10 @@ impl Inbox {
     /// requests before it stay acknowledged.
     pub async fn acknowledge(&self, pings: Ts<ReceivedPings>) -> JsResult<()> {
         let ReceivedPings(pings) = deserialize_ts(&pings)?;
-        let pings: Vec<pubky::ReceivedPing> = pings.into_iter().map(Into::into).collect();
+        let pings = pings
+            .into_iter()
+            .map(pubky::ReceivedPing::try_from)
+            .collect::<JsResult<Vec<_>>>()?;
         self.0.acknowledge(&pings).await?;
         Ok(())
     }
@@ -231,10 +244,8 @@ impl Inbox {
 /// Converts a JS ping into the SDK's.
 fn outgoing_ping(ping: &Ts<OutgoingPing>) -> JsResult<pubky::OutgoingPing> {
     let ping: OutgoingPing = deserialize_ts(ping)?;
-    let recipient = pubky::PublicKey::try_from_z32(&ping.recipient)
-        .map_err(|error| PubkyError::new(PubkyErrorName::InvalidInput, error))?;
     Ok(pubky::OutgoingPing {
-        recipient,
+        recipient: public_key(&ping.recipient)?,
         inbox: ping.inbox,
         payload: ping.payload,
         ttl: ping

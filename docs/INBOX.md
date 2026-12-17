@@ -366,8 +366,9 @@ In Rust, use `session.inbox().send(&OutgoingPing { .. })`.
   NUL characters. The homeserver stores and delivers it unchanged, so your
   application chooses the encoding. With Base64, a payload carries at most 384
   bytes of binary data. Without one, the inbox alone says what's new.
-- `recipient` is the recipient's public key in z-base-32, without the `pubky`
-  prefix.
+- `recipient` is the recipient's public key in z-base-32. The JavaScript SDK
+  takes it with or without the `pubky` prefix; the HTTP API takes it only
+  without.
 
 The homeserver responds the same way whether it created a new ping or replaced
 a pending one.
@@ -380,6 +381,10 @@ receive.
 When a session can't sign a ping, because of a child grant or an expired one,
 the SDKs report an authentication error and send nothing. Sign the user in
 again.
+
+A session without a grant, such as a deprecated cookie session, can't send,
+fetch, or acknowledge. The SDKs report that as an authentication error too,
+before they send a request.
 
 Revoking a grant, or signing out, doesn't stop the grant from sending. A
 homeserver verifies a send from the grant and the proof alone: other

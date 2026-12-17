@@ -35,7 +35,8 @@ test("inbox: a sender pings a recipient who fetches and acknowledges it", async 
     payload: "ciphertext",
   });
   t.ok(accepted.expiresAt, "the homeserver reports the expiry");
-  await sender.inbox.send({ recipient: recipient.info.publicKey.z32(), inbox: NEWS });
+  // The recipient can also have the `pubky` prefix that `toString()` adds.
+  await sender.inbox.send({ recipient: recipient.info.publicKey.toString(), inbox: NEWS });
 
   const chat: ReceivedPing[] = await recipient.inbox.fetch(CHAT, { waitSeconds: 5 });
   t.deepEqual(chat.map(ping => ping.inbox), [CHAT], "a fetch reads one inbox");
