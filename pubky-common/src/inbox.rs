@@ -10,6 +10,8 @@
 //! - **Receive:** `GET /inbox/pings` returns a [`PendingPings`].
 //! - **Acknowledge:** `POST /inbox/pings/ack` takes an [`AcknowledgeRequest`].
 //!
+//! - **Errors:** every route reports a failure as an [`ErrorResponse`].
+//!
 //! Requests are JSON objects and reject unknown fields; see
 //! [`from_json_object`]. Responses accept unknown fields, so a client keeps
 //! working when a homeserver adds one.
@@ -183,6 +185,23 @@ pub struct Acknowledgment {
     /// The [`PendingPing::revision`]. A ping its sender replaced since has
     /// another one and stays pending.
     pub revision: String,
+}
+
+/// The body of an error response: `{"error": {"code": …, "message": …}}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    /// What went wrong.
+    pub error: ErrorDetail,
+}
+
+/// What went wrong with a request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorDetail {
+    /// Stable and machine-readable, such as `inbox_full`. Clients branch on
+    /// it.
+    pub code: String,
+    /// For people who read logs. It can change between releases.
+    pub message: String,
 }
 
 #[cfg(test)]

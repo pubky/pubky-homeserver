@@ -25,9 +25,10 @@
 //! are up to your application; see `docs/INBOX.md`.
 //!
 //! Errors from the homeserver arrive as
-//! [`RequestError::Server`](crate::errors::RequestError::Server). Its message
-//! holds the JSON error body, whose `error.code`, for example `inbox_full`,
-//! says what to do next; `retry_after` carries the `Retry-After` delay.
+//! [`RequestError::Server`](crate::errors::RequestError::Server).
+//! [`RequestError::error_code`] returns the homeserver's code, for example
+//! `inbox_full`, which says what to do next, and
+//! [`RequestError::retry_after`] the `Retry-After` delay.
 //!
 //! A session that was signed out, or whose grant expired, fails differently:
 //! the SDK tries to refresh it first, so opening, closing, fetching, and
@@ -48,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Pkdns, PubkySession, Result,
     client::{homeserver_url, user_endpoint_url},
-    errors::RequestError,
+    errors::{AuthError, RequestError},
     util::{read_json_body, read_response_body},
 };
 
@@ -262,9 +263,10 @@ impl Inbox {
     ///
     /// # Errors
     /// - [`RequestError::Validation`] if `inbox` doesn't end in `/`, the TTL
-    ///   is zero, the session isn't grant-backed, the recipient has no
-    ///   published homeserver, or the grant can't sign the ping, for example
-    ///   because it expired or is a child grant.
+    ///   is zero, or the recipient has no published homeserver.
+    /// - [`Error::Authentication`](crate::errors::Error::Authentication) if
+    ///   the session can't sign the ping: it isn't grant-backed, or its grant
+    ///   expired or is a child grant. Sign the user in again.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
     ///   `401 invalid_authentication` for a wrong clock,
     ///   `403 path_not_permitted` when your grant can't write to the inbox,
@@ -277,9 +279,7 @@ impl Inbox {
         let grant = self
             .session
             .as_grant()
-            .ok_or_else(|| RequestError::Validation {
-                message: "sending a ping needs a grant session".into(),
-            })?;
+            .ok_or_else(|| AuthError::Validation("sending a ping needs a grant session".into()))?;
 
         let client = self.session.client();
         let homeserver = Pkdns::with_client(client.clone())
@@ -293,9 +293,7 @@ impl Inbox {
         let proof = grant
             .create_custom_pop(to_json(&proof_data))
             .await
-            .map_err(|error| RequestError::Validation {
-                message: format!("couldn't sign the ping: {error}"),
-            })?;
+            .map_err(|error| AuthError::Validation(format!("couldn't sign the ping: {error}")))?;
 
         // The ping goes to the recipient's homeserver itself, not to a user's
         // `_pubky` name, and carries no session: the proof authenticates it.

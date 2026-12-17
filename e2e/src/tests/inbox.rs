@@ -35,15 +35,12 @@ fn chat_ping(recipient: &PubkySession, payload: &str) -> OutgoingPing {
     }
 }
 
-/// The status and message of a homeserver's rejection.
-fn server_error(error: Error) -> (StatusCode, String) {
-    let Error::Request(RequestError::Server {
-        status, message, ..
-    }) = error
-    else {
+/// The status and code of a homeserver's rejection.
+fn server_error(error: Error) -> (StatusCode, Option<String>) {
+    let Error::Request(error @ RequestError::Server { status, .. }) = &error else {
         panic!("expected a server error, got {error}");
     };
-    (status, message)
+    (*status, error.error_code())
 }
 
 #[tokio::test]
@@ -154,9 +151,9 @@ async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
         .send(&chat_ping(&recipient, "y"))
         .await
         .unwrap_err();
-    let (status, message) = server_error(error);
+    let (status, code) = server_error(error);
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(message.contains("inbox_not_found"), "{message}");
+    assert_eq!(code.as_deref(), Some("inbox_not_found"));
 }
 
 #[tokio::test]

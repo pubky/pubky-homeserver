@@ -374,6 +374,10 @@ proof a ping needs
 ([#887](https://github.com/pubky/pubky-homeserver/issues/887)). They can still
 receive.
 
+When a session can't sign a ping, because of a child grant or an expired one,
+the SDKs report an authentication error and send nothing. Sign the user in
+again.
+
 Revoking a grant, or signing out, doesn't stop the grant from sending. A
 homeserver verifies a send from the grant and the proof alone: other
 homeservers can't see a revocation, and your own doesn't look it up for a
@@ -484,9 +488,27 @@ Inbox errors are JSON with a stable `code`:
 { "error": { "code": "inbox_full", "message": "The recipient inbox has reached its capacity." } }
 ```
 
-The SDKs report them as server errors with the status, a message that ends
-with the body, and the `Retry-After` delay. To branch on the `code`, parse the
-JSON at the end of the message.
+The SDKs report them as request errors with the status, the `code`, and the
+`Retry-After` delay:
+
+```js
+try {
+  await session.inbox.send(ping);
+} catch (error) {
+  if (error.name !== "RequestError") throw error;
+  const { statusCode, code, retryAfter } = error.data;
+  if (code === "inbox_full") {
+    // Keep the ping queued, and retry after `retryAfter` seconds.
+  }
+}
+```
+
+In Rust, a `RequestError::Server` has the status, and its `error_code()` and
+`retry_after()` return the other two.
+
+The SDKs read the code from the response body. A client that you configure to
+capture no error bodies, with `maxErrorBodyBytes: 0` in JavaScript or
+`max_error_body_bytes(0)` in Rust, reports no code.
 
 One response isn't in this format: if the operator limits how often a network
 fetches or acknowledges, a request over that limit gets a `429` with a

@@ -1,5 +1,11 @@
 import test from "tape";
-import { Keypair, PublicKey, Pubky, type ReceivedPing } from "../index.js";
+import {
+  Keypair,
+  PublicKey,
+  Pubky,
+  type ReceivedPing,
+  type RequestErrorData,
+} from "../index.js";
 import { assertPubkyError, getStatusCode } from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
@@ -63,6 +69,7 @@ test("inbox: a closed inbox loses its pings and rejects new ones", async t => {
   } catch (error) {
     assertPubkyError(t, error);
     t.equal(getStatusCode(error), 404);
+    t.equal((error.data as RequestErrorData).code, "inbox_not_found", "the error has its code");
   }
   t.end();
 });
