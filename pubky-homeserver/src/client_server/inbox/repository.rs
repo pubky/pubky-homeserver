@@ -94,7 +94,18 @@ pub(crate) async fn inbox_is_open(
     Ok(disabled == Some(false))
 }
 
-/// Counts the unexpired pending pings that limit a new ping like `ping`.
+/// Counts the stored pings that limit a new ping like `ping`: the pending
+/// ones, and the expired ones that cleanup hasn't deleted yet.
+///
+/// An expired ping counts until it's deleted, so the rows a sender leaves
+/// behind never exceed the limits, however short the pings live. If expired
+/// pings stopped counting at once, senders could store pings that expire
+/// after a second faster than cleanup deletes them, and every fetch of the
+/// inbox and every count for the recipient would read those rows.
+///
+/// The sender's own ping in the inbox isn't counted. It can only be an
+/// expired one here, because a pending one is replaced without a count, and
+/// the new ping takes its row.
 ///
 /// The counts per sender, recipient, and inbox are exact under
 /// [`lock_capacity`], and so is the count per origin in the inbox, because
@@ -122,7 +133,7 @@ pub(crate) async fn count_pending_pings(
                  AS origin_site_in_inbox
          FROM inbox_pings
          WHERE (sender_pubky = $1 OR recipient_pubky = $2 OR origin_site_hash = $4)
-           AND expires_at > now()",
+           AND NOT (sender_pubky = $1 AND recipient_pubky = $2 AND path = $5)",
     )
     .bind(ping.sender.z32())
     .bind(ping.recipient.z32())
@@ -265,7 +276,8 @@ const FETCH_PENDING_PINGS: &str =
 
 /// Returns the unexpired pings in `recipient`'s inbox that `query` asks for,
 /// oldest first. Expired pings are excluded even if cleanup hasn't deleted
-/// them yet.
+/// them yet. The statement reads those rows to exclude them; the inbox's
+/// limit bounds how many there are, see [`count_pending_pings`].
 pub(crate) async fn fetch_pending_pings(
     db: &PgPool,
     recipient: &PublicKey,
@@ -440,6 +452,46 @@ mod tests {
         let scan = receive_order_index_scan(&plan);
         let index_condition = scan["Index Cond"].as_str().unwrap();
         assert!(index_condition.contains("sender_pubky = $1"), "{scan:#}");
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn the_count_includes_expired_pings_but_not_the_senders_own_in_the_inbox() {
+        let (_context, db) = crate::client_server::inbox::test_database().await;
+        let recipient = random_identity();
+        let new_ping = PingSubmission {
+            sender: random_identity(),
+            sender_origin: IpHashPepper::new([7; 32])
+                .hash_client_ip("203.0.113.7".parse().unwrap()),
+            recipient: recipient.clone(),
+            inbox: inbox(),
+            payload: None,
+            ttl_seconds: 3600,
+        };
+        let mut connection = db.acquire().await.unwrap();
+        // The sender's earlier ping in the inbox, and two pings of other
+        // senders at the same address. All three expire.
+        create_or_replace_ping(&mut connection, &new_ping)
+            .await
+            .unwrap();
+        store_ping_from(&db, &recipient, "203.0.113.7").await;
+        store_ping_from(&db, &recipient, "203.0.113.7").await;
+        sqlx::query("UPDATE inbox_pings SET expires_at = now() - interval '1 second'")
+            .execute(&db)
+            .await
+            .unwrap();
+        // A pending ping in another inbox of the recipient.
+        let other_inbox = InboxPath::parse("/pub/test.app/other/.inbox").unwrap();
+        store_ping(&db, &recipient, other_inbox, "198.51.100.1").await;
+
+        let counts = count_pending_pings(&mut connection, &new_ping)
+            .await
+            .unwrap();
+
+        assert_eq!(counts.sender, 0, "its expired ping is the row it reuses");
+        assert_eq!(counts.inbox, 2);
+        assert_eq!(counts.origin_site_in_inbox, 2);
+        assert_eq!(counts.recipient, 3);
     }
 
     #[tokio::test]

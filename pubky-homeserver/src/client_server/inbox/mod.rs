@@ -87,12 +87,15 @@
 //!   commits later; see [`repository::create_or_replace_ping`]. Only a step
 //!   backwards of the database clock can put a ping behind a cursor, and a
 //!   fetch without a cursor still returns it.
-//! - **Fetches hide expired pings themselves.** Correctness doesn't depend on
-//!   cleanup progress.
-//! - **Capacity counts pending rows, not counters.** Acknowledgment, expiry,
-//!   and cleanup free capacity just by deleting or expiring rows. Only a
-//!   limit that a count found reached stays reached for a few seconds after
-//!   there is room again; see [`short_memory`].
+//! - **Fetches hide expired pings themselves.** What a recipient receives
+//!   doesn't depend on cleanup progress.
+//! - **Capacity counts stored rows, not counters.** Acknowledgment and
+//!   cleanup free capacity just by deleting rows. An expired ping counts
+//!   until cleanup deletes it, so the limits also bound the expired rows
+//!   that fetches and counts have to read. Room therefore returns with the
+//!   next cleanup run, not at the moment of expiry, and stays away while
+//!   cleanup fails. A limit that a count found reached also stays reached
+//!   for a few seconds after there is room again; see [`short_memory`].
 //! - **Every send takes its locks in one order: sender, then recipient**, in
 //!   the database and in the in-memory queues, so sends can't deadlock.
 //! - **A ping is charged to the origin it was sent from, and a replacement

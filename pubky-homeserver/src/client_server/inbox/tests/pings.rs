@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::support::{inbox_path, ping, TestApp, TestRecipient, TestResponse, TestSender};
 use crate::client_server::inbox::{
+    cleanup::delete_expired_pings,
     limits::{
         LONG_POLL_RETRY_AFTER, MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT,
         REQUEST_BURST_PER_RECIPIENT, STATEMENT_TIMEOUT, STORAGE_RETRY_AFTER_SECONDS,
@@ -1047,9 +1048,17 @@ async fn a_sender_can_send_only_so_fast_replacements_included() {
     assert_eq!(limited.error_code(), "rate_limited");
 }
 
-#[tokio::test]
-#[pubky_test_utils::test]
-async fn expired_pings_are_hidden_and_free_their_place() {
+/// Expires every stored ping, as if its TTL had passed.
+async fn expire_all_pings(app: &TestApp) {
+    sqlx::query("UPDATE inbox_pings SET expires_at = now() - interval '1 second'")
+        .execute(app.context.sql_db.pool())
+        .await
+        .unwrap();
+}
+
+/// An app whose inboxes hold one ping each, with one pending ping of a new
+/// sender in a new recipient's inbox that has just expired.
+async fn app_with_an_expired_ping_in_a_full_inbox() -> (TestApp, TestRecipient) {
     let app = TestApp::with_inbox_config(|inbox| {
         inbox.max_pending_per_inbox = 1;
         inbox.max_pending_per_origin_ip_per_inbox = 1;
@@ -1057,14 +1066,56 @@ async fn expired_pings_are_hidden_and_free_their_place() {
     .await;
     let (sender, recipient) = sender_and_recipient(&app).await;
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
-    sqlx::query("UPDATE inbox_pings SET expires_at = now() - interval '1 second'")
-        .execute(app.context.sql_db.pool())
+    expire_all_pings(&app).await;
+    (app, recipient)
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn an_expired_ping_is_hidden_at_once_but_keeps_its_place_until_it_is_deleted() {
+    let (app, recipient) = app_with_an_expired_ping_in_a_full_inbox().await;
+
+    assert!(app.pending(&recipient).await.is_empty());
+    // Otherwise senders could store pings that expire at once faster than
+    // cleanup deletes them.
+    let another_ping = app
+        .send_ping(&TestSender::new(), &ping(&recipient, "s1", "x"))
+        .await;
+    assert_eq!(another_ping.error_code(), "inbox_full");
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn an_expired_ping_that_cleanup_deleted_frees_its_place() {
+    let (app, recipient) = app_with_an_expired_ping_in_a_full_inbox().await;
+
+    delete_expired_pings(app.context.sql_db.pool())
         .await
         .unwrap();
 
-    assert!(app.pending(&recipient).await.is_empty());
-    let other_sender = TestSender::new();
-    send_ok(&app, &other_sender, &ping(&recipient, "s1", "x")).await;
+    send_ok(&app, &TestSender::new(), &ping(&recipient, "s1", "x")).await;
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_sender_whose_ping_expired_can_send_again_to_the_same_inbox() {
+    let app = TestApp::with_inbox_config(|inbox| {
+        inbox.max_pending_per_sender = 1;
+        inbox.max_pending_per_inbox = 1;
+        inbox.max_pending_per_origin_ip_per_inbox = 1;
+    })
+    .await;
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    send_ok(&app, &sender, &ping(&recipient, "s1", "first")).await;
+    expire_all_pings(&app).await;
+
+    // The new ping takes the row of the expired one, so that row doesn't
+    // count against the limits it would otherwise have reached.
+    send_ok(&app, &sender, &ping(&recipient, "s1", "second")).await;
+
+    let pending = app.pending(&recipient).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["payload"], "second");
 }
 
 #[tokio::test]

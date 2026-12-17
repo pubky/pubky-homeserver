@@ -1563,7 +1563,7 @@ paths:
             The ping wasn't stored; retry after `Retry-After`.
             `sender_limit`, `ip_limit`, `inbox_full`:
             a limit on pending pings is reached; capacity frees up when the
-            recipient acknowledges pings or they expire. `ip_limit` concerns the
+            recipient acknowledges pings, or shortly after they expire. `ip_limit` concerns the
             client network, so another network may help.
             `rate_limited`: the identity sends more than 30 pings a minute or 10
             at once, or too many sends of it or to the recipient are in progress.

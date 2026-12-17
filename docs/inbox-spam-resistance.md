@@ -175,8 +175,8 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
 - At most 100 pending pings per sender to all recipients together
   (`inbox.max_pending_per_sender`), and one per inbox: a new ping to the same
   inbox replaces the pending one. Pings to a recipient who was disabled since
-  count until they expire or the recipient acknowledges them, and their
-  sender can't replace them.
+  count until they expire and are deleted, or the recipient acknowledges
+  them, and their sender can't replace them.
 - At most 30 sends a minute and 10 at once per sender.
 - At most 16 waiting long polls per grant, that is per app on one device.
   Another one gets `429 rate_limited` with a `Retry-After` of 5 seconds, after
@@ -271,9 +271,18 @@ seconds, and rejects new pings that would exceed it without counting:
   recipient, per inbox, and an origin's share of an inbox.
 - **Replacements aren't affected.** They never count against a limit.
 - **Room that opens up shows after at most 10 seconds.** A new ping can be
-  rejected for that long after the recipient acknowledged pings, or pings
-  expired. These responses have a `Retry-After` of 60 seconds, so a client
-  that waits for it doesn't notice.
+  rejected for that long after the recipient acknowledged pings, or expired
+  pings were deleted. These responses have a `Retry-After` of 60 seconds, so
+  a client that waits for it doesn't notice.
+- **An expired ping counts until cleanup deletes it,** which takes up to
+  about 30 seconds. A sender can ask for an expiry of one second. If such
+  pings stopped counting at once, senders with free identities could store
+  them faster than cleanup deletes them, limited only by their send rate: an
+  IPv6 `/48` could leave about 1,500 expired rows in one inbox between two
+  cleanup runs. Every fetch of that inbox without a cursor, and every count
+  for a new ping to that recipient, would read them. Counted, the expired
+  rows in an inbox never exceed the inbox's limit, however short the pings
+  live and even while cleanup fails.
 - **The limit a sender is told can differ from the order above.** A
   remembered limit is reported without a count. A limit that is reached but
   not remembered yet is reported by the next count only, also if it comes
@@ -295,7 +304,8 @@ A cap decides how the homeserver fails when an attacker gets past the other
 layers. Without the ping cap, the disk fills up and PostgreSQL stops writing,
 which stops file storage for every user too. With it, only new pings fail.
 Recipients still fetch and acknowledge, senders still replace pending pings,
-and capacity returns by itself as pings expire or are acknowledged.
+and capacity returns by itself as pings are acknowledged, or expire and are
+deleted.
 
 The ping cap is checked against a count that the homeserver refreshes in the
 background, so it can be overshot slightly. Between two counts the homeserver
@@ -327,9 +337,10 @@ proof it carries, so there are no sender sessions to cap, store, or clean up.
 - A fetch returns at most 100 pings, and an acknowledgment takes at most 100
   entries.
 - A fetch reads one inbox, and finds its pings through an index. So it reads
-  only the pings it returns, however many the inbox or the recipient's other
-  inboxes hold. A fetch across inboxes would have to pass over every ping the
-  session can't read.
+  the pings it returns, and the expired pings before them that cleanup hasn't
+  deleted yet, of which an inbox holds at most its limit. It reads nothing of
+  the recipient's other inboxes. A fetch across inboxes would have to pass
+  over every ping the session can't read.
 - A long poll waits at most 25 seconds and doesn't hold a database connection
   while waiting. If the connection that wakes waiting polls fails, the
   homeserver wakes them all once it is connected again, 200 per second, so
@@ -476,8 +487,10 @@ not from the session:
 - **Reject at a cap; don't evict what belongs to someone else.** Evicting
   within one identity's own resources is fine, as with long polls.
 - **Bound every in-memory structure.** Attackers choose keys freely.
-- **Count what exists, not what was allocated.** Capacity counts unexpired rows,
-  so acknowledgment, expiry, and cleanup free capacity without bookkeeping.
+- **Count what exists, not what was allocated.** Capacity counts stored rows,
+  so acknowledgment and cleanup free capacity without bookkeeping. An expired
+  row counts until it's deleted, so the limits bound what is stored, not
+  only what is pending.
 - **Make limits configuration only when clients can't tell.** Otherwise, keep
   them constants.
 

@@ -335,7 +335,8 @@ of an account's inboxes together hold 5,000. Unknown senders can fill an inbox
 while you're offline, which delays pings from people you know. So don't leave
 pings unacknowledged for longer than you need to, including pings from senders
 you don't recognize. Delete inboxes your app no longer reads: their pings count
-toward the account's total until they expire.
+toward the account's total until the homeserver deletes them, shortly after
+they expire.
 
 Create only the inboxes you need. Every sender network gets a share of each
 inbox, so the more inboxes an account has, the fewer networks it takes to
@@ -575,7 +576,7 @@ These responses depend on the state of the inbox, the limits, or your session:
 | `413 credential_too_large` | For a send: your grant is larger than 16 KiB. Request fewer capabilities. |
 | `403 path_not_permitted` | Your grant doesn't cover the path of the inbox's `.inbox` file: it needs `w` to send, and `r` to fetch from that inbox. A sender's own grant must cover the path too, although the inbox is the recipient's. |
 | `404 inbox_not_found` | The recipient has no inbox in that directory on this homeserver. Check the directory, or look up their homeserver again. |
-| `429 sender_limit` | You have 100 pending pings to all recipients together. Pings to a recipient who was disabled since count until they expire. |
+| `429 sender_limit` | You have 100 pending pings to all recipients together. A ping counts until the recipient acknowledges it, or until shortly after it expires. Pings to a recipient who was disabled since count that long too. |
 | `429 inbox_full` | The inbox holds 1,000 pending pings, or the recipient's inboxes hold 5,000 together. |
 | `429 ip_limit` | Pings sent from your network have reached their limit; see [Switch networks](#switch-networks). |
 | `429 rate_limited` | You send more than 30 pings a minute or 10 at once, the homeserver is busy with other sends to this recipient, your app or account has too many waiting fetches, or it fetches or acknowledges too often; see [Limits on how often you fetch and acknowledge](#limits-on-how-often-you-fetch-and-acknowledge). |
@@ -586,7 +587,8 @@ These responses depend on the state of the inbox, the limits, or your session:
 Every `429` and `503` has a `Retry-After` delay. Keep the ping queued and retry
 after it. A receive loop waits for it too before it fetches or acknowledges
 again. For the capacity errors, the delay is a hint: capacity frees up when
-recipients acknowledge pings or pings expire. A rejected new ping also tells
+recipients acknowledge pings, and within about 30 seconds after pings expire,
+when the homeserver deletes them. A rejected new ping also tells
 you that your earlier ping to that inbox is no longer pending, because a
 replacement would have succeeded.
 

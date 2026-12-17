@@ -3,10 +3,12 @@
 //! Only creating a ping counts against the limits. Replacing the pending ping
 //! at a path doesn't, so it succeeds even when an inbox is full.
 //!
-//! The limits count the pending rows themselves, not separate counters.
-//! Acknowledgment, expiry, and cleanup therefore free capacity without any
-//! bookkeeping, and nothing can be released twice. An expired ping stops
-//! counting at once, even before cleanup deletes it.
+//! The limits count the stored rows themselves, not separate counters.
+//! Acknowledgment and cleanup therefore free capacity without any
+//! bookkeeping, and nothing can be released twice. An expired ping counts
+//! until cleanup deletes it, so the rows a sender can leave behind are
+//! bounded by the limits, not by how fast it sends pings that expire at
+//! once; see [`count_pending_pings`](super::repository::count_pending_pings).
 //!
 //! Counting reads every row it counts, so a new ping that is known not to
 //! fit is rejected without a count: every limit that a count finds reached
@@ -100,10 +102,9 @@ struct PendingPingLimits {
     per_origin_in_inbox: u32,
 }
 
-/// The unexpired pending pings a new ping from a sender to an inbox would add
-/// to, as
+/// The stored pings a new ping from a sender to an inbox would add to, as
 /// [`count_pending_pings`](super::repository::count_pending_pings) reads
-/// them.
+/// them: the pending ones, and the expired ones not yet deleted.
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct PendingCounts {
     /// From the sender to anyone.

@@ -1,8 +1,9 @@
 //! Periodic deletion of expired pings.
 //!
-//! Fetches already hide expired pings, so cleanup only reclaims storage. Every
-//! statement deletes a bounded batch, expiry is judged in database time, and
-//! runs are idempotent.
+//! Fetches already hide expired pings, but the limits count them until they
+//! are deleted, so cleanup frees their capacity as well as their storage.
+//! Every statement deletes a bounded batch, expiry is judged in database
+//! time, and runs are idempotent.
 
 use std::time::Duration;
 
@@ -12,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::metrics::InboxMetrics;
 
-/// Fetches hide expired pings and limits don't count them, so cleanup only
-/// reclaims storage and doesn't need to run often.
+/// How long an expired ping can keep counting against the limits before a
+/// run deletes it. Fetches hide expired pings at once, so only senders wait
+/// for this, and only where a limit is reached.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Maximum rows deleted per statement, so no single statement holds locks long.
@@ -79,7 +81,7 @@ async fn clean_up(db: &PgPool, metrics: &InboxMetrics) {
 
 /// Deletes all currently expired pings, in batches of at most [`BATCH_SIZE`]
 /// rows per statement. Returns the number of deleted pings.
-async fn delete_expired_pings(db: &PgPool) -> Result<u64, sqlx::Error> {
+pub(super) async fn delete_expired_pings(db: &PgPool) -> Result<u64, sqlx::Error> {
     let mut total_deleted = 0;
     loop {
         let deleted = sqlx::query(DELETE_EXPIRED_PINGS)
