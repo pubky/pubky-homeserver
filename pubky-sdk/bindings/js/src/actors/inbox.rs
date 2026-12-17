@@ -78,7 +78,7 @@ pub struct ReceivedPings(pub Vec<ReceivedPing>);
 /// Options of `Inbox.fetch`.
 #[derive(Default, Deserialize, Tsify)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FetchOptions {
+pub struct InboxFetchOptions {
     /// Maximum number of pings, 1 to 100. Defaults to 100.
     #[tsify(optional)]
     pub limit: Option<u32>,
@@ -197,7 +197,7 @@ impl Inbox {
     pub async fn fetch(
         &self,
         inbox: String,
-        options: Option<Ts<FetchOptions>>,
+        options: Option<Ts<InboxFetchOptions>>,
     ) -> JsResult<Ts<ReceivedPings>> {
         let options = options
             .as_ref()
@@ -208,7 +208,7 @@ impl Inbox {
             .0
             .fetch(
                 &inbox,
-                pubky::FetchOptions {
+                pubky::InboxFetchOptions {
                     limit: options.limit,
                     wait: options
                         .wait_seconds

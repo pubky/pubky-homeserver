@@ -7,12 +7,11 @@ use axum::{
     extract::{FromRequest, FromRequestParts, Query, Request},
     http::{header::CONTENT_TYPE, request::Parts, HeaderMap, StatusCode},
 };
-use pubky_common::inbox::from_json_object;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::error::ApiError;
-use crate::client_server::client_identity::client_ip;
+use crate::client_server::{client_identity::client_ip, inbox::types::from_json_object};
 
 /// Extracts a JSON request body, or rejects it with the inbox's error codes:
 ///

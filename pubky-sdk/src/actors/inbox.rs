@@ -64,7 +64,7 @@ const PING_OTHER_FIELDS_MAX_BYTES: usize = 512;
 const MAX_SMALL_RESPONSE_BYTES: usize = 4 * 1024;
 
 /// Longest wait a fetch can ask for.
-pub const MAX_FETCH_WAIT: Duration = Duration::from_secs(wire::MAX_WAIT_SECONDS as u64);
+pub const MAX_INBOX_FETCH_WAIT: Duration = Duration::from_secs(wire::MAX_WAIT_SECONDS as u64);
 
 /// How much longer than its wait a waiting fetch may take: the time its
 /// request and its response spend on the way.
@@ -88,7 +88,7 @@ pub struct ReceivedPing {
     /// The payload exactly as the sender submitted it, if it had one.
     pub payload: Option<String>,
     /// The ping's position in the order its inbox returns pings in. Pass it
-    /// as [`FetchOptions::after`] to fetch the pings after this one. Opaque:
+    /// as [`InboxFetchOptions::after`] to fetch the pings after this one. Opaque:
     /// don't parse or compare it.
     pub cursor: String,
 }
@@ -114,11 +114,11 @@ pub struct OutgoingPing {
 
 /// Options of [`Inbox::fetch`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FetchOptions {
+pub struct InboxFetchOptions {
     /// Maximum number of pings, 1 to 100. `None` returns up to 100.
     pub limit: Option<u32>,
     /// How long to wait for a ping if none is pending, up to
-    /// [`MAX_FETCH_WAIT`], rounded up to whole seconds. `None` returns at
+    /// [`MAX_INBOX_FETCH_WAIT`], rounded up to whole seconds. `None` returns at
     /// once.
     ///
     /// A waiting fetch times out 10 seconds after its wait, whatever the
@@ -321,7 +321,7 @@ impl Inbox {
     }
 
     /// Returns the pending pings in the inbox in the directory `inbox`, such
-    /// as `/pub/example.com/`, oldest first. With [`FetchOptions::wait`],
+    /// as `/pub/example.com/`, oldest first. With [`InboxFetchOptions::wait`],
     /// waits up to that long for a ping when none is pending.
     ///
     /// A fetch reads one inbox. To receive from several, run one fetch loop
@@ -329,10 +329,10 @@ impl Inbox {
     ///
     /// Fetching doesn't remove pings: until you acknowledge them, the next
     /// fetch returns them again. To read past them, set
-    /// [`FetchOptions::after`].
+    /// [`InboxFetchOptions::after`].
     ///
     /// # Errors
-    /// - [`RequestError::Validation`] if `wait` exceeds [`MAX_FETCH_WAIT`], or
+    /// - [`RequestError::Validation`] if `wait` exceeds [`MAX_INBOX_FETCH_WAIT`], or
     ///   `inbox` doesn't end in `/`.
     /// - [`Error::Authentication`](crate::errors::Error::Authentication) if
     ///   the session isn't grant-backed. No request is sent then.
@@ -344,11 +344,15 @@ impl Inbox {
     ///   with status 401 for a signed-out session.
     /// - Transport errors, and [`RequestError::Oversized`] or
     ///   [`RequestError::DecodeJson`] for unexpected responses.
-    pub async fn fetch(&self, inbox: &str, options: FetchOptions) -> Result<Vec<ReceivedPing>> {
+    pub async fn fetch(
+        &self,
+        inbox: &str,
+        options: InboxFetchOptions,
+    ) -> Result<Vec<ReceivedPing>> {
         self.grant_session()?;
-        if options.wait.is_some_and(|wait| wait > MAX_FETCH_WAIT) {
+        if options.wait.is_some_and(|wait| wait > MAX_INBOX_FETCH_WAIT) {
             return Err(RequestError::Validation {
-                message: format!("an inbox fetch waits at most {MAX_FETCH_WAIT:?}"),
+                message: format!("an inbox fetch waits at most {MAX_INBOX_FETCH_WAIT:?}"),
             }
             .into());
         }

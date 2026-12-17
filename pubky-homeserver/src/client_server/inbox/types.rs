@@ -1,6 +1,8 @@
 //! Validated ping values and stored ping records.
 
 use pubky_common::{crypto::PublicKey, inbox::inbox_directory, StoragePath};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -60,6 +62,19 @@ impl InboxPath {
 pub(crate) fn parse_public_key(value: &str) -> Option<PublicKey> {
     let key = PublicKey::try_from_z32(value).ok()?;
     (key.z32() == value).then_some(key)
+}
+
+/// Deserializes one structure of a request from `value`, if it's a JSON
+/// object that matches `T`.
+///
+/// Serde also reads a struct from a JSON array of its fields in order. The
+/// wire format only defines objects, so every structure of a request is read
+/// with this function.
+pub(crate) fn from_json_object<T: DeserializeOwned>(value: &Value) -> Option<T> {
+    if !value.is_object() {
+        return None;
+    }
+    T::deserialize(value).ok()
 }
 
 /// Parses a ping's revision as the homeserver writes it: a hyphenated,

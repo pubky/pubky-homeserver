@@ -31,7 +31,6 @@
 
 use std::time::Duration;
 
-use pubky_common::inbox::from_json_object;
 use pubky_common::inbox::{PingProofData, PING_PROOF_TYPE};
 use pubky_common::{
     auth::custom_pop::{verify_custom_grant_pop, CustomPop, CustomPopVerificationError},
@@ -40,8 +39,12 @@ use pubky_common::{
 };
 use serde_json::Value;
 
-use super::limits::{
-    GRANT_JWS_MAX_BYTES, MAX_FUTURE_CLOCK_SKEW_SECONDS, MAX_PROOF_AGE_SECONDS, PROOF_JWS_MAX_BYTES,
+use super::{
+    limits::{
+        GRANT_JWS_MAX_BYTES, MAX_FUTURE_CLOCK_SKEW_SECONDS, MAX_PROOF_AGE_SECONDS,
+        PROOF_JWS_MAX_BYTES,
+    },
+    types::from_json_object,
 };
 
 /// A ping whose signatures, purpose, audience, and freshness are verified.

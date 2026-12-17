@@ -309,7 +309,7 @@ there, signed with your grant. See [the inbox guide](../docs/INBOX.md).
 
 ```rust no_run
 use std::time::Duration;
-use pubky::{FetchOptions, OutgoingPing, PubkySession, PublicKey};
+use pubky::{InboxFetchOptions, OutgoingPing, PubkySession, PublicKey};
 # async fn run(session: PubkySession, recipient: PublicKey) -> pubky::Result<()> {
 // Open an inbox, so others can ping you there.
 session.inbox().open("/pub/my-app/chat/").await?;
@@ -330,7 +330,7 @@ let pings = session
     .inbox()
     .fetch(
         "/pub/my-app/chat/",
-        FetchOptions { wait: Some(Duration::from_secs(25)), ..FetchOptions::default() },
+        InboxFetchOptions { wait: Some(Duration::from_secs(25)), ..InboxFetchOptions::default() },
     )
     .await?;
 session.inbox().acknowledge(&pings).await?;

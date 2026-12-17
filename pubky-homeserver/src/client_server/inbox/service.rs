@@ -7,7 +7,7 @@ use pubky_common::{
     auth::{custom_pop::CustomPop, jws::GrantId},
     capabilities::{Action, Capabilities},
     crypto::PublicKey,
-    inbox::{from_json_object, SignedPing},
+    inbox::SignedPing,
 };
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
@@ -25,8 +25,8 @@ use super::{
     repository,
     send_rate::AdmittedSend,
     types::{
-        parse_public_key, AcceptedPing, Acknowledgment, FetchQuery, InboxPath, PendingPing,
-        PingPayload, PingSubmission, SendOutcome,
+        from_json_object, parse_public_key, AcceptedPing, Acknowledgment, FetchQuery, InboxPath,
+        PendingPing, PingPayload, PingSubmission, SendOutcome,
     },
     Inbox,
 };

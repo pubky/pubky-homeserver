@@ -207,7 +207,7 @@ for example when your app stops between handling a ping and acknowledging it.
 In Rust:
 
 ```rust
-let options = FetchOptions { wait: Some(MAX_FETCH_WAIT), ..Default::default() };
+let options = InboxFetchOptions { wait: Some(MAX_INBOX_FETCH_WAIT), ..Default::default() };
 let pings = session.inbox().fetch("/pub/example.com/chat/", options).await?;
 // Handle the pings.
 session.inbox().acknowledge(&pings).await?;

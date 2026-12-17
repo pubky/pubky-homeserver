@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use pubky_testnet::pubky::errors::{AuthError, Error, RequestError};
 use pubky_testnet::pubky::{
-    ClientId, FetchOptions, Keypair, OutgoingPing, Pubky, PubkySession, ReceivedPing, StatusCode,
+    ClientId, InboxFetchOptions, Keypair, OutgoingPing, Pubky, PubkySession, ReceivedPing,
+    StatusCode,
 };
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
@@ -70,9 +71,9 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
             inbox
                 .fetch(
                     CHAT_INBOX,
-                    FetchOptions {
+                    InboxFetchOptions {
                         wait: Some(Duration::from_secs(10)),
-                        ..FetchOptions::default()
+                        ..InboxFetchOptions::default()
                     },
                 )
                 .await
@@ -96,7 +97,7 @@ async fn a_user_of_one_homeserver_pings_a_user_of_another() {
     recipient.inbox().acknowledge(&pings).await.unwrap();
     let remaining = recipient
         .inbox()
-        .fetch(CHAT_INBOX, FetchOptions::default())
+        .fetch(CHAT_INBOX, InboxFetchOptions::default())
         .await
         .unwrap();
     assert!(remaining.is_empty());
@@ -116,7 +117,7 @@ async fn a_user_pings_their_own_inbox() {
 
     let pings = user
         .inbox()
-        .fetch(CHAT_INBOX, FetchOptions::default())
+        .fetch(CHAT_INBOX, InboxFetchOptions::default())
         .await
         .unwrap();
     assert_eq!(pings.len(), 1);
@@ -126,7 +127,7 @@ async fn a_user_pings_their_own_inbox() {
     user.inbox().acknowledge(&pings).await.unwrap();
     let remaining = user
         .inbox()
-        .fetch(CHAT_INBOX, FetchOptions::default())
+        .fetch(CHAT_INBOX, InboxFetchOptions::default())
         .await
         .unwrap();
     assert!(remaining.is_empty());
@@ -149,7 +150,7 @@ async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
 
     let pings = recipient
         .inbox()
-        .fetch(CHAT_INBOX, FetchOptions::default())
+        .fetch(CHAT_INBOX, InboxFetchOptions::default())
         .await
         .unwrap();
     assert!(pings.is_empty());
@@ -196,7 +197,7 @@ async fn a_recipient_reads_each_inbox_on_its_own_and_past_unacknowledged_pings()
     };
 
     let news = inbox
-        .fetch(NEWS_INBOX, FetchOptions::default())
+        .fetch(NEWS_INBOX, InboxFetchOptions::default())
         .await
         .unwrap();
     assert_eq!(payloads(&news), [Some("news".to_owned())]);
@@ -205,9 +206,9 @@ async fn a_recipient_reads_each_inbox_on_its_own_and_past_unacknowledged_pings()
     let oldest_in_chat = inbox
         .fetch(
             CHAT_INBOX,
-            FetchOptions {
+            InboxFetchOptions {
                 limit: Some(1),
-                ..FetchOptions::default()
+                ..InboxFetchOptions::default()
             },
         )
         .await
@@ -220,9 +221,9 @@ async fn a_recipient_reads_each_inbox_on_its_own_and_past_unacknowledged_pings()
     let after_oldest = inbox
         .fetch(
             CHAT_INBOX,
-            FetchOptions {
+            InboxFetchOptions {
                 after: Some(oldest_in_chat[0].cursor.clone()),
-                ..FetchOptions::default()
+                ..InboxFetchOptions::default()
             },
         )
         .await
@@ -244,7 +245,7 @@ async fn a_session_without_a_grant_is_told_so_before_any_request() {
     let errors = [
         inbox.send(&chat_ping(&recipient, "x")).await.unwrap_err(),
         inbox
-            .fetch(CHAT_INBOX, FetchOptions::default())
+            .fetch(CHAT_INBOX, InboxFetchOptions::default())
             .await
             .unwrap_err(),
         inbox.acknowledge(&[]).await.unwrap_err(),
@@ -274,9 +275,9 @@ async fn a_waiting_fetch_outlasts_a_shorter_request_timeout_of_its_client() {
         .inbox()
         .fetch(
             CHAT_INBOX,
-            FetchOptions {
+            InboxFetchOptions {
                 wait: Some(Duration::from_secs(2)),
-                ..FetchOptions::default()
+                ..InboxFetchOptions::default()
             },
         )
         .await
@@ -299,7 +300,7 @@ async fn more_pings_than_one_request_takes_are_acknowledged_in_several() {
         .unwrap();
     let inbox = recipient.inbox();
     let pending = inbox
-        .fetch(CHAT_INBOX, FetchOptions::default())
+        .fetch(CHAT_INBOX, InboxFetchOptions::default())
         .await
         .unwrap();
     // 100 pings fill a request. The homeserver ignores these, because their
@@ -314,7 +315,7 @@ async fn more_pings_than_one_request_takes_are_acknowledged_in_several() {
     inbox.acknowledge(&pings).await.unwrap();
 
     let remaining = inbox
-        .fetch(CHAT_INBOX, FetchOptions::default())
+        .fetch(CHAT_INBOX, InboxFetchOptions::default())
         .await
         .unwrap();
     assert!(remaining.is_empty());

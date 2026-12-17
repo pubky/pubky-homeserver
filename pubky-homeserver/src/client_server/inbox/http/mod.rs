@@ -41,8 +41,8 @@ use super::{
     limits::{ACK_BATCH_MAX_ENTRIES, ACK_BODY_MAX_BYTES, FETCH_LIMIT_MAX, SEND_BODY_MAX_BYTES},
     send_rate::AdmittedSend,
     types::{
-        parse_public_key, parse_revision, Acknowledgment, FetchQuery, InboxPath, PendingPing,
-        PingCursor,
+        from_json_object, parse_public_key, parse_revision, Acknowledgment, FetchQuery, InboxPath,
+        PendingPing, PingCursor,
     },
     Inbox,
 };
@@ -352,7 +352,7 @@ async fn fetch_pings(
 async fn acknowledge_pings(
     State(routes): State<InboxRoutes>,
     AcknowledgingSession(session): AcknowledgingSession,
-    ApiJson(request): ApiJson<wire::AcknowledgeRequest<Value>>,
+    ApiJson(request): ApiJson<AcknowledgeRequestBody>,
 ) -> Result<StatusCode, ApiError> {
     if !(1..=ACK_BATCH_MAX_ENTRIES).contains(&request.pings.len()) {
         return Err(ApiError::invalid_request());
@@ -370,9 +370,17 @@ async fn acknowledge_pings(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A [`wire::AcknowledgeRequest`] whose entries are still JSON, so that
+/// [`from_json_object`] can reject an entry that isn't a JSON object.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcknowledgeRequestBody {
+    pings: Vec<Value>,
+}
+
 fn parse_acknowledgment(entry: &Value) -> Result<Acknowledgment, ApiError> {
     let entry: wire::Acknowledgment =
-        wire::from_json_object(entry).ok_or_else(ApiError::invalid_request)?;
+        from_json_object(entry).ok_or_else(ApiError::invalid_request)?;
     Ok(Acknowledgment {
         sender: parse_public_key(&entry.sender).ok_or_else(ApiError::invalid_request)?,
         inbox: InboxPath::parse(&entry.path).map_err(|_| ApiError::invalid_path())?,
