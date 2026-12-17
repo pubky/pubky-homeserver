@@ -168,9 +168,16 @@ A fetch that has a ping to return never waits. Pings you haven't acknowledged
 count, so a waiting fetch doesn't wait for new pings while old ones are
 pending; see [Run a receive loop](#run-a-receive-loop).
 
-The SDKs give a waiting fetch its own timeout of 10 seconds more than its
-wait, so a shorter request timeout of your client doesn't end it early. If you
-call the HTTP API yourself, set your client's timeout above the wait.
+A fetch that waits needs a client that lets it:
+
+- **Request timeout:** the SDKs give a waiting fetch at least its wait plus 10
+  seconds, even if your client's request timeout is shorter. A longer client
+  timeout, or none, stays as it is.
+- **Read timeout, Rust only:** a client's read timeout also runs while the
+  homeserver waits, and a fetch can't extend it. Set it to at least the wait
+  plus 10 seconds, or wait less. Otherwise the fetch fails at once with a
+  validation error that says so.
+- **Your own HTTP client:** set its timeouts above the wait.
 
 If your app has several inboxes, fetch each one on its own; see
 [Receive from several inboxes](#receive-from-several-inboxes).

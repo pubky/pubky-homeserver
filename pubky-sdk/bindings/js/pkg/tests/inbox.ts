@@ -83,15 +83,23 @@ test("inbox: a deleted inbox loses its pings and rejects new ones", async t => {
 });
 
 test("inbox: a waiting fetch outlasts a shorter request timeout of its client", async t => {
+  const waitSeconds = 3;
+  // Signed up with the default client, so that only the fetch has to fit
+  // the short timeout.
+  const signedUp = await signUp(Pubky.testnet());
   const client = new Client({
-    requestTimeout: 1000,
+    requestTimeout: (waitSeconds - 1) * 1000,
     pkarr: { relays: ["http://localhost:15411/"] },
   });
-  const recipient = await signUp(Pubky.withClient(client));
+  const recipient = await Pubky.withClient(client).restoreSession(
+    await signedUp.grant!.exportLocalSecret(),
+  );
 
-  const pings = await recipient.inbox.fetch(CHAT, { waitSeconds: 2 });
+  const started = Date.now();
+  const pings = await recipient.inbox.fetch(CHAT, { waitSeconds });
 
-  t.deepEqual(pings, [], "the fetch waited its 2 s and found nothing");
+  t.deepEqual(pings, [], "the fetch found nothing");
+  t.ok(Date.now() - started >= waitSeconds * 1000, "and waited its 3 s");
   t.end();
 });
 

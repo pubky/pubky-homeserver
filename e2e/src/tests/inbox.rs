@@ -1,12 +1,12 @@
 //! The inbox across homeservers: a user of one homeserver sends a ping to a
 //! user of another, who receives and acknowledges it with their own session.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pubky_testnet::pubky::errors::{AuthError, Error, RequestError};
 use pubky_testnet::pubky::{
-    ClientId, InboxFetchOptions, Keypair, OutgoingPing, PingAcknowledgment, Pubky, PubkySession,
-    ReceivedPing, StatusCode, MAX_INBOX_FETCH_WAIT,
+    ClientId, InboxFetchOptions, Keypair, OutgoingPing, PingAcknowledgment, Pubky, PubkyHttpClient,
+    PubkySession, ReceivedPing, StatusCode, MAX_INBOX_FETCH_WAIT,
 };
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
@@ -19,12 +19,7 @@ const CHAT_INBOX: &str = "/pub/inbox.e2e/chat/";
 /// Signs a new user up at `homeserver`, signs them in with a root grant
 /// session, and creates their [`CHAT_INBOX`].
 async fn sign_up(testnet: &EphemeralTestnet, homeserver: &PublicKey) -> PubkySession {
-    sign_up_with(&testnet.sdk().unwrap(), homeserver).await
-}
-
-/// [`sign_up`] with the client of `pubky`.
-async fn sign_up_with(pubky: &Pubky, homeserver: &PublicKey) -> PubkySession {
-    let signer = pubky.signer(Keypair::random());
+    let signer = testnet.sdk().unwrap().signer(Keypair::random());
     signer.signup(homeserver, None).await.unwrap();
     let session = signer
         .signin(ClientId::new("inbox.e2e").unwrap())
@@ -32,6 +27,30 @@ async fn sign_up_with(pubky: &Pubky, homeserver: &PublicKey) -> PubkySession {
         .unwrap();
     session.inbox().create(CHAT_INBOX).await.unwrap();
     session
+}
+
+/// The session of `session`'s user on `client`, so that a test can make single
+/// requests with that client's timeouts. Signing up with short timeouts would
+/// fail when many tests run at once.
+async fn session_on(client: PubkyHttpClient, session: &PubkySession) -> PubkySession {
+    let secret = session
+        .as_grant()
+        .unwrap()
+        .export_local_secret()
+        .await
+        .unwrap();
+    Pubky::with_client(client)
+        .restore_session(&secret)
+        .await
+        .unwrap()
+}
+
+/// Options of a fetch that waits `wait` for a ping.
+fn waiting(wait: Duration) -> InboxFetchOptions {
+    InboxFetchOptions {
+        wait: Some(wait),
+        ..InboxFetchOptions::default()
+    }
 }
 
 fn chat_ping(recipient: &PubkySession, payload: &str) -> OutgoingPing {
@@ -332,26 +351,74 @@ async fn a_fetch_that_asks_to_wait_longer_than_the_maximum_is_rejected() {
 async fn a_waiting_fetch_outlasts_a_shorter_request_timeout_of_its_client() {
     let testnet = EphemeralTestnet::builder().build().await.unwrap();
     let homeserver = testnet.homeserver_app().public_key();
+    let wait = Duration::from_secs(3);
     let client = testnet
         .client_builder()
-        .request_timeout(Duration::from_secs(1))
+        .request_timeout(wait - Duration::from_secs(1))
         .build()
         .unwrap();
-    let recipient = sign_up_with(&Pubky::with_client(client), &homeserver).await;
+    let recipient = session_on(client, &sign_up(&testnet, &homeserver).await).await;
 
+    let started = Instant::now();
     let pings = recipient
         .inbox()
-        .fetch(
-            CHAT_INBOX,
-            InboxFetchOptions {
-                wait: Some(Duration::from_secs(2)),
-                ..InboxFetchOptions::default()
-            },
-        )
+        .fetch(CHAT_INBOX, waiting(wait))
         .await
         .unwrap();
 
     assert!(pings.is_empty());
+    assert!(started.elapsed() >= wait, "the fetch waited");
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_fetch_that_waits_longer_than_the_clients_read_timeout_allows_is_rejected() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let wait = Duration::from_secs(3);
+    // The read timeout also runs while the homeserver waits, and would end
+    // this fetch after 2 seconds with a transport timeout.
+    let client = testnet
+        .client_builder()
+        .read_timeout(wait - Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let recipient = session_on(client, &sign_up(&testnet, &homeserver).await).await;
+
+    let error = recipient
+        .inbox()
+        .fetch(CHAT_INBOX, waiting(wait))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, Error::Request(RequestError::Validation { .. })),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_fetch_waits_under_a_read_timeout_of_the_client_that_allows_it() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let wait = Duration::from_secs(3);
+    let client = testnet
+        .client_builder()
+        .read_timeout(wait + Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let recipient = session_on(client, &sign_up(&testnet, &homeserver).await).await;
+
+    let started = Instant::now();
+    let pings = recipient
+        .inbox()
+        .fetch(CHAT_INBOX, waiting(wait))
+        .await
+        .unwrap();
+
+    assert!(pings.is_empty());
+    assert!(started.elapsed() >= wait, "the fetch waited");
 }
 
 #[tokio::test]

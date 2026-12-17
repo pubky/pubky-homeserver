@@ -114,8 +114,9 @@ pub struct InboxFetchOptions {
     /// Seconds to wait for a ping if the fetch has none to return, 0 to 25,
     /// which is `Inbox.maxWaitSeconds()`. Defaults to 0.
     ///
-    /// A waiting fetch times out 10 seconds after its wait, whatever the
-    /// client's `requestTimeout` is.
+    /// A fetch that waits doesn't time out before its wait plus 10 seconds,
+    /// even if the client's `requestTimeout` is shorter. A longer client
+    /// timeout, or none, stays as it is.
     #[tsify(optional)]
     pub wait_seconds: Option<u32>,
     /// Only the pings after the one with this `cursor`. Use it to read past

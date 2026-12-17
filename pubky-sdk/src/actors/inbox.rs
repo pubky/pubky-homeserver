@@ -163,9 +163,13 @@ pub struct InboxFetchOptions {
     /// [`MAX_INBOX_FETCH_WAIT`], rounded up to whole seconds. `None` returns at
     /// once.
     ///
-    /// A waiting fetch times out 10 seconds after its wait, whatever the
-    /// client's request timeout is, so a shorter client timeout doesn't end
-    /// it early.
+    /// A fetch that waits doesn't time out before its wait plus 10 seconds,
+    /// even if the client's request timeout is shorter. A longer client
+    /// timeout, or none, stays as it is.
+    ///
+    /// On native, a client's read timeout also runs while the homeserver
+    /// waits, and a fetch can't extend it. So it must be at least the wait
+    /// plus 10 seconds, or the fetch returns [`RequestError::Validation`].
     pub wait: Option<Duration>,
     /// Only the pings after the one with this [`ReceivedPing::cursor`]. Use
     /// it to read past pings you haven't acknowledged, and to wait for new
@@ -237,6 +241,50 @@ fn marker_path(inbox: &str) -> Result<String> {
         .into());
     }
     Ok(marker_path)
+}
+
+/// The request timeout that a fetch which waits `wait` sets for itself, or
+/// `None` if it keeps the client's.
+///
+/// A fetch only ever gets more time than its client allows: the client's
+/// request timeout can be shorter than the wait, and would then end every
+/// waiting fetch before the homeserver answers. A fetch that doesn't wait
+/// keeps the client's timeout, and one whose client has none gets none.
+fn fetch_request_timeout(wait: Duration, client_timeout: Option<Duration>) -> Option<Duration> {
+    if wait.is_zero() {
+        return None;
+    }
+    let needed = wait + FETCH_WAIT_MARGIN;
+    client_timeout
+        .is_some_and(|client_timeout| client_timeout < needed)
+        .then_some(needed)
+}
+
+/// Checks that a client with `read_timeout` can make a fetch that waits
+/// `wait`.
+///
+/// The read timeout runs from when a request is sent until its response's
+/// headers arrive, so through the homeserver's wait, and reqwest has no way
+/// to extend it for one request. Without this check, such a fetch would fail
+/// with a transport timeout every time, and a receive loop would never wait.
+///
+/// # Errors
+/// [`RequestError::Validation`] if `read_timeout` is shorter than `wait` plus
+/// [`FETCH_WAIT_MARGIN`].
+#[cfg(not(target_arch = "wasm32"))]
+fn check_read_timeout_allows(wait: Duration, read_timeout: Option<Duration>) -> Result<()> {
+    let needed = wait + FETCH_WAIT_MARGIN;
+    match read_timeout {
+        Some(read_timeout) if !wait.is_zero() && read_timeout < needed => {
+            Err(RequestError::Validation {
+                message: format!(
+                    "an inbox fetch that waits {wait:?} needs a client read timeout of at least                      {needed:?}, and this client's is {read_timeout:?}: wait less, or raise the                      read timeout"
+                ),
+            }
+            .into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `duration` in whole seconds, rounded up: the homeserver counts in seconds,
@@ -415,7 +463,8 @@ impl Inbox {
     ///
     /// # Errors
     /// - [`RequestError::Validation`] if `wait` exceeds
-    ///   [`MAX_INBOX_FETCH_WAIT`], or if `inbox` isn't an
+    ///   [`MAX_INBOX_FETCH_WAIT`] or what the client's read timeout allows
+    ///   (see [`InboxFetchOptions::wait`]), or if `inbox` isn't an
     ///   [inbox directory](Inbox#inbox-directories).
     /// - [`Error::Authentication`](crate::errors::Error::Authentication) if
     ///   the session isn't grant-backed. No request is sent then.
@@ -440,9 +489,10 @@ impl Inbox {
             .into());
         }
         let marker_path = marker_path(inbox)?;
-        let wait = options
-            .wait
-            .map(|wait| Duration::from_secs(whole_seconds_rounded_up(wait)));
+        let wait = Duration::from_secs(options.wait.map_or(0, whole_seconds_rounded_up));
+        let client = self.session.client();
+        #[cfg(not(target_arch = "wasm32"))]
+        check_read_timeout_allows(wait, client.read_timeout)?;
 
         let mut url = self.endpoint(wire::PINGS_ROUTE)?;
         {
@@ -451,22 +501,16 @@ impl Inbox {
             if let Some(limit) = options.limit {
                 query.append_pair("limit", &limit.to_string());
             }
-            if let Some(wait) = wait {
+            if options.wait.is_some() {
                 query.append_pair("wait", &wait.as_secs().to_string());
             }
             if let Some(after) = &options.after {
                 query.append_pair("after", after);
             }
         }
-        let request = self
-            .session
-            .client()
-            .cross_request(Method::GET, url)
-            .await?;
-        // The client's request timeout can be shorter than the wait, and
-        // would then end every waiting fetch before the homeserver answers.
-        let request = match wait {
-            Some(wait) => request.timeout(wait + FETCH_WAIT_MARGIN),
+        let request = client.cross_request(Method::GET, url).await?;
+        let request = match fetch_request_timeout(wait, client.request_timeout) {
+            Some(timeout) => request.timeout(timeout),
             None => request,
         };
         let response = self.send_as_session(request).await?;
@@ -603,6 +647,52 @@ fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
 mod tests {
     use super::*;
     use crate::errors::Error;
+
+    #[test]
+    fn a_fetch_sets_a_request_timeout_only_to_outlast_its_wait() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let outlasting_a_wait_of_5 = 5 * SECOND + FETCH_WAIT_MARGIN;
+
+        for (wait, client_timeout, expected) in [
+            // The client's timeout would end the wait: the fetch brings its own.
+            (5 * SECOND, Some(SECOND), Some(outlasting_a_wait_of_5)),
+            // The client allows more, or has no timeout: the fetch keeps that.
+            (5 * SECOND, Some(60 * SECOND), None),
+            (5 * SECOND, Some(outlasting_a_wait_of_5), None),
+            (5 * SECOND, None, None),
+            // A fetch that doesn't wait is an ordinary request.
+            (Duration::ZERO, Some(SECOND), None),
+            (Duration::ZERO, None, None),
+        ] {
+            assert_eq!(
+                fetch_request_timeout(wait, client_timeout),
+                expected,
+                "wait {wait:?}, client timeout {client_timeout:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_fetch_that_would_run_into_the_clients_read_timeout_is_rejected() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let wait = 3 * SECOND;
+        let outlasting_the_wait = wait + FETCH_WAIT_MARGIN;
+
+        // The wait alone isn't enough: connecting and the response take time too.
+        let too_short = check_read_timeout_allows(wait, Some(wait));
+        assert!(
+            matches!(
+                too_short,
+                Err(Error::Request(RequestError::Validation { .. }))
+            ),
+            "{too_short:?}"
+        );
+        check_read_timeout_allows(wait, Some(outlasting_the_wait)).unwrap();
+        check_read_timeout_allows(wait, None).unwrap();
+        // A fetch that doesn't wait is an ordinary request.
+        check_read_timeout_allows(Duration::ZERO, Some(SECOND)).unwrap();
+    }
 
     #[test]
     fn a_received_ping_names_its_inbox_by_directory() {
