@@ -291,8 +291,10 @@ Recipients still fetch and acknowledge, senders still replace pending pings,
 and capacity returns by itself as pings expire or are acknowledged.
 
 The ping cap is checked against a count that the homeserver refreshes in the
-background, so it can be overshot slightly. Set it far above normal use, sized
-to the disk you provision.
+background, so it can be overshot slightly. Between two counts the homeserver
+only adds the pings it creates, so the cap can also reject new pings until the
+next count although pings were acknowledged or expired meanwhile. Set it far
+above normal use, sized to the disk you provision.
 
 - **The count never delays the homeserver.** Start-up doesn't wait for it.
   Until the first count finishes, the cap counts only the pings received since
@@ -301,7 +303,10 @@ to the disk you provision.
 - **The count refreshes every 10 seconds while it's fast.** It reads every
   pending ping, so it slows down as the table grows. A count is followed by a
   pause 20 times as long as it took, if that is more than 10 seconds: a count
-  of 3 seconds refreshes every minute.
+  of 3 seconds refreshes every minute. The time a count waits for a database
+  connection isn't part of that, so after an outage the next count comes 10
+  seconds later. A count that PostgreSQL cancels after 30 seconds, for example
+  while the table is locked, is followed by a pause of 10 minutes.
 
 Senders hold no other state on the homeserver. A send is authenticated by the
 proof it carries, so there are no sender sessions to cap, store, or clean up.
