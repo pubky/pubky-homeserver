@@ -87,11 +87,25 @@ impl TryFrom<PingAcknowledgment> for pubky::PingAcknowledgment {
     }
 }
 
-/// The public key that `value` names, as z-base-32 with or without the
-/// `pubky` prefix: what `PublicKey.z32()` and `PublicKey.toString()` return.
+/// The public key that `value` spells out: its 52 z-base-32 characters, with
+/// or without the `pubky` prefix. These are what `PublicKey.z32()` and
+/// `PublicKey.toString()` return.
+///
+/// Nothing else names a key here, in particular no URL and no host name. The
+/// lenient parser reads the last label of `<key A>.<key B>`, so a ping could
+/// go to another recipient than the one the app showed its user.
 fn public_key(value: &str) -> JsResult<pubky::PublicKey> {
-    pubky::PublicKey::try_from(value)
-        .map_err(|error| PubkyError::new(PubkyErrorName::InvalidInput, error))
+    let z32 = if pubky::PublicKey::is_pubky_prefixed(value) {
+        value.strip_prefix("pubky").unwrap_or(value)
+    } else {
+        value
+    };
+    pubky::PublicKey::from_exact_z32(z32).ok_or_else(|| {
+        PubkyError::new(
+            PubkyErrorName::InvalidInput,
+            "a public key is 52 z-base-32 characters, optionally after `pubky`",
+        )
+    })
 }
 
 /// A list of received pings: what `Inbox.fetch` returns.
@@ -131,7 +145,7 @@ pub struct InboxFetchOptions {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OutgoingPing {
     /// The recipient's public key in z-base-32, with or without the `pubky`
-    /// prefix.
+    /// prefix, and nothing else: not a URL or a host name.
     pub recipient: String,
     /// The recipient's inbox: a directory where an app of theirs created an
     /// inbox, such as
@@ -326,4 +340,34 @@ fn outgoing_ping(ping: &Ts<OutgoingPing>) -> JsResult<pubky::OutgoingPing> {
             .ttl_seconds
             .map(|seconds| Duration::from_secs(u64::from(seconds))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_key_is_spelled_out_with_or_without_the_prefix_and_nothing_else() {
+        let key = pubky::Keypair::random().public_key();
+        let another_key = pubky::Keypair::random().public_key().z32();
+        let z32 = key.z32();
+
+        assert_eq!(public_key(&z32).unwrap(), key);
+        assert_eq!(public_key(&key.to_string()).unwrap(), key);
+        for other_form in [
+            // The lenient parser reads the other key out of these two.
+            format!("{z32}.{another_key}"),
+            format!("https://{z32}.{another_key}/x"),
+            format!("https://{z32}"),
+            format!("pubky://{z32}"),
+            z32.to_uppercase(),
+        ] {
+            let error = public_key(&other_form).unwrap_err();
+            assert!(
+                matches!(error.name, PubkyErrorName::InvalidInput),
+                "{other_form:?}"
+            );
+        }
+    }
 }

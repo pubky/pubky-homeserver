@@ -82,6 +82,25 @@ test("inbox: a deleted inbox loses its pings and rejects new ones", async t => {
   t.end();
 });
 
+test("inbox: a recipient is one key, not a URL or a host name", async t => {
+  const sdk = Pubky.testnet();
+  const sender = await signUp(sdk);
+  const shown = Keypair.random().publicKey.z32();
+  const other = Keypair.random().publicKey.z32();
+
+  // A lenient parser would read the last label and ping the other key.
+  for (const recipient of [`${shown}.${other}`, `https://${shown}.${other}/x`, shown.toUpperCase()]) {
+    try {
+      await sender.inbox.send({ recipient, inbox: CHAT });
+      t.fail(`sending to ${recipient} must fail`);
+    } catch (error) {
+      assertPubkyError(t, error);
+      t.equal(error.name, "InvalidInput", recipient);
+    }
+  }
+  t.end();
+});
+
 test("inbox: a waiting fetch outlasts a shorter request timeout of its client", async t => {
   const waitSeconds = 3;
   // Signed up with the default client, so that only the fetch has to fit

@@ -27,7 +27,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use pubky_common::{auth::custom_pop::CustomPop, inbox as wire};
+use pubky_common::{auth::custom_pop::CustomPop, crypto::PublicKey, inbox as wire};
 use serde::Deserialize;
 use serde_json::Value;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -41,8 +41,8 @@ use super::{
     limits::{ACK_BATCH_MAX_ENTRIES, ACK_BODY_MAX_BYTES, FETCH_LIMIT_MAX, SEND_BODY_MAX_BYTES},
     send_rate::AdmittedSend,
     types::{
-        from_json_object, parse_public_key, parse_revision, Acknowledgment, FetchQuery, InboxPath,
-        PendingPing, PingCursor,
+        from_json_object, parse_revision, Acknowledgment, FetchQuery, InboxPath, PendingPing,
+        PingCursor,
     },
     Inbox,
 };
@@ -382,7 +382,7 @@ fn parse_acknowledgment(entry: &Value) -> Result<Acknowledgment, ApiError> {
     let entry: wire::Acknowledgment =
         from_json_object(entry).ok_or_else(ApiError::invalid_request)?;
     Ok(Acknowledgment {
-        sender: parse_public_key(&entry.sender).ok_or_else(ApiError::invalid_request)?,
+        sender: PublicKey::from_exact_z32(&entry.sender).ok_or_else(ApiError::invalid_request)?,
         inbox: InboxPath::parse(&entry.path).map_err(|_| ApiError::invalid_path())?,
         revision: parse_revision(&entry.revision).ok_or_else(ApiError::invalid_request)?,
     })

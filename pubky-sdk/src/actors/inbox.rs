@@ -195,7 +195,7 @@ impl ReceivedPing {
             }
             .into());
         };
-        let Ok(sender) = PublicKey::try_from_z32(&ping.sender) else {
+        let Some(sender) = PublicKey::from_exact_z32(&ping.sender) else {
             return Err(RequestError::DecodeJson {
                 message: format!(
                     "the homeserver sent a ping whose sender isn't a public key: {:?}",

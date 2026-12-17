@@ -419,7 +419,7 @@ In Rust, use `session.inbox().send(&OutgoingPing { .. })`.
   bytes of binary data. Without one, the inbox alone says what's new.
 - `recipient` is the recipient's public key in z-base-32. The JavaScript SDK
   takes it with or without the `pubky` prefix; the HTTP API takes it only
-  without.
+  without. Neither takes a URL or a host name that contains the key.
 
 The homeserver responds the same way whether it created a new ping or replaced
 a pending one.

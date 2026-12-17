@@ -53,17 +53,6 @@ impl InboxPath {
     }
 }
 
-/// Parses a public key as the wire format writes it: its 52 z-base-32
-/// characters and nothing else.
-///
-/// [`PublicKey::try_from_z32`] also reads a key out of a URL or a host name.
-/// Accepting those would let clients depend on forms the format doesn't
-/// define.
-pub(crate) fn parse_public_key(value: &str) -> Option<PublicKey> {
-    let key = PublicKey::try_from_z32(value).ok()?;
-    (key.z32() == value).then_some(key)
-}
-
 /// Deserializes one structure of a request from `value`, if it's a JSON
 /// object that matches `T`.
 ///
@@ -358,24 +347,6 @@ mod tests {
             "-210900000000000000:1",
         ] {
             assert!(PingCursor::parse(cursor).is_err(), "{cursor:?}");
-        }
-    }
-
-    #[test]
-    fn a_public_key_is_its_z_base_32_characters_and_nothing_else() {
-        let key = pubky_common::crypto::Keypair::random().public_key();
-        let z32 = key.z32();
-
-        assert_eq!(parse_public_key(&z32), Some(key));
-        for other_form in [
-            format!("pubky{z32}"),
-            format!("pubky://{z32}"),
-            format!("https://{z32}"),
-            format!("{z32}/pub/example.com/"),
-            format!("{z32}."),
-            z32.to_uppercase(),
-        ] {
-            assert_eq!(parse_public_key(&other_form), None, "{other_form:?}");
         }
     }
 

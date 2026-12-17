@@ -26,8 +26,8 @@ use super::{
     repository,
     send_rate::AdmittedSend,
     types::{
-        from_json_object, parse_public_key, AcceptedPing, Acknowledgment, FetchQuery, InboxPath,
-        PendingPing, PingPayload, PingSubmission, SendOutcome,
+        from_json_object, AcceptedPing, Acknowledgment, FetchQuery, InboxPath, PendingPing,
+        PingPayload, PingSubmission, SendOutcome,
     },
     Inbox,
 };
@@ -162,7 +162,8 @@ impl Inbox {
         let signed_ping: SignedPing =
             from_json_object(&signed_ping).ok_or(InvalidPing::Malformed)?;
         let inbox = InboxPath::parse(&signed_ping.path).map_err(|_| InvalidPing::Path)?;
-        let recipient = parse_public_key(&signed_ping.recipient).ok_or(InvalidPing::Recipient)?;
+        let recipient =
+            PublicKey::from_exact_z32(&signed_ping.recipient).ok_or(InvalidPing::Recipient)?;
         let payload = signed_ping.payload.map(PingPayload::new).transpose()?;
         let ttl_seconds = self
             .ttl_policy
