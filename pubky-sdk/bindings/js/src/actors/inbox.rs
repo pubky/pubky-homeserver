@@ -22,7 +22,7 @@ const _: () = assert!(
 );
 
 /// A pending ping, as its recipient receives it.
-#[derive(Serialize, Deserialize, Tsify)]
+#[derive(Serialize, Tsify)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceivedPing {
     /// The sender's public key in z-base-32: the identity whose grant signed
@@ -31,7 +31,7 @@ pub struct ReceivedPing {
     /// The inbox the ping arrived in: the directory an app opened, such as
     /// `/pub/example.com/`.
     pub inbox: String,
-    /// The version of the ping in its inbox. Acknowledge with it.
+    /// The version of the ping in its inbox. An acknowledgment names it.
     pub revision: String,
     /// When the homeserver accepted the ping, as RFC 3339.
     pub received_at: String,
@@ -59,18 +59,30 @@ impl From<pubky::ReceivedPing> for ReceivedPing {
     }
 }
 
-impl TryFrom<ReceivedPing> for pubky::ReceivedPing {
+/// One version of one pending ping: what `Inbox.acknowledge` needs of a
+/// received ping. A received ping is one, so pass the pings of a fetch as
+/// they are. An app that handles pings later can store these three fields
+/// alone.
+#[derive(Deserialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct PingAcknowledgment {
+    /// The ping's `sender`.
+    pub sender: String,
+    /// The ping's `inbox`.
+    pub inbox: String,
+    /// The ping's `revision`. A ping its sender replaced since has another
+    /// one and stays pending.
+    pub revision: String,
+}
+
+impl TryFrom<PingAcknowledgment> for pubky::PingAcknowledgment {
     type Error = PubkyError;
 
-    fn try_from(ping: ReceivedPing) -> JsResult<Self> {
+    fn try_from(ping: PingAcknowledgment) -> JsResult<Self> {
         Ok(Self {
             sender: public_key(&ping.sender)?,
             inbox: ping.inbox,
             revision: ping.revision,
-            received_at: ping.received_at,
-            expires_at: ping.expires_at,
-            payload: ping.payload,
-            cursor: ping.cursor,
         })
     }
 }
@@ -82,11 +94,15 @@ fn public_key(value: &str) -> JsResult<pubky::PublicKey> {
         .map_err(|error| PubkyError::new(PubkyErrorName::InvalidInput, error))
 }
 
-/// A list of received pings: what `Inbox.fetch` returns and
-/// `Inbox.acknowledge` takes.
-#[derive(Serialize, Deserialize, Tsify)]
+/// A list of received pings: what `Inbox.fetch` returns.
+#[derive(Serialize, Tsify)]
 #[serde(transparent)]
 pub struct ReceivedPings(pub Vec<ReceivedPing>);
+
+/// A list of pings to acknowledge: what `Inbox.acknowledge` takes.
+#[derive(Deserialize, Tsify)]
+#[serde(transparent)]
+pub struct PingAcknowledgments(pub Vec<PingAcknowledgment>);
 
 /// Options of `Inbox.fetch`.
 #[derive(Default, Deserialize, Tsify)]
@@ -95,7 +111,8 @@ pub struct InboxFetchOptions {
     /// Maximum number of pings, 1 to 100. Defaults to 100.
     #[tsify(optional)]
     pub limit: Option<u32>,
-    /// Seconds to wait for a ping if none is pending, 0 to 25. Defaults to 0.
+    /// Seconds to wait for a ping if none is pending, 0 to 25, which is
+    /// `Inbox.maxWaitSeconds()`. Defaults to 0.
     ///
     /// A waiting fetch times out 10 seconds after its wait, whatever the
     /// client's `requestTimeout` is.
@@ -256,17 +273,26 @@ impl Inbox {
     /// `.inbox` file; others are ignored. Acknowledge only pings you no
     /// longer need the homeserver to keep.
     ///
+    /// Pass the pings a fetch returned, or objects with their `sender`,
+    /// `inbox`, and `revision`.
+    ///
     /// The homeserver takes 100 pings a request, so more are sent in several
     /// requests, one after the other. If one fails, the pings of the
     /// requests before it stay acknowledged.
-    pub async fn acknowledge(&self, pings: Ts<ReceivedPings>) -> JsResult<()> {
-        let ReceivedPings(pings) = deserialize_ts(&pings)?;
+    pub async fn acknowledge(&self, pings: Ts<PingAcknowledgments>) -> JsResult<()> {
+        let PingAcknowledgments(pings) = deserialize_ts(&pings)?;
         let pings = pings
             .into_iter()
-            .map(pubky::ReceivedPing::try_from)
+            .map(pubky::PingAcknowledgment::try_from)
             .collect::<JsResult<Vec<_>>>()?;
-        self.0.acknowledge(&pings).await?;
+        self.0.acknowledge(pings).await?;
         Ok(())
+    }
+
+    /// The longest `waitSeconds` a fetch can ask for.
+    #[wasm_bindgen(js_name = "maxWaitSeconds")]
+    pub fn max_wait_seconds() -> u32 {
+        wire::MAX_WAIT_SECONDS
     }
 }
 

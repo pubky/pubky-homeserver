@@ -150,7 +150,9 @@ const pings = await session.inbox.fetch("/pub/example.com/chat/", { waitSeconds:
 ```
 
 With `waitSeconds`, the fetch returns as soon as a ping is pending in that
-inbox, or after that time with an empty list. The maximum is 25 seconds.
+inbox, or after that time with an empty list. The maximum is 25 seconds: in
+the SDKs, `Inbox.maxWaitSeconds()` in JavaScript and `MAX_INBOX_FETCH_WAIT` in
+Rust.
 
 The SDKs give a waiting fetch its own timeout of 10 seconds more than its
 wait, so a shorter request timeout of your client doesn't end it early. If you
@@ -191,7 +193,7 @@ Handle each ping, then acknowledge it:
 ```js
 async function receivePings(session, inbox, handle) {
   while (true) {
-    const pings = await session.inbox.fetch(inbox, { waitSeconds: 25 });
+    const pings = await session.inbox.fetch(inbox, { waitSeconds: Inbox.maxWaitSeconds() });
     for (const ping of pings) {
       await handle(ping);
     }
@@ -248,6 +250,10 @@ acknowledged ping is gone from the inbox.
 
 If handling is slow or can fail for a long time, you can also save each ping
 durably in your application, acknowledge it, and handle it from your copy.
+
+An acknowledgment needs only a ping's `sender`, `inbox`, and `revision`. To
+acknowledge a ping later, it's enough to keep those three: pass them as an
+object in JavaScript, and as a `PingAcknowledgment` in Rust.
 
 If the sender replaced a ping after you received it, your acknowledgment
 doesn't remove the newer version. You receive it on your next fetch.

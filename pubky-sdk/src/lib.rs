@@ -44,7 +44,8 @@ pub use actors::SessionInfo;
 pub use actors::deep_links;
 #[doc(inline)]
 pub use actors::inbox::{
-    AcceptedPing, Inbox, InboxFetchOptions, MAX_INBOX_FETCH_WAIT, OutgoingPing, ReceivedPing,
+    AcceptedPing, Inbox, InboxFetchOptions, MAX_INBOX_FETCH_WAIT, OutgoingPing, PingAcknowledgment,
+    ReceivedPing,
 };
 #[doc(inline)]
 pub use actors::{AuthApproval, PubkySigner};

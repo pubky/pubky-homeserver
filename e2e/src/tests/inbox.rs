@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use pubky_testnet::pubky::errors::{AuthError, Error, RequestError};
 use pubky_testnet::pubky::{
-    ClientId, InboxFetchOptions, Keypair, OutgoingPing, Pubky, PubkySession, ReceivedPing,
-    StatusCode, MAX_INBOX_FETCH_WAIT,
+    ClientId, InboxFetchOptions, Keypair, OutgoingPing, PingAcknowledgment, Pubky, PubkySession,
+    ReceivedPing, StatusCode, MAX_INBOX_FETCH_WAIT,
 };
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
@@ -135,6 +135,46 @@ async fn a_user_pings_their_own_inbox() {
 
 #[tokio::test]
 #[pubky_testnet::test]
+async fn a_ping_is_acknowledged_by_its_sender_inbox_and_revision_alone() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let sender = sign_up(&testnet, &homeserver).await;
+    let recipient = sign_up(&testnet, &homeserver).await;
+    sender
+        .inbox()
+        .send(&chat_ping(&recipient, "x"))
+        .await
+        .unwrap();
+    let inbox = recipient.inbox();
+    let pings = inbox
+        .fetch(CHAT_INBOX, InboxFetchOptions::default())
+        .await
+        .unwrap();
+    let kept = PingAcknowledgment {
+        sender: sender.public_key(),
+        inbox: CHAT_INBOX.into(),
+        revision: pings[0].revision.clone(),
+    };
+
+    // Spawned, so that the test also fails to compile if the future of
+    // `acknowledge` stops being `Send`.
+    tokio::spawn({
+        let inbox = inbox.clone();
+        async move { inbox.acknowledge([kept]).await }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let remaining = inbox
+        .fetch(CHAT_INBOX, InboxFetchOptions::default())
+        .await
+        .unwrap();
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
 async fn closing_an_inbox_deletes_its_pings_and_rejects_new_ones() {
     let testnet = EphemeralTestnet::builder().build().await.unwrap();
     let homeserver = testnet.homeserver_app().public_key();
@@ -248,7 +288,10 @@ async fn a_session_without_a_grant_is_told_so_before_any_request() {
             .fetch(CHAT_INBOX, InboxFetchOptions::default())
             .await
             .unwrap_err(),
-        inbox.acknowledge(&[]).await.unwrap_err(),
+        inbox
+            .acknowledge(Vec::<PingAcknowledgment>::new())
+            .await
+            .unwrap_err(),
     ];
 
     for error in errors {

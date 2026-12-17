@@ -84,7 +84,7 @@ pub struct ReceivedPing {
     /// The inbox the ping arrived in: the directory an app opened, such as
     /// `/pub/example.com/`.
     pub inbox: String,
-    /// The version of the ping in its inbox. Acknowledge with it.
+    /// The version of the ping in its inbox. An acknowledgment names it.
     pub revision: String,
     /// When the homeserver accepted the ping, as RFC 3339.
     pub received_at: String,
@@ -96,6 +96,42 @@ pub struct ReceivedPing {
     /// as [`InboxFetchOptions::after`] to fetch the pings after this one. Opaque:
     /// don't parse or compare it.
     pub cursor: String,
+}
+
+/// One version of one pending ping: what [`Inbox::acknowledge`] needs of a
+/// [`ReceivedPing`].
+///
+/// An app that handles pings later can store these three fields alone. It
+/// serializes for that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PingAcknowledgment {
+    /// The [`ReceivedPing::sender`].
+    pub sender: PublicKey,
+    /// The [`ReceivedPing::inbox`].
+    pub inbox: String,
+    /// The [`ReceivedPing::revision`]. A ping its sender replaced since has
+    /// another one and stays pending.
+    pub revision: String,
+}
+
+impl From<&ReceivedPing> for PingAcknowledgment {
+    fn from(ping: &ReceivedPing) -> Self {
+        Self {
+            sender: ping.sender.clone(),
+            inbox: ping.inbox.clone(),
+            revision: ping.revision.clone(),
+        }
+    }
+}
+
+impl From<ReceivedPing> for PingAcknowledgment {
+    fn from(ping: ReceivedPing) -> Self {
+        Self {
+            sender: ping.sender,
+            inbox: ping.inbox,
+            revision: ping.revision,
+        }
+    }
 }
 
 /// A ping to send.
@@ -433,6 +469,9 @@ impl Inbox {
     /// entries are ignored. Acknowledge only pings you no longer need the
     /// homeserver to keep.
     ///
+    /// Pass the pings a fetch returned, as `acknowledge(&pings)`, or the
+    /// [`PingAcknowledgment`]s you kept of them.
+    ///
     /// The homeserver takes 100 pings a request, so more are sent in several
     /// requests, one after the other. Without pings, no request is sent.
     ///
@@ -449,15 +488,19 @@ impl Inbox {
     ///
     /// If a request fails, the pings of the requests before it stay
     /// acknowledged. Acknowledging all of them again is safe.
-    pub async fn acknowledge(&self, pings: &[ReceivedPing]) -> Result<()> {
+    pub async fn acknowledge<P>(&self, pings: impl IntoIterator<Item = P>) -> Result<()>
+    where
+        P: Into<PingAcknowledgment>,
+    {
         self.grant_session()?;
         let entries = pings
-            .iter()
+            .into_iter()
             .map(|ping| {
+                let ping: PingAcknowledgment = ping.into();
                 Ok(wire::Acknowledgment {
                     sender: ping.sender.z32(),
                     path: marker_path(&ping.inbox)?,
-                    revision: ping.revision.clone(),
+                    revision: ping.revision,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

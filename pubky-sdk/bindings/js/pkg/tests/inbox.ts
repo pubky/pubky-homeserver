@@ -1,6 +1,7 @@
 import test from "tape";
 import {
   Client,
+  Inbox,
   Keypair,
   PublicKey,
   Pubky,
@@ -49,7 +50,12 @@ test("inbox: a sender pings a recipient who fetches and acknowledges it", async 
   const afterFirst = await recipient.inbox.fetch(CHAT, { after: chat[0].cursor });
   t.deepEqual(afterFirst, [], "a cursor reads past unacknowledged pings");
 
-  await recipient.inbox.acknowledge([...chat, ...news]);
+  // A received ping is acknowledged as it is, or by three of its fields.
+  const { sender: newsSender, inbox: newsInbox, revision } = news[0];
+  await recipient.inbox.acknowledge([
+    ...chat,
+    { sender: newsSender, inbox: newsInbox, revision },
+  ]);
   t.deepEqual(await recipient.inbox.fetch(CHAT), [], "acknowledged pings are gone");
   t.deepEqual(await recipient.inbox.fetch(NEWS), [], "in both inboxes");
   t.end();
@@ -86,6 +92,11 @@ test("inbox: a waiting fetch outlasts a shorter request timeout of its client", 
   const pings = await recipient.inbox.fetch(CHAT, { waitSeconds: 2 });
 
   t.deepEqual(pings, [], "the fetch waited its 2 s and found nothing");
+  t.end();
+});
+
+test("inbox: the SDK names the longest wait of a fetch", t => {
+  t.equal(Inbox.maxWaitSeconds(), 25);
   t.end();
 });
 
