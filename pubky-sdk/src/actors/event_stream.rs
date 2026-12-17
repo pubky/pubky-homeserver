@@ -85,6 +85,7 @@
 //! ```
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 use std::{io::Cursor, num::NonZeroUsize, pin::Pin};
 
 use crate::PublicKey;
@@ -93,6 +94,7 @@ use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use pubky_common::{StoragePath, constants::storage::PRIVATE_ROOT, crypto::Hash};
 use reqwest::Method;
 use sse_core::{MessageEvent, SseDecoder, SseEvent, SseStream, SseStreamError};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
 pub use pubky_common::events::{EventCursor, EventType};
@@ -106,6 +108,7 @@ use crate::{
 
 /// A single event from the event stream.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Event {
     /// Type of event (PUT with content hash, or DELETE).
     pub event_type: EventType,
@@ -113,6 +116,47 @@ pub struct Event {
     pub resource: PubkyResource,
     /// Cursor for pagination (event ID).
     pub cursor: EventCursor,
+    /// When the homeserver recorded this event.
+    ///
+    /// This is not when the content was authored: rewriting a resource, or moving
+    /// it to another homeserver, produces a new event with a new time. `None` when
+    /// the homeserver predates this field or sends a value this SDK cannot read.
+    ///
+    /// Order events by [`Self::cursor`], not by this time. Times follow cursor
+    /// order closely but not strictly, so allow a small margin when using one
+    /// to decide where to stop reading.
+    pub event_time: Option<SystemTime>,
+}
+
+impl Event {
+    /// Create an event with no [`Self::event_time`].
+    ///
+    /// Events normally come from an [`EventStreamBuilder`] subscription. This is
+    /// for code that needs one without a homeserver, such as tests. `Event` is
+    /// `#[non_exhaustive]`, so it cannot be built with a struct literal outside
+    /// this crate; set the public fields on the returned value as needed.
+    ///
+    /// ```
+    /// use std::time::SystemTime;
+    /// use pubky::{Event, EventCursor, EventType, PubkyResource};
+    ///
+    /// let resource: PubkyResource =
+    ///     "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt".parse()?;
+    /// let mut event = Event::new(EventType::Delete, resource, EventCursor::new(42));
+    /// assert_eq!(event.event_time, None);
+    ///
+    /// event.event_time = Some(SystemTime::now());
+    /// # Ok::<(), pubky::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn new(event_type: EventType, resource: PubkyResource, cursor: EventCursor) -> Self {
+        Self {
+            event_type,
+            resource,
+            cursor,
+            event_time: None,
+        }
+    }
 }
 
 /// Builder for creating an event stream subscription.
@@ -122,6 +166,9 @@ pub struct Event {
 pub struct EventStreamBuilder {
     client: PubkyHttpClient,
     users: Vec<(PublicKey, Option<EventCursor>)>,
+    /// Stream every user instead of `users`, resuming after `cursor`.
+    all_users: bool,
+    cursor: Option<EventCursor>,
     homeserver: Option<PublicKey>,
     limit: Option<u16>,
     max_event_bytes: usize,
@@ -185,6 +232,8 @@ impl EventStreamBuilder {
         Self {
             client,
             users: vec![(user.clone(), cursor)],
+            all_users: false,
+            cursor: None,
             homeserver: None,
             limit: None,
             max_event_bytes: usize::MAX,
@@ -232,6 +281,8 @@ impl EventStreamBuilder {
         Self {
             client,
             users: Vec::new(),
+            all_users: false,
+            cursor: None,
             homeserver: Some(homeserver.clone()),
             limit: None,
             max_event_bytes: usize::MAX,
@@ -292,10 +343,41 @@ impl EventStreamBuilder {
         Ok(self)
     }
 
+    /// Stream every user's events on the homeserver instead of a user list,
+    /// resuming after `cursor` (`None` = from the beginning).
+    ///
+    /// Only public (`/pub/...`) events are served, and a batch request without
+    /// [`Self::limit`] closes after 100 events. Needs the homeserver given via
+    /// [`Self::for_homeserver`] and cannot be combined with [`Self::add_users`].
+    ///
+    /// # Example
+    /// ```no_run
+    /// use pubky::{Pubky, PublicKey, EventCursor};
+    ///
+    /// # async fn example() -> pubky::Result<()> {
+    /// let pubky = Pubky::new()?;
+    /// let homeserver = PublicKey::try_from("h9m4r...").unwrap();
+    ///
+    /// let stream = pubky.event_stream_for(&homeserver)
+    ///     .all_users(Some(EventCursor::new(100)))
+    ///     .live()
+    ///     .subscribe()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub const fn all_users(mut self, cursor: Option<EventCursor>) -> Self {
+        self.all_users = true;
+        self.cursor = cursor;
+        self
+    }
+
     /// Set maximum number of events to receive before closing the connection.
     ///
     /// If omitted:
-    /// - With `live=false`: sends all historical events, then closes
+    /// - With `live=false`: sends all historical events, then closes (100 for
+    ///   an [`Self::all_users`] stream)
     /// - With `live=true`: sends all historical events, then enters live mode (infinite stream)
     #[must_use]
     pub const fn limit(mut self, limit: u16) -> Self {
@@ -377,7 +459,8 @@ impl EventStreamBuilder {
     ///
     /// Private (`/priv/...`) paths require a session attached via
     /// [`Self::session`]; without one the homeserver rejects the subscription
-    /// with `401 Unauthorized`.
+    /// with `401 Unauthorized`. The homeserver also rejects more than 5
+    /// distinct paths with `400 Bad Request`.
     #[must_use]
     pub fn path<S: Into<String>>(mut self, path: S) -> Self {
         self.paths.push(path.into());
@@ -397,6 +480,7 @@ impl EventStreamBuilder {
     ///
     /// Constructs a URL like:
     /// `https://{homeserver}/events-stream?user=pk1&user=pk2:cursor&limit=100&live=true&path=/pub/`
+    /// or, for every user, `https://{homeserver}/events-stream?cursor=42&live=true`
     fn build_request_url(&self, homeserver: &PublicKey) -> Result<Url> {
         let mut url = Url::parse(&format!("https://{}/events-stream", homeserver.z32()))?;
 
@@ -408,6 +492,9 @@ impl EventStreamBuilder {
                 } else {
                     query.append_pair("user", &user.z32());
                 }
+            }
+            if let Some(cursor) = self.cursor {
+                query.append_pair("cursor", &cursor.to_string());
             }
             if let Some(limit) = self.limit {
                 query.append_pair("limit", &limit.to_string());
@@ -462,7 +549,14 @@ impl EventStreamBuilder {
             }));
         }
 
-        if self.users.is_empty() {
+        if self.all_users && !self.users.is_empty() {
+            return Err(Error::from(RequestError::Validation {
+                message: "Cannot combine all_users with specific users: use a builder \
+                          from event_stream_for(homeserver) and add no users"
+                    .into(),
+            }));
+        }
+        if !self.all_users && self.users.is_empty() {
             return Err(Error::from(RequestError::Validation {
                 message: "At least one user must be specified".into(),
             }));
@@ -476,18 +570,32 @@ impl EventStreamBuilder {
         // Resolve the target homeserver from the subscription (explicit if given,
         // else the first user's). A session only decides WHETHER a credential is
         // attached, never WHERE the request goes.
-        let homeserver = if let Some(hs) = &self.homeserver {
-            hs.clone()
-        } else {
-            Pkdns::with_client(self.client.clone())
-                .require_homeserver_of(&self.users[0].0)
-                .await?
+        let homeserver = match (&self.homeserver, self.users.first()) {
+            (Some(hs), _) => hs.clone(),
+            (None, Some((user, _))) => {
+                Pkdns::with_client(self.client.clone())
+                    .require_homeserver_of(user)
+                    .await?
+            }
+            // Not reachable today: `for_user` always has a user,
+            // `for_homeserver` a homeserver, and the checks above reject the
+            // rest. An error, so a future builder method cannot turn this into
+            // a panic in the caller.
+            (None, None) => {
+                return Err(Error::from(RequestError::Validation {
+                    message: "No homeserver or user to resolve the stream from".into(),
+                }));
+            }
         };
 
         cross_log!(
             info,
-            "Subscribing to event stream for {} user(s) on homeserver {}",
-            self.users.len(),
+            "Subscribing to event stream for {} on homeserver {}",
+            if self.all_users {
+                "every user".to_string()
+            } else {
+                format!("{} user(s)", self.users.len())
+            },
             homeserver
         );
 
@@ -647,12 +755,14 @@ mod bounded_tests;
 /// data: pubky://user_pubkey/pub/example.txt
 /// data: cursor: 42
 /// data: content_hash: <base64 of raw 32-byte blake3 digest> (required for PUT events)
+/// data: event_time: <RFC 3339 timestamp> (absent from older homeservers)
 /// ```
 fn parse_sse_event(sse: &MessageEvent) -> Result<Event> {
     // Parse SSE data by prefix
     let mut path: Option<String> = None;
     let mut cursor: Option<EventCursor> = None;
     let mut content_hash_base64: Option<String> = None;
+    let mut event_time: Option<SystemTime> = None;
 
     for (i, line) in sse.data.lines().enumerate() {
         if let Some(cursor_str) = line.strip_prefix("cursor: ") {
@@ -663,6 +773,8 @@ fn parse_sse_event(sse: &MessageEvent) -> Result<Event> {
             })?);
         } else if let Some(hash) = line.strip_prefix("content_hash: ") {
             content_hash_base64 = Some(hash.to_string());
+        } else if let Some(rfc3339) = line.strip_prefix("event_time: ") {
+            event_time = parse_event_time(rfc3339);
         } else if i == 0 {
             // First line without a known prefix is the path
             path = Some(line.to_string());
@@ -705,7 +817,19 @@ fn parse_sse_event(sse: &MessageEvent) -> Result<Event> {
         event_type,
         resource,
         cursor,
+        event_time,
     })
+}
+
+/// Parse an `event_time` value, an RFC 3339 timestamp.
+///
+/// The time is advisory, so a value this SDK cannot read is `None` rather than an
+/// error: an error would make the stream skip an otherwise valid event.
+fn parse_event_time(rfc3339: &str) -> Option<SystemTime> {
+    let event_time = OffsetDateTime::parse(rfc3339, &Rfc3339).ok()?;
+    // `SystemTime::from(OffsetDateTime)` panics on WASM for a time before the epoch.
+    let since_epoch = Duration::try_from(event_time - OffsetDateTime::UNIX_EPOCH).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(since_epoch)
 }
 
 /// Decode a base64-encoded content hash into a Hash.
@@ -800,6 +924,58 @@ mod tests {
         assert_eq!(event.resource.path.as_str(), "/pub/deleted.txt");
         assert_eq!(event.cursor.id(), 100);
         assert_eq!(event.event_type.content_hash(), None);
+    }
+
+    /// Parse a DEL event at cursor 1 with the given `event_time` value, or with
+    /// no `event_time` line.
+    fn parse_delete_event(event_time: Option<&str>) -> Event {
+        let event_time_line = event_time
+            .map(|value| format!("\nevent_time: {value}"))
+            .unwrap_or_default();
+        let data = format!(
+            "pubky://o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo/pub/file.txt\ncursor: 1{event_time_line}"
+        );
+        parse_sse_event(&make_sse("DEL", &data)).unwrap()
+    }
+
+    #[test]
+    fn parse_event_time_as_rfc3339() {
+        let cases = [
+            ("2026-10-22T10:11:12.123456+00:00", 1_792_663_872_123_456),
+            ("2026-10-22T10:11:12.123456Z", 1_792_663_872_123_456),
+            ("2026-10-22T10:11:12Z", 1_792_663_872_000_000),
+        ];
+        for (value, unix_micros) in cases {
+            let event = parse_delete_event(Some(value));
+
+            assert_eq!(
+                event.event_time,
+                Some(SystemTime::UNIX_EPOCH + Duration::from_micros(unix_micros)),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_time_is_none_when_homeserver_omits_it() {
+        assert_eq!(parse_delete_event(None).event_time, None);
+    }
+
+    #[test]
+    fn unreadable_event_time_keeps_the_event() {
+        for value in [
+            "yesterday",
+            "1792663872123",
+            "2026-10-22T10:11:12",
+            "2026-13-01T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "0000-01-01T00:00:00Z",
+        ] {
+            let event = parse_delete_event(Some(value));
+
+            assert_eq!(event.cursor.id(), 1, "{value}");
+            assert_eq!(event.event_time, None, "{value}");
+        }
     }
 
     #[test]
@@ -1338,6 +1514,51 @@ mod tests {
             path_params,
             vec!["/pub/".to_string(), "/priv/app/".to_string()]
         );
+    }
+
+    #[test]
+    fn build_request_url_all_users_emits_global_cursor() {
+        let client = crate::PubkyHttpClient::testnet().unwrap();
+        let keys = test_pubkeys(1);
+        let homeserver = &keys[0];
+
+        let url = EventStreamBuilder::for_homeserver(client.clone(), homeserver)
+            .all_users(Some(EventCursor::new(42)))
+            .limit(10)
+            .build_request_url(homeserver)
+            .unwrap();
+        let query: Vec<_> = url.query_pairs().collect();
+        assert!(!query.iter().any(|(k, _)| k == "user"), "{query:?}");
+        assert!(query.iter().any(|(k, v)| k == "cursor" && v == "42"));
+        assert!(query.iter().any(|(k, v)| k == "limit" && v == "10"));
+
+        let url = EventStreamBuilder::for_homeserver(client, homeserver)
+            .all_users(None)
+            .build_request_url(homeserver)
+            .unwrap();
+        assert_eq!(url.query_pairs().count(), 0, "{url}");
+    }
+
+    #[tokio::test]
+    async fn subscribe_rejects_all_users_combined_with_specific_users() {
+        let client = crate::PubkyHttpClient::testnet().unwrap();
+        let keys = test_pubkeys(2);
+        let result = EventStreamBuilder::for_homeserver(client, &keys[0])
+            .add_users([(&keys[1], None)])
+            .unwrap()
+            .all_users(None)
+            .subscribe()
+            .await;
+        match result {
+            Ok(_) => panic!("Expected error, but subscribe succeeded"),
+            Err(e) => {
+                let err = e.to_string();
+                assert!(
+                    err.contains("Cannot combine all_users with specific users"),
+                    "Got: {err}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

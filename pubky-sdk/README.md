@@ -284,6 +284,18 @@ signer.pkdns().get_homeserver().await?;
 # Ok(()) }
 ```
 
+If you already have the user's signed Pkarr packet, use
+`homeserver_key_from_packet` to get the homeserver's public key. The SDK
+applies Pubky's delegation rules to the `_pubky` record, so you can pick up
+protocol changes by updating the SDK without maintaining your own parser.
+
+```rust no_run
+# use pubky::{InvalidHomeserverTarget, pkarr::SignedPacket};
+# fn example(packet: &SignedPacket) -> Result<(), InvalidHomeserverTarget> {
+let host = pubky::homeserver_key_from_packet(packet)?;
+# Ok(()) }
+```
+
 ## Inbox
 
 Send small pings to other users, and receive your own. An app opens an inbox in
@@ -414,8 +426,15 @@ let flow = PubkyGrantAuthFlow::builder(
 Approve an auth request
 
 ```rust ignore
-signer.approve_auth(authorization_url).await?;
+let approval = signer.approve_auth(authorization_url).await?;
 ```
+
+Both methods return the approved capabilities after relay delivery. Grant approvals also
+include `grant_id` and `client_id`. To confirm a direct grant exchange, look for its ID
+in `GrantManager::new(&root_session).list().await?`.
+
+`handle_deeplink()` returns `Some(approval)` for auth links and `None` after direct
+signup. Wrappers returning `Result<()>` can discard the result with `.await.map(|_| ())`.
 
 `approve_auth()` approves every requested capability. To approve fewer scopes
 or actions, use `approve_auth_with_capabilities()`:

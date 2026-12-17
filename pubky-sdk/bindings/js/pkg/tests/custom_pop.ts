@@ -1,13 +1,13 @@
 import test from "tape";
 import { Keypair, PublicKey, Pubky, verifyCustomGrantPop, type GrantSession, type CustomPop, type JsonValue } from "../index.js";
-import { Assert, IsExact, assertPubkyError, createSignupToken } from "./utils.js";
+import { Assert, IsExact, assertPubkyError } from "./utils.js";
 
 type _ProofResult = Assert<IsExact<ReturnType<GrantSession["createCustomPop"]>, Promise<CustomPop>>>;
 
 test("custom PoP: restored local session signs arbitrary JSON offline", async t => {
   const sdk = Pubky.testnet();
   const signer = sdk.signer(Keypair.random());
-  await signer.signup(PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"), await createSignupToken());
+  await signer.signup(PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"));
   const session = await signer.signin("custom-pop.test");
   const original = await session.grant!.createCustomPop(null);
   const restored = await sdk.restoreSession(await session.grant!.exportLocalSecret());

@@ -6,7 +6,7 @@ use crate::shared::HttpResult;
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::Response,
+    http::{header::CONTENT_SECURITY_POLICY, HeaderValue, Response},
     response::IntoResponse,
 };
 use base64::Engine;
@@ -23,8 +23,18 @@ pub async fn dav_handler(
             .expect("This response should always be valid"));
     }
 
-    let dav_response = state.inner_dav_handler.handle(req).await;
-    Ok(dav_response.into_response())
+    let mut dav_response = state.inner_dav_handler.handle(req).await.into_response();
+    // Users choose the files served here, and a browser renders an `.html` one
+    // as a page of this server's origin, where its scripts could read `/dav`
+    // with the operator's cached login. `sandbox` makes the browser treat each
+    // response as a page of no origin, with scripts off. `allow-downloads`
+    // keeps the links in the directory listing working for files the browser
+    // saves instead of showing.
+    dav_response.headers_mut().insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox allow-downloads"),
+    );
+    Ok(dav_response)
 }
 
 /// Validate if the authorization header is correct.

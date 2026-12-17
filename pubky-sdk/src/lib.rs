@@ -39,8 +39,6 @@ pub use actors::Pkdns;
 #[doc(inline)]
 pub use actors::PubkySession;
 #[doc(inline)]
-pub use actors::PubkySigner;
-#[doc(inline)]
 pub use actors::SessionInfo;
 #[doc(inline)]
 pub use actors::deep_links;
@@ -48,6 +46,8 @@ pub use actors::deep_links;
 pub use actors::inbox::{
     AcceptedPing, FetchOptions, Inbox, MAX_FETCH_WAIT, OutgoingPing, ReceivedPing,
 };
+#[doc(inline)]
+pub use actors::{AuthApproval, PubkySigner};
 #[doc(inline)]
 pub use actors::{
     ChildGrantApproval, DEFAULT_REDIRECT_FLOW_LIFETIME, DelegatedRedirectAuthFlowState,
@@ -112,6 +112,7 @@ pub use pubky_common::{
     },
     capabilities::{Capabilities, Capability},
     crypto::{Keypair, PublicKey},
+    homeserver::{InvalidHomeserverTarget, homeserver_key_from_packet},
     recovery_file,
 };
 pub use reqwest::{Method, StatusCode};

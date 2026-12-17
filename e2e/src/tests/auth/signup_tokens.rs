@@ -210,7 +210,7 @@ async fn signup_via_direct_deeplink() {
     let signer = pubky.signer(Keypair::random());
     let deeplink = format!("pubkyauth://direct_signup?hs={}", server.public_key().z32());
 
-    signer.handle_deeplink(&deeplink).await.unwrap();
+    assert_eq!(signer.handle_deeplink(&deeplink).await.unwrap(), None);
 
     let session = signer
         .signin(ClientId::new("direct.signup.test").unwrap())

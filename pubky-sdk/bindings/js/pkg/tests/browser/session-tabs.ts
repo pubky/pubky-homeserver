@@ -1,6 +1,5 @@
 // Each Electron window loads its own SDK instance against shared browser storage.
 import { Pubky, Keypair, PublicKey, Session, Signer, GrantManager, AuthFlowKind } from "../../index.js";
-import { createSignupToken } from "../utils.js";
 
 const sdk = Pubky.testnet();
 const store = sdk.browserSessionStore;
@@ -98,7 +97,7 @@ async function identity() { return current.grant!.grantId(); }
 const tabs = {
   async create(delegated = false) {
     signer = sdk.signer(Keypair.random());
-    await signer.signup(PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"), await createSignupToken());
+    await signer.signup(PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"));
     if (delegated) {
       const flow = await sdk.startGrantAuthFlow("/pub/tabs.test/:rw", AuthFlowKind.signin(), {
         clientId: "tabs.test", relay: "http://localhost:15412/inbox",

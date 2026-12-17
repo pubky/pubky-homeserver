@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use pkarr::{dns::rdata::RData, errors::BuildError, SignedPacket};
-use pubky_common::crypto::PublicKey;
+use pkarr::{errors::BuildError, SignedPacket};
+use pubky_common::{crypto::PublicKey, homeserver::homeserver_key_from_packet};
 use tokio::{
     task::JoinHandle,
     time::{interval, Instant},
@@ -131,15 +131,7 @@ impl UserKeysRepublisher {
 }
 
 fn packet_points_to_homeserver(packet: &SignedPacket, homeserver_public_key: &PublicKey) -> bool {
-    packet
-        .resource_records("_pubky")
-        .find_map(|record| match &record.rdata {
-            RData::SVCB(svcb) => Some(svcb.target.to_string()),
-            RData::HTTPS(https) => Some(https.0.target.to_string()),
-            _ => None,
-        })
-        .and_then(|target| PublicKey::try_from_z32(&target).ok())
-        .is_some_and(|target| target == *homeserver_public_key)
+    matches!(homeserver_key_from_packet(packet), Ok(Some(key)) if key == *homeserver_public_key)
 }
 
 #[cfg(test)]

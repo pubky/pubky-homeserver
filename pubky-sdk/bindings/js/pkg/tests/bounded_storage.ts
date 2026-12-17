@@ -1,6 +1,6 @@
 import test, { type Test } from "tape";
 import { Client, Keypair, Pubky, PublicKey, type Path } from "../index.js";
-import { assertPubkyError, createSignupToken, getStatusCode, mockStreamingResponse } from "./utils.js";
+import { assertPubkyError, getStatusCode, mockStreamingResponse } from "./utils.js";
 
 const PATH: Path = "/priv/bounded-reader/value";
 const ERROR_PREFIX = "Request failed: Server responded with an error: 500 Internal Server Error - ";
@@ -14,7 +14,7 @@ async function createSigner(maxErrorBodyBytes: number | undefined) {
   const homeserver = PublicKey.from(
     "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo",
   );
-  await signer.signup(homeserver, await createSignupToken());
+  await signer.signup(homeserver);
   return signer;
 }
 

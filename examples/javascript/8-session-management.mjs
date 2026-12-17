@@ -121,7 +121,7 @@ async function listSessions(session) {
 async function deleteSession(session, id) {
   await new GrantManager(session).revoke(id);
   await signout(session);
-  console.log(`Deleted session with grant id ${id}.`);
+  console.log(`Recorded revocation for grant ID ${id}.`);
 }
 
 function grantView(session) {

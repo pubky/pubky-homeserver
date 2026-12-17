@@ -1,6 +1,6 @@
 import test from "tape";
 import { Keypair, PublicKey, Pubky, type ReceivedPing } from "../index.js";
-import { assertPubkyError, createSignupToken, getStatusCode } from "./utils.js";
+import { assertPubkyError, getStatusCode } from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
 
@@ -10,7 +10,7 @@ const NEWS = "/pub/inbox.test/news/";
 /** Signs up a new user and opens their chat and news inboxes. */
 async function signUp(sdk: Pubky) {
   const signer = sdk.signer(Keypair.random());
-  await signer.signup(HOMESERVER, await createSignupToken());
+  await signer.signup(HOMESERVER);
   const session = await signer.signin("inbox.test");
   await session.inbox.open(CHAT);
   await session.inbox.open(NEWS);

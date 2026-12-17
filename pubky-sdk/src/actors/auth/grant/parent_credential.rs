@@ -12,7 +12,7 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use pubky_common::{
     auth::{
-        grant::{ChildGrantClaims, GrantClaims, caps_within},
+        grant::{ChildGrantClaims, GrantClaims, caps_within, check_delegated_caps},
         jws::{CHILD_GRANT_JWS_TYP, ClientId, GrantId, PopNonce, RECONNECT_JWS_TYP},
         pop::{PopProofClaims, ReconnectProofClaims},
     },
@@ -148,7 +148,8 @@ impl ParentGrantCredential {
     /// - [`AuthError::RedirectDeclined`] with
     ///   [`RedirectDenial::InsufficientPermissions`] if the request exceeds the parent.
     /// - [`AuthError::Validation`] if the parent has expired or `expires_at` is
-    ///   invalid, or if signing or encryption fails.
+    ///   invalid, either capability list is empty or exceeds 4,096 bytes, or
+    ///   signing or encryption fails.
     pub async fn issue_child(
         &self,
         request: &ChildGrantRequest,
@@ -159,10 +160,11 @@ impl ParentGrantCredential {
         if parent.exp <= now {
             return Err(AuthError::Validation("parent grant has expired".into()).into());
         }
-        if !caps_within(
-            &parent.caps.clone().into(),
-            request.capabilities().as_slice(),
-        ) {
+        let requested = request.capabilities();
+        for caps in [parent.caps.as_slice(), requested.as_slice()] {
+            check_delegated_caps(caps).map_err(|error| AuthError::Validation(error.to_string()))?;
+        }
+        if !caps_within(&parent.caps.clone().into(), requested.as_slice()) {
             return Err(
                 AuthError::RedirectDeclined(RedirectDenial::InsufficientPermissions).into(),
             );
@@ -181,7 +183,7 @@ impl ParentGrantCredential {
             grant: GrantClaims {
                 iss: parent.iss.clone(),
                 client_id: request.client_id().clone(),
-                caps: request.capabilities().to_vec(),
+                caps: requested.to_vec(),
                 cnf: request.client_pk().clone(),
                 jti: GrantId::generate(),
                 iat,
@@ -450,6 +452,24 @@ mod tests {
         let payload: serde_json::Value = decode_jws_payload(&signed).unwrap();
         assert_eq!(payload["encryption_keys"]["keys"], serde_json::json!([]));
         assert!(!signed.contains(holder.signed_approval()));
+    }
+
+    #[tokio::test]
+    async fn child_issuance_checks_both_capability_lists() {
+        let user = Keypair::random();
+        let oversized = ["/pub/chat/:r"; 400].join(",");
+        for (parent, child) in [
+            ("/pub/:r", ""),
+            ("/pub/:r", oversized.as_str()),
+            (oversized.as_str(), "/pub/chat/:r"),
+        ] {
+            let holder = holder(&user, parent);
+            let (request, _) = request(child);
+            assert!(matches!(
+                holder.issue_child(&request, None).await,
+                Err(crate::Error::Authentication(AuthError::Validation(_)))
+            ));
+        }
     }
 
     #[tokio::test]

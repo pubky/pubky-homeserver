@@ -1,6 +1,7 @@
 import test from "tape";
 import * as legacy from "pubky-legacy/index.js";
 import {
+  type AuthApproval,
   SigninGrantDeepLink,
   SignupGrantDeepLink,
   GrantAuthFlow,
@@ -14,7 +15,7 @@ import {
   Assert,
   IsExact,
   assertPubkyError,
-  createSignupToken,
+  UNCHECKED_SIGNUP_TOKEN,
   getStatusCode,
 } from "./utils.js";
 
@@ -28,15 +29,20 @@ const TESTNET_HTTP_RELAY = "http://localhost:15412/inbox";
 test("Signer approves legacy sign-in and sign-up links", async (t) => {
   const requester = legacy.Pubky.testnet();
   const signer = Pubky.testnet().signer(Keypair.random());
-  const token = await createSignupToken();
   const homeserver = legacy.PublicKey.from(HOMESERVER_PUBLICKEY.z32());
   const readOnlyFile = "/pub/other.app/read-only";
   const capabilities = `/pub/legacy.app/:rw,${readOnlyFile}:r`;
-  for (const kind of [legacy.AuthFlowKind.signup(homeserver, token), legacy.AuthFlowKind.signin()]) {
+  for (const kind of [legacy.AuthFlowKind.signup(homeserver, UNCHECKED_SIGNUP_TOKEN), legacy.AuthFlowKind.signin()]) {
     const intent = kind.intent;
     const flow = requester.startCookieAuthFlow(capabilities, kind, TESTNET_HTTP_RELAY);
-    if (intent === "signup") await signer.signup(HOMESERVER_PUBLICKEY, token);
-    await signer.approveAuthRequest(flow.authorizationUrl);
+    if (intent === "signup") await signer.signup(HOMESERVER_PUBLICKEY);
+    const approval = intent === "signup"
+      ? await signer.handleDeepLink(flow.authorizationUrl)
+      : await signer.approveAuthRequest(flow.authorizationUrl);
+    const _approval: Assert<IsExact<typeof approval, AuthApproval | undefined>> = true;
+    t.deepEqual(approval?.capabilities, capabilities.split(","), "cookie approval includes selected capabilities");
+    t.equal(approval?.grantId, undefined, "cookie approval has no grant ID");
+    t.equal(approval?.clientId, undefined, "cookie approval has no client ID");
     const session = await flow.awaitApproval();
     t.equal(session.info.publicKey.z32(), signer.publicKey.z32());
     t.deepEqual(session.info.capabilities, capabilities.split(","));
@@ -60,13 +66,12 @@ test("Auth: direct signup deeplink", async (t) => {
   const sdk = Pubky.testnet();
 
   const signer = sdk.signer(Keypair.random());
-  const signupToken = await createSignupToken();
   // A direct signup link carries only the homeserver (+ token).
   const deeplink = `pubkyauth://direct_signup?hs=${HOMESERVER_PUBLICKEY.z32()}&st=${encodeURIComponent(
-    signupToken,
+    UNCHECKED_SIGNUP_TOKEN,
   )}`;
 
-  await signer.handleDeepLink(deeplink);
+  t.equal(await signer.handleDeepLink(deeplink), undefined, "direct signup returns no relay approval");
 
   const session = await signer.signin("direct-signup-js.test");
   t.equal(
@@ -83,8 +88,7 @@ test("Grant auth: 3rd party signin", async (t) => {
 
   const signer = sdk.signer(Keypair.random());
   const pubky = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   const capabilities = "/pub/pubky.app/:rw,/pub/foo.bar/file:r";
   const clientId = "grant-js.test";
@@ -105,9 +109,13 @@ test("Grant auth: 3rd party signin", async (t) => {
   t.equal(deepLink.clientId, clientId, "grant deep link includes client id");
   t.ok(deepLink.clientPublicKey.z32(), "grant deep link includes client public key");
 
-  await signer.approveAuthRequest(flow.authorizationUrl);
+  const approval = await signer.approveAuthRequest(flow.authorizationUrl);
+  const _approval: Assert<IsExact<typeof approval, AuthApproval>> = true;
   const session = await flow.awaitApproval();
 
+  t.equal(approval.grantId, await session.grant!.grantId(), "exchanged the grant returned by the signer");
+  t.equal(approval.clientId, clientId, "approval identifies the requesting client");
+  t.deepEqual(approval.capabilities, capabilities.split(","), "approval includes all requested capabilities");
   t.equal(
     session.info.publicKey.z32(),
     pubky,
@@ -129,13 +137,12 @@ test("Grant auth: 3rd party signup", async (t) => {
 
   const signer = sdk.signer(Keypair.random());
   const pubky = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
 
   const capabilities = "/pub/pubky.app/:rw,/pub/foo.bar/file:r";
   const clientId = "grant-signup-js.test";
   const flow = await sdk.startGrantAuthFlow(
     capabilities,
-    AuthFlowKind.signup(HOMESERVER_PUBLICKEY, signupToken),
+    AuthFlowKind.signup(HOMESERVER_PUBLICKEY, UNCHECKED_SIGNUP_TOKEN),
     { clientId, relay: TESTNET_HTTP_RELAY },
   );
 
@@ -153,10 +160,10 @@ test("Grant auth: 3rd party signup", async (t) => {
     HOMESERVER_PUBLICKEY.z32(),
     "grant signup deep link includes homeserver",
   );
-  t.equal(deepLink.signupToken, signupToken, "grant signup deep link includes signup token");
+  t.equal(deepLink.signupToken, UNCHECKED_SIGNUP_TOKEN, "grant signup deep link includes signup token");
   t.ok(deepLink.clientPublicKey.z32(), "grant signup deep link includes client public key");
 
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
   await signer.approveAuthRequest(flow.authorizationUrl);
   const session = await flow.awaitApproval();
 
@@ -271,7 +278,7 @@ test("startGrantAuthFlow validates capabilities and options", async (t) => {
 test("Grant auth: selective approval narrows access and delivered keys", async (t) => {
   const sdk = Pubky.testnet();
   const signer = sdk.signer(Keypair.random());
-  await signer.signup(HOMESERVER_PUBLICKEY, await createSignupToken());
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   for (const approved of ["/pub/pubky.app/file:r", "/pub/pubky.app/selected/:re", ""]) {
     const flow = await sdk.startGrantAuthFlow(
@@ -291,9 +298,10 @@ test("Grant auth: selective approval narrows access and delivered keys", async (
         t.equal(error.name, expectedError, "invalid approval returns a structured error");
       }
     }
-    await signer.approveAuthWithCapabilities(flow.authorizationUrl, approved);
+    const approval = await signer.approveAuthWithCapabilities(flow.authorizationUrl, approved);
     const session = await flow.awaitApproval();
     t.deepEqual(session.info.capabilities, approved ? [approved] : [], "session has only approved capabilities");
+    t.deepEqual(approval.capabilities, session.info.capabilities, "signer reports exactly the capabilities delivered");
     const keys = session.grant!.encryptionKeys!;
     t.deepEqual(keys.scopes, approved.endsWith(":re") ? ["/pub/pubky.app/selected/"] : [], "only approved e scopes deliver keys");
     keys.free();
@@ -307,8 +315,7 @@ test("Grant auth: resume signin flow from saved state", async (t) => {
 
   const signer = sdk.signer(Keypair.random());
   const pubky = signer.publicKey.z32();
-  const signupToken = await createSignupToken();
-  await signer.signup(HOMESERVER_PUBLICKEY, signupToken);
+  await signer.signup(HOMESERVER_PUBLICKEY);
 
   const capabilities = "/pub/pubky.app/:rwe";
   const originalFlow = await sdk.startGrantAuthFlow(

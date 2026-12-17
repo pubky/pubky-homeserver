@@ -83,4 +83,11 @@ Restart the homeserver after changing `config.toml`. See
 [Run](INSTALL.md#run) in the install guide. For all configuration options, see
 [`config.sample.toml`](../pubky-homeserver/config.sample.toml).
 
+## CORS
+
+The homeserver sends the CORS headers that browser apps need, so the guides
+above add none in the reverse proxy. If your proxy adds CORS headers too,
+browsers receive them twice and reject the response. See
+[CORS](deploy/cors.md) to let only one of them send the headers.
+
 [caddy-proxy]: https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#the-http-transport

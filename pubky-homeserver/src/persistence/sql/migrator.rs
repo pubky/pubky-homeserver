@@ -13,7 +13,7 @@ use crate::persistence::sql::{
         M20260723SanitizeCapabilitiesMigration, M20260921CreateEntryLocksMigration,
         M20261002EntryPathCCollationMigration, M20261103AddGrantDelegationMigration,
         M20261201CreateGrantRevocationsMigration, M20261201CreateInboxMigration,
-        M20261202CreateChildGrantRevocationsMigration,
+        M20261202CreateChildGrantRevocationsMigration, M20261203EventsPathIndexMigration,
     },
     sql_db::SqlDb,
 };
@@ -53,7 +53,8 @@ impl<'a> Migrator<'a> {
             Box::new(M20261103AddGrantDelegationMigration),
             Box::new(M20261201CreateGrantRevocationsMigration),
             Box::new(M20261202CreateChildGrantRevocationsMigration),
-            // Listed after the grant revocation migrations, which reached main first.
+            Box::new(M20261203EventsPathIndexMigration),
+            // Listed after the migrations that reached main first.
             Box::new(M20261201CreateInboxMigration),
         ]
     }

@@ -21,7 +21,7 @@ use super::{
 };
 use crate::PubkyHttpClient;
 use crate::errors::{CredentialRefreshError, Error, RequestError, Result};
-use crate::util::read_json_body;
+use crate::util::{diagnostic_url, read_json_body};
 
 /// Maximum size, inclusive, of a `/auth/grant/session` response body: a
 /// session id, expiry and capabilities, the same shape as a cookie session
@@ -51,13 +51,12 @@ async fn decode_refreshed_grant_session(response: Response) -> Result<GrantSessi
 /// Used by [`PubkyGrantAuthFlow`](crate::PubkyGrantAuthFlow) once the signer (Ring)
 /// has delivered an encrypted grant via the relay channel.
 ///
-/// A child grant also sends its parent, and its session must describe exactly
-/// that child before the credential is returned.
+/// A child grant also sends its parent. The session must match the child.
 ///
 /// # Errors
 /// - Propagates HTTP transport / server errors from `POST /auth/grant/session`.
-/// - Returns [`crate::errors::Error::Authentication`] if the response bearer
-///   cannot be decoded, or a child's session doesn't match the child.
+/// - Returns [`crate::errors::Error::Authentication`] if the session does not
+///   match the grant or the homeserver.
 pub(crate) async fn credential_from_grant_exchange(
     client: &PubkyHttpClient,
     grant_jws: String,
@@ -75,39 +74,14 @@ pub(crate) async fn credential_from_grant_exchange(
         &homeserver_pubkey,
     )
     .await?;
-    if matches!(chain, GrantChain::Child { .. }) {
-        check_session_matches_grant(&response, &grant_claims, &homeserver_pubkey)?;
-    }
-    Ok(GrantCredential::from_response(
+    GrantCredential::from_response(
         response,
         grant_jws,
         grant_claims,
         client_signer,
         homeserver_pubkey,
         chain,
-    ))
-}
-
-/// Reject a session response that doesn't describe exactly this grant.
-pub(crate) fn check_session_matches_grant(
-    response: &GrantSessionResponse,
-    claims: &GrantClaims,
-    homeserver: &PublicKey,
-) -> Result<()> {
-    let session = &response.session;
-    if &session.homeserver != homeserver
-        || session.pubky != claims.iss
-        || session.grant_id != claims.jti
-        || session.client_id != claims.client_id
-        || session.capabilities != claims.caps
-        || session.grant_expires_at != claims.exp
-    {
-        return Err(crate::errors::AuthError::Validation(
-            "session does not match its grant".into(),
-        )
-        .into());
-    }
-    Ok(())
+    )
 }
 
 /// Create a user via `POST /auth/grant/signup` without minting a session.
@@ -136,7 +110,13 @@ pub(crate) async fn signup_account_from_grant(
         .await?
         .json(&body)
         .send()
-        .await?;
+        .await
+        .map_err(|mut error| {
+            if let Some(url) = error.url_mut() {
+                *url = diagnostic_url(url);
+            }
+            error
+        })?;
     client.check_http_status(resp).await?;
     Ok(())
 }

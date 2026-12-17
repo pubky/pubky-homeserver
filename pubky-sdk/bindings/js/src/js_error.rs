@@ -441,6 +441,8 @@ impl WasmDescribe for PubkyError {
 mod tests {
     use super::*;
     #[cfg(target_arch = "wasm32")]
+    use crate::{pubky::Pubky, wrappers::keys::Keypair};
+    #[cfg(target_arch = "wasm32")]
     use futures_util::StreamExt;
     use pubky::custom_pop::CustomPopError;
     use pubky::errors::{AuthError, RedirectDenial, RequestError};
@@ -615,6 +617,27 @@ mod tests {
         ));
         assert_eq!(oversized.name.as_str(), "CredentialRefreshError");
         assert_eq!(oversized.data, Some(json!({ "reason": "Oversized" })));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test(async)]
+    async fn signup_resolution_error_masks_the_invite_token() {
+        let signer = Pubky::testnet(None).unwrap().signer(&Keypair::random());
+        let homeserver = Keypair::random().public_key();
+        let token = "private-invite";
+
+        let error = signer
+            .signup(&homeserver, Some(token.into()))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.name.as_str(), "PkarrError");
+        assert!(
+            error
+                .message
+                .contains("/auth/grant/signup?signup_token=REDACTED")
+        );
+        assert!(!error.message.contains(token));
     }
 
     /// Replaces `fetch` with one whose response body never yields and fails

@@ -1,6 +1,6 @@
 import test from "tape";
 import { Keypair, Pubky, PublicKey, type EventStreamBuilder } from "../index.js";
-import { assertPubkyError, createSignupToken, mockStreamingResponse } from "./utils.js";
+import { assertPubkyError, mockStreamingResponse } from "./utils.js";
 
 const HOMESERVER = PublicKey.from("8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo");
 const USER = Keypair.random().publicKey;
@@ -73,7 +73,7 @@ test("event stream builders survive rejected options", async (t) => {
 test("event stream validation setters update the receiver and support chaining", async (t) => {
   const sdk = Pubky.testnet();
   const signer = sdk.signer(Keypair.random());
-  await signer.signup(HOMESERVER, await createSignupToken());
+  await signer.signup(HOMESERVER);
   const session = await signer.signin("event-builder.test");
   const user = session.info.publicKey;
 

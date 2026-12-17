@@ -33,6 +33,7 @@ ignore unknown identifiers.
 - [Websites](../docs/WEBSITES.md) — static sites served from `/pub/website/` by `Host`.
 - [Inbox](../docs/INBOX.md) — small pings to this homeserver's users; see also
   [its spam and abuse resistance](../docs/inbox-spam-resistance.md).
+- [CORS](../docs/deploy/cors.md) — CORS headers from the homeserver or a reverse proxy.
 
 ## Library Usage
 
@@ -129,5 +130,5 @@ machine until the browser evicts it. Clients that care can clear the browser
 cache themselves, or read private files with `cache: 'no-store'` and forgo
 the saving.
 
-Note: CORS preflight `OPTIONS` is
-handled upstream by the CORS layer and carries no private body.
+Note: CORS preflight `OPTIONS` is handled upstream by the CORS layer or the
+reverse proxy (see [CORS](../docs/deploy/cors.md)) and carries no private body.
