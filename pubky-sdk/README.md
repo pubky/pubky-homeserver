@@ -261,6 +261,47 @@ let response = client.request_async(Method::GET, url).await?.send().await?;
 
 The high-level Rust storage APIs and JavaScript `Client.fetch` do this automatically, so their storage requests remain compatible with older homeservers. Other HTTP clients can send the canonical `/storage/{owner}/...` URL only to homeservers that advertise `path-addressed-storage`.
 
+## Inbox
+
+Send small pings to other users, and receive your own. An app opens an inbox in
+a directory of its user's storage, and senders ping that directory.
+Sending and acknowledging need write capability on the inbox, fetching read
+capability. `Inbox::send` finds the recipient's homeserver and sends the ping
+there, signed with your grant. See [the inbox guide](../docs/INBOX.md).
+
+> [!WARNING]
+> The inbox is experimental. Expect breaking changes in any release.
+
+```rust no_run
+use pubky::{InboxFetchOptions, MAX_INBOX_FETCH_WAIT, OutgoingPing, PubkySession, PublicKey};
+# async fn run(session: PubkySession, recipient: PublicKey) -> pubky::Result<()> {
+// Open an inbox, so others can ping you there.
+session.inbox().open("/pub/my-app/chat/").await?;
+
+// Send to another user's inbox.
+session
+    .inbox()
+    .send(&OutgoingPing {
+        recipient,
+        inbox: "/pub/my-app/chat/".into(),
+        payload: Some("<your payload>".into()),
+        ttl: None,
+    })
+    .await?;
+
+// Receive from that inbox: wait for a ping as long as the homeserver allows,
+// handle the pings, then acknowledge them.
+let pings = session
+    .inbox()
+    .fetch(
+        "/pub/my-app/chat/",
+        InboxFetchOptions { wait: Some(MAX_INBOX_FETCH_WAIT), ..InboxFetchOptions::default() },
+    )
+    .await?;
+session.inbox().acknowledge(&pings).await?;
+# Ok(()) }
+```
+
 ## PKDNS (Pkarr)
 
 Resolve another user’s homeserver (`_pubky` record), or publish your own via the signer.
@@ -293,47 +334,6 @@ protocol changes by updating the SDK without maintaining your own parser.
 # use pubky::{InvalidHomeserverTarget, pkarr::SignedPacket};
 # fn example(packet: &SignedPacket) -> Result<(), InvalidHomeserverTarget> {
 let host = pubky::homeserver_key_from_packet(packet)?;
-# Ok(()) }
-```
-
-## Inbox
-
-Send small pings to other users, and receive your own. An app opens an inbox in
-a directory of its user's storage, and senders ping that directory.
-Sending and acknowledging need write capability on the inbox, fetching read
-capability. `Inbox::send` finds the recipient's homeserver and sends the ping
-there, signed with your grant. See [the inbox guide](../docs/INBOX.md).
-
-> [!WARNING]
-> The inbox is experimental. Expect breaking changes in any release.
-
-```rust no_run
-use std::time::Duration;
-use pubky::{InboxFetchOptions, OutgoingPing, PubkySession, PublicKey};
-# async fn run(session: PubkySession, recipient: PublicKey) -> pubky::Result<()> {
-// Open an inbox, so others can ping you there.
-session.inbox().open("/pub/my-app/chat/").await?;
-
-// Send to another user's inbox.
-session
-    .inbox()
-    .send(&OutgoingPing {
-        recipient,
-        inbox: "/pub/my-app/chat/".into(),
-        payload: Some("<your payload>".into()),
-        ttl: None,
-    })
-    .await?;
-
-// Receive from that inbox: wait up to 25 seconds, store, then acknowledge.
-let pings = session
-    .inbox()
-    .fetch(
-        "/pub/my-app/chat/",
-        InboxFetchOptions { wait: Some(Duration::from_secs(25)), ..InboxFetchOptions::default() },
-    )
-    .await?;
-session.inbox().acknowledge(&pings).await?;
 # Ok(()) }
 ```
 

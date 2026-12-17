@@ -24,17 +24,8 @@
 //! This module is a thin client of the HTTP API. Retries and an outgoing queue
 //! are up to your application; see `docs/INBOX.md`.
 //!
-//! Errors from the homeserver arrive as
-//! [`RequestError::Server`](crate::errors::RequestError::Server).
-//! [`RequestError::error_code`] returns the homeserver's code, for example
-//! `inbox_full`, which says what to do next, and
-//! [`RequestError::retry_after`] the `Retry-After` delay.
-//!
-//! A session that was signed out, or whose grant expired, fails differently:
-//! the SDK tries to refresh it first, so opening, closing, fetching, and
-//! acknowledging return
-//! [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh) with
-//! status 401.
+//! The module is private, so rustdoc doesn't render this text. What callers
+//! need is on [`Inbox`].
 
 use std::time::Duration;
 
@@ -61,7 +52,18 @@ const MAX_FETCH_RESPONSE_BYTES: usize = wire::FETCH_LIMIT_MAX as usize
 /// Generous room for a pending ping's sender, revision, times, cursor, and
 /// JSON syntax.
 const PING_OTHER_FIELDS_MAX_BYTES: usize = 512;
+/// Bound on the response to a send, which is an [`AcceptedPing`], and to an
+/// acknowledgment, which is empty.
 const MAX_SMALL_RESPONSE_BYTES: usize = 4 * 1024;
+
+// The docs in this module spell these limits out.
+const _: () = assert!(
+    wire::PAYLOAD_MAX_BYTES == 512
+        && wire::PATH_MAX_BYTES == 255
+        && wire::FETCH_LIMIT_MAX == 100
+        && wire::ACK_BATCH_MAX_ENTRIES == 100
+        && wire::MAX_PROOF_AGE_SECONDS == 120
+);
 
 /// Longest wait a fetch can ask for.
 pub const MAX_INBOX_FETCH_WAIT: Duration = Duration::from_secs(wire::MAX_WAIT_SECONDS as u64);
@@ -71,6 +73,9 @@ pub const MAX_INBOX_FETCH_WAIT: Duration = Duration::from_secs(wire::MAX_WAIT_SE
 const FETCH_WAIT_MARGIN: Duration = Duration::from_secs(10);
 
 /// A pending ping, as its recipient receives it.
+///
+/// It serializes, so an app can store a ping and handle or acknowledge it
+/// later.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceivedPing {
     /// The sender: the identity whose grant signed the ping, as the
@@ -203,21 +208,45 @@ fn whole_seconds_rounded_up(duration: Duration) -> u64 {
     duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
 }
 
-/// **Experimental:** expect breaking changes in any release.
+/// **Experimental:** expect breaking changes in any release. See
+/// [the inbox guide](https://github.com/pubky/pubky-homeserver/blob/main/docs/INBOX.md).
 ///
-/// Your inboxes through your grant session: receive the pings in the
-/// inboxes your capabilities cover, and send pings to other users.
+/// The inbox client of a session, from [`PubkySession::inbox`]. It opens and
+/// closes the user's inboxes, receives the pings in the inboxes that the
+/// session's capabilities cover, and sends pings to other users.
 ///
 /// Run one receive loop per inbox: fetch, handle the pings, then acknowledge
 /// them. Reading doesn't remove pings, and acknowledging removes them for
 /// every device.
+///
+/// # Inbox directories
+///
+/// A method names an inbox by its directory: an absolute path that ends in
+/// `/`, such as `/pub/example.com/chat/`, and is short enough that the path
+/// of its `.inbox` file has at most 255 bytes. For any other path, the method
+/// returns [`RequestError::Validation`] and sends no request.
+///
+/// # Errors
+///
+/// - **The homeserver rejects a request:** [`RequestError::Server`].
+///   [`RequestError::error_code`] returns the homeserver's code, for example
+///   `inbox_full`, which says what to do next, and
+///   [`RequestError::retry_after`] the `Retry-After` delay.
+/// - **The session was signed out, or its grant expired:** the SDK tries to
+///   refresh it first, so opening, closing, fetching, and acknowledging
+///   return
+///   [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh)
+///   with status 401.
+/// - **The session has no grant:** sending, fetching, and acknowledging
+///   return [`Error::Authentication`](crate::errors::Error::Authentication)
+///   and send no request.
 #[derive(Clone, Debug)]
 pub struct Inbox {
     session: PubkySession,
 }
 
 impl PubkySession {
-    /// This user's inbox on their homeserver.
+    /// The inbox client of this session.
     ///
     /// Sending, fetching, and acknowledging need a grant-backed session.
     #[must_use]
@@ -238,8 +267,8 @@ impl Inbox {
     /// directory with a random name and share it with them.
     ///
     /// # Errors
-    /// - [`RequestError::Validation`] unless `inbox` ends in `/` and the path
-    ///   of its `.inbox` file is at most 255 bytes.
+    /// - [`RequestError::Validation`] if `inbox` isn't an
+    ///   [inbox directory](Inbox#inbox-directories).
     /// - The storage errors of writing a file, for example `403` without write
     ///   capability on the directory.
     pub async fn open(&self, inbox: &str) -> Result<()> {
@@ -255,7 +284,8 @@ impl Inbox {
     /// rejects new ones.
     ///
     /// # Errors
-    /// - [`RequestError::Validation`] unless `inbox` ends in `/`.
+    /// - [`RequestError::Validation`] if `inbox` isn't an
+    ///   [inbox directory](Inbox#inbox-directories).
     /// - The storage errors of deleting a file, for example `404` if the
     ///   inbox isn't open.
     pub async fn close(&self, inbox: &str) -> Result<()> {
@@ -278,8 +308,9 @@ impl Inbox {
     /// must be roughly right.
     ///
     /// # Errors
-    /// - [`RequestError::Validation`] if `inbox` doesn't end in `/`, the TTL
-    ///   is zero, or the recipient has no published homeserver.
+    /// - [`RequestError::Validation`] if the ping's `inbox` isn't an
+    ///   [inbox directory](Inbox#inbox-directories), its TTL is zero, or the
+    ///   recipient has no published homeserver.
     /// - [`Error::Authentication`](crate::errors::Error::Authentication) if
     ///   the session can't sign the ping: it isn't grant-backed, or its grant
     ///   expired or is a child grant. No request is sent then. Sign the user
@@ -292,7 +323,7 @@ impl Inbox {
     /// - Pkarr and transport errors.
     pub async fn send(&self, ping: &OutgoingPing) -> Result<AcceptedPing> {
         // Check what needs no network before the lookup.
-        let signed_ping = signed_ping(ping)?;
+        let ping_to_sign = ping_to_sign(ping)?;
         let grant = self.grant_session()?;
 
         let client = self.session.client();
@@ -302,7 +333,7 @@ impl Inbox {
         let proof_data = PingProofData {
             r#type: PING_PROOF_TYPE.to_owned(),
             audience: homeserver.z32(),
-            ping: to_json(&signed_ping),
+            ping: to_json(&ping_to_sign),
         };
         let proof = grant
             .create_custom_pop(to_json(&proof_data))
@@ -332,8 +363,9 @@ impl Inbox {
     /// [`InboxFetchOptions::after`].
     ///
     /// # Errors
-    /// - [`RequestError::Validation`] if `wait` exceeds [`MAX_INBOX_FETCH_WAIT`], or
-    ///   `inbox` doesn't end in `/`.
+    /// - [`RequestError::Validation`] if `wait` exceeds
+    ///   [`MAX_INBOX_FETCH_WAIT`], or if `inbox` isn't an
+    ///   [inbox directory](Inbox#inbox-directories).
     /// - [`Error::Authentication`](crate::errors::Error::Authentication) if
     ///   the session isn't grant-backed. No request is sent then.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
@@ -405,8 +437,8 @@ impl Inbox {
     /// requests, one after the other. Without pings, no request is sent.
     ///
     /// # Errors
-    /// - [`RequestError::Validation`] if a ping's `inbox` isn't a directory
-    ///   path, and
+    /// - [`RequestError::Validation`] if a ping's `inbox` isn't an
+    ///   [inbox directory](Inbox#inbox-directories), and
     ///   [`Error::Authentication`](crate::errors::Error::Authentication) if
     ///   the session isn't grant-backed. No request is sent then.
     /// - [`RequestError::Server`] for the homeserver's rejections, for example
@@ -477,12 +509,12 @@ impl Inbox {
     }
 }
 
-/// `ping` as its proof signs it.
+/// `ping` as its proof is about to sign it.
 ///
 /// # Errors
-/// [`RequestError::Validation`] unless `ping.inbox` is a directory path, or
-/// if `ping.ttl` is zero.
-fn signed_ping(ping: &OutgoingPing) -> Result<SignedPing> {
+/// [`RequestError::Validation`] if `ping.inbox` isn't an
+/// [inbox directory](Inbox#inbox-directories), or `ping.ttl` is zero.
+fn ping_to_sign(ping: &OutgoingPing) -> Result<SignedPing> {
     if ping.ttl.is_some_and(|ttl| ttl.is_zero()) {
         return Err(RequestError::Validation {
             message: "a ping's TTL must be more than zero".into(),
@@ -509,6 +541,7 @@ fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::Error;
 
     #[test]
     fn a_received_ping_names_its_inbox_by_directory() {
@@ -527,7 +560,7 @@ mod tests {
             ttl: Some(Duration::from_secs(3600)),
         };
 
-        let signed = signed_ping(&ping).unwrap();
+        let signed = ping_to_sign(&ping).unwrap();
 
         assert_eq!(
             signed,
@@ -549,11 +582,15 @@ mod tests {
             ttl: Some(ttl),
         };
 
-        let signed = signed_ping(&ping_with_ttl(Duration::from_millis(1500))).unwrap();
+        let signed = ping_to_sign(&ping_with_ttl(Duration::from_millis(1500))).unwrap();
         assert_eq!(signed.ttl_seconds, Some(2));
-        let signed = signed_ping(&ping_with_ttl(Duration::from_millis(1))).unwrap();
+        let signed = ping_to_sign(&ping_with_ttl(Duration::from_millis(1))).unwrap();
         assert_eq!(signed.ttl_seconds, Some(1));
-        signed_ping(&ping_with_ttl(Duration::ZERO)).unwrap_err();
+        let error = ping_to_sign(&ping_with_ttl(Duration::ZERO)).unwrap_err();
+        assert!(
+            matches!(error, Error::Request(RequestError::Validation { .. })),
+            "{error}"
+        );
     }
 
     #[test]
@@ -563,12 +600,22 @@ mod tests {
         let too_long = format!("/pub/{}/", "k".repeat(244));
 
         assert_eq!(marker_path(&longest).unwrap().len(), wire::PATH_MAX_BYTES);
-        marker_path(&too_long).unwrap_err();
+        let error = marker_path(&too_long).unwrap_err();
+        assert!(
+            matches!(error, Error::Request(RequestError::Validation { .. })),
+            "{error}"
+        );
     }
 
     #[test]
     fn a_received_ping_outside_an_inbox_is_rejected() {
-        ReceivedPing::from_wire(wire_ping_at("/pub/example.com/chat/file")).unwrap_err();
+        let error =
+            ReceivedPing::from_wire(wire_ping_at("/pub/example.com/chat/file")).unwrap_err();
+
+        assert!(
+            matches!(error, Error::Request(RequestError::DecodeJson { .. })),
+            "{error}"
+        );
     }
 
     #[test]
@@ -578,7 +625,12 @@ mod tests {
             ..wire_ping_at("/pub/example.com/chat/.inbox")
         };
 
-        ReceivedPing::from_wire(ping).unwrap_err();
+        let error = ReceivedPing::from_wire(ping).unwrap_err();
+
+        assert!(
+            matches!(error, Error::Request(RequestError::DecodeJson { .. })),
+            "{error}"
+        );
     }
 
     fn wire_ping_at(path: &str) -> wire::PendingPing {
@@ -602,6 +654,11 @@ mod tests {
             ttl: None,
         };
 
-        signed_ping(&ping).unwrap_err();
+        let error = ping_to_sign(&ping).unwrap_err();
+
+        assert!(
+            matches!(error, Error::Request(RequestError::Validation { .. })),
+            "{error}"
+        );
     }
 }

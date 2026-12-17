@@ -6,7 +6,7 @@ use std::time::Duration;
 use pubky_testnet::pubky::errors::{AuthError, Error, RequestError};
 use pubky_testnet::pubky::{
     ClientId, InboxFetchOptions, Keypair, OutgoingPing, Pubky, PubkySession, ReceivedPing,
-    StatusCode,
+    StatusCode, MAX_INBOX_FETCH_WAIT,
 };
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
@@ -257,6 +257,31 @@ async fn a_session_without_a_grant_is_told_so_before_any_request() {
             "{error}"
         );
     }
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_fetch_that_asks_to_wait_longer_than_the_maximum_is_rejected() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let recipient = sign_up(&testnet, &homeserver).await;
+
+    let error = recipient
+        .inbox()
+        .fetch(
+            CHAT_INBOX,
+            InboxFetchOptions {
+                wait: Some(MAX_INBOX_FETCH_WAIT + Duration::from_millis(1)),
+                ..InboxFetchOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, Error::Request(RequestError::Validation { .. })),
+        "{error}"
+    );
 }
 
 #[tokio::test]

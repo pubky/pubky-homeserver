@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use pubky_common::inbox as wire;
 use serde::{Deserialize, Serialize};
 use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
@@ -9,11 +10,23 @@ use wasm_bindgen::prelude::*;
 use super::session::Session;
 use crate::js_error::{JsResult, PubkyError, PubkyErrorName, deserialize_ts, serialize_ts};
 
+// The docs in this module spell these limits out. JS doc comments can't link
+// the constants.
+const _: () = assert!(
+    wire::PAYLOAD_MAX_BYTES == 512
+        && wire::PATH_MAX_BYTES == 255
+        && wire::FETCH_LIMIT_MAX == 100
+        && wire::ACK_BATCH_MAX_ENTRIES == 100
+        && wire::MAX_WAIT_SECONDS == 25
+        && wire::MAX_PROOF_AGE_SECONDS == 120
+);
+
 /// A pending ping, as its recipient receives it.
 #[derive(Serialize, Deserialize, Tsify)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceivedPing {
-    /// The sender's public key in z-base-32.
+    /// The sender's public key in z-base-32: the identity whose grant signed
+    /// the ping, as the homeserver verified it.
     pub sender: String,
     /// The inbox the ping arrived in: the directory an app opened, such as
     /// `/pub/example.com/`.
@@ -26,8 +39,8 @@ pub struct ReceivedPing {
     pub expires_at: String,
     /// The payload exactly as the sender submitted it, or `null` without one.
     pub payload: Option<String>,
-    /// The ping's position in the order you receive pings in. Pass it as
-    /// `after` to `Inbox.fetch` to get the pings after this one. Opaque:
+    /// The ping's position in the order its inbox returns pings in. Pass it
+    /// as `after` to `Inbox.fetch` to get the pings after this one. Opaque:
     /// don't parse or compare it.
     pub cursor: String,
 }
@@ -122,23 +135,39 @@ pub struct OutgoingPing {
 pub struct AcceptedPing {
     /// When the homeserver accepted the ping, as RFC 3339.
     pub accepted_at: String,
-    /// When the ping stops being pending, as RFC 3339.
+    /// When the ping stops being pending, as RFC 3339. Check it: a requested
+    /// TTL above the homeserver's maximum is capped.
     pub expires_at: String,
 }
 
-/// Experimental: expect breaking changes in any release.
+/// Experimental: expect breaking changes in any release. See
+/// [the inbox guide](https://github.com/pubky/pubky-homeserver/blob/main/docs/INBOX.md).
 ///
-/// Your inbox through your grant session: open and close inboxes, receive the
-/// pings your capabilities cover, and send pings to other users.
+/// The inbox client of a session, from `session.inbox`. It opens and closes
+/// the user's inboxes, receives the pings in the inboxes that the session's
+/// capabilities cover, and sends pings to other users.
 ///
 /// Run one receive loop per inbox: fetch, handle the pings, then acknowledge
-/// them.
+/// them. Reading doesn't remove pings, and acknowledging removes them for
+/// every device.
+///
+/// A method names an inbox by its directory: an absolute path that ends in
+/// `/`, such as `/pub/example.com/chat/`, and is short enough that the path
+/// of its `.inbox` file has at most 255 bytes. For any other path, the method
+/// throws a `RequestError` with reason `InvalidRequest` and sends no request.
+///
+/// When the homeserver rejects a request, the method throws a `RequestError`
+/// whose `data.code`, for example `"inbox_full"`, says what to do next, and
+/// whose `data.retryAfter` is the `Retry-After` delay in seconds. Sending,
+/// fetching, and acknowledging throw an `AuthenticationError` for a session
+/// without a grant.
 #[wasm_bindgen]
 pub struct Inbox(pub(crate) pubky::Inbox);
 
 #[wasm_bindgen]
 impl Session {
-    /// This user's inbox on their homeserver. Needs a grant-backed session.
+    /// The inbox client of this session. Sending, fetching, and acknowledging
+    /// need a grant-backed session.
     /// Experimental: expect breaking changes in any release.
     ///
     /// @returns {Inbox}
