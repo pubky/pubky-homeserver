@@ -13,6 +13,7 @@ use crate::client_server::inbox::{
         LONG_POLL_RETRY_AFTER, MAX_LONG_POLLS_PER_GRANT, POOL_CONNECTIONS, QUERY_SLOT_TIMEOUT,
         REQUEST_BURST_PER_RECIPIENT, STATEMENT_TIMEOUT, STORAGE_RETRY_AFTER_SECONDS,
     },
+    notifier::PING_CHANNEL,
     Inbox,
 };
 use crate::shared::quota::{GlobPattern, HttpMethod, LimitKeyType, PathLimit};
@@ -1097,11 +1098,18 @@ async fn a_waiting_fetch_finds_a_ping_whose_notification_was_lost_when_its_wait_
     let waiting = tokio::spawn({
         let app = Arc::clone(&app);
         let recipient = Arc::clone(&recipient);
-        async move { app.fetch(&recipient.grant_token, "wait=2").await }
+        async move { app.fetch(&recipient.grant_token, "wait=3").await }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Long enough for the fetch to have made its first check, also when
+    // many tests run at once and its session lookup is slow.
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
     app.store_ping_without_notification(&recipient).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the fetch made its first check before the ping, and nothing woke it"
+    );
 
     let response = waiting.await.unwrap();
     assert_eq!(response.body["pings"].as_array().unwrap().len(), 1);
@@ -1235,6 +1243,90 @@ async fn a_waiting_fetch_beyond_the_apps_limit_is_rejected_after_it_checked_its_
     app.shutdown.cancel();
     for poll in polls {
         poll.await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_fetch_that_a_ping_to_another_inbox_wakes_keeps_waiting() {
+    let app = Arc::new(TestApp::new().await);
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    let recipient = Arc::new(recipient);
+    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    let waiting_on_s1 = tokio::spawn({
+        let app = Arc::clone(&app);
+        let recipient = Arc::clone(&recipient);
+        async move { app.fetch(&recipient.grant_token, "wait=20").await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    send_ok(
+        &app,
+        &sender,
+        &ping(&recipient, "s2", "for the other inbox"),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting_on_s1.is_finished(),
+        "the ping isn't in the fetch's inbox"
+    );
+
+    send_ok(&app, &sender, &ping(&recipient, "s1", "for this inbox")).await;
+    let response = tokio::time::timeout(WELL_BEFORE_THE_WAIT_ENDS, waiting_on_s1)
+        .await
+        .expect("the fetch is still subscribed, and its own ping wakes it")
+        .unwrap();
+    assert_eq!(paths_of(&response.body), [inbox_path("s1")]);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn woken_fetches_of_one_recipient_wait_for_each_other_not_for_a_query_slot() {
+    let app = Arc::new(TestApp::new().await);
+    let (sender, recipient) = sender_and_recipient(&app).await;
+    let recipient = Arc::new(recipient);
+    let pool = app.context.sql_db.pool();
+    let waiting: Vec<_> = (0..4)
+        .map(|_| {
+            let app = Arc::clone(&app);
+            let recipient = Arc::clone(&recipient);
+            tokio::spawn(async move { app.fetch(&recipient.grant_token, "wait=20").await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A lock on the pings table stalls the check of the first woken fetch,
+    // which then keeps the query slot.
+    let mut table_lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE inbox_pings IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *table_lock)
+        .await
+        .unwrap();
+
+    // Wakes the recipient's fetches like a ping to another of their inboxes:
+    // none of them finds anything.
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(PING_CHANNEL)
+        .bind(recipient.identity())
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // A fetch that waited in line for the query slot would give up by now.
+    tokio::time::sleep(QUERY_SLOT_TIMEOUT + Duration::from_secs(2)).await;
+    let gave_up = waiting.iter().filter(|fetch| fetch.is_finished()).count();
+    assert_eq!(gave_up, 0, "only one of the woken fetches is in line");
+
+    // Once the lock is gone, they check one after another, and still
+    // receive the next ping.
+    table_lock.rollback().await.unwrap();
+    send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
+    for fetch in waiting {
+        let response = tokio::time::timeout(WELL_BEFORE_THE_WAIT_ENDS, fetch)
+            .await
+            .expect("the ping wakes the fetch")
+            .unwrap();
+        assert_eq!(response.body["pings"].as_array().unwrap().len(), 1);
     }
 }
 

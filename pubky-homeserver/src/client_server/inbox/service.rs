@@ -19,7 +19,8 @@ use super::{
     client_ip_hash::ClientIpHashes,
     error::{AcknowledgeError, FetchError, InvalidPing, SendError},
     limits::{ACK_BATCH_MAX_ENTRIES, FETCH_LIMIT_MAX, MAX_WAIT_SECONDS},
-    long_polls::LongPoll,
+    long_polls::{LongPoll, WokenCheckTurn},
+    notifier::PingSubscription,
     ping_proof::verify_ping_proof,
     rate_limit::RateLimited,
     repository,
@@ -233,7 +234,8 @@ impl Inbox {
     /// [`query_slots`](super::query_slots).
     /// A ping the query doesn't ask for, for example one to another inbox of
     /// the recipient, wakes the fetch too, which then finds nothing new and
-    /// waits again.
+    /// waits again. The recipient's fetches make these checks one at a time;
+    /// see [`long_polls`](super::long_polls).
     ///
     /// The caller must check the recipient's session again before it returns
     /// the pings, because the session can end while the fetch waits.
@@ -275,8 +277,13 @@ impl Inbox {
         // at once need no place among the long polls.
         let mut long_poll_place: Option<LongPoll> = None;
 
+        // Held by a check that a ping caused. The first check and the one at
+        // the end of the wait need none: a fetch makes each of them once.
+        let mut woken_check_turn: Option<WokenCheckTurn> = None;
+
         loop {
             let pending = {
+                let _woken_check_turn = woken_check_turn.take();
                 let _query_slot = self.query_slots.acquire().await?;
                 repository::fetch_pending_pings(&self.db, recipient, query).await?
             };
@@ -288,21 +295,24 @@ impl Inbox {
                 });
             }
 
-            if long_poll_place.is_none() {
-                let place = self
-                    .long_polls
-                    .start_waiting(recipient, grant)
-                    .map_err(FetchError::TooManyLongPolls)?;
-                long_poll_place = Some(place);
-            }
+            let long_poll = match &mut long_poll_place {
+                Some(place) => &*place,
+                no_place => &*no_place.insert(
+                    self.long_polls
+                        .start_waiting(recipient, grant)
+                        .map_err(FetchError::TooManyLongPolls)?,
+                ),
+            };
             let subscription = subscription
                 .as_ref()
                 .expect("a waiting fetch always subscribed before the first check");
-            tokio::select! {
-                () = subscription.notified() => {}
-                () = tokio::time::sleep_until(deadline) => {}
-                () = shutdown.cancelled() => {}
-            }
+            // The wait can end while the fetch waits for a ping or for its
+            // turn. Either way, one last check follows.
+            woken_check_turn = tokio::select! {
+                turn = turn_to_check_after_a_ping(subscription, long_poll) => Some(turn),
+                () = tokio::time::sleep_until(deadline) => None,
+                () = shutdown.cancelled() => None,
+            };
         }
     }
 
@@ -342,6 +352,16 @@ impl Inbox {
             .record_acknowledgment(acknowledgments.len() as u64, removed);
         Ok(())
     }
+}
+
+/// Waits until a ping to the recipient wakes `subscription`, and then for the
+/// turn of `long_poll` among the recipient's woken fetches.
+async fn turn_to_check_after_a_ping(
+    subscription: &PingSubscription,
+    long_poll: &LongPoll,
+) -> WokenCheckTurn {
+    subscription.notified().await;
+    long_poll.turn_to_check().await
 }
 
 /// Stores `ping` in one transaction that holds the capacity locks of its

@@ -38,11 +38,11 @@ pub(crate) const ACK_BODY_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_LONG_POLLS_PER_GRANT: usize = 16;
 
 /// Long polls one recipient can have waiting at once, across all their apps
-/// and devices. Bounds the load one account causes: every ping to the
-/// recipient makes each of their waiting polls check the database. A poll
-/// has at most one check running or waiting for a query slot, however many
-/// pings arrive meanwhile, so one account never has more checks in line than
-/// this. Beyond it, a new poll is rejected: it never ends another app's poll.
+/// and devices. Bounds the memory one account holds, and the checks of the
+/// database it has in line when the waits of its polls end. Every ping to
+/// the recipient also makes each of their waiting polls check the database,
+/// but one at a time; see [`long_polls`](super::long_polls). Beyond the
+/// limit, a new poll is rejected: it never ends another app's poll.
 pub(crate) const MAX_LONG_POLLS_PER_RECIPIENT: usize = 64;
 
 /// `Retry-After` of a fetch rejected because its grant or its recipient has

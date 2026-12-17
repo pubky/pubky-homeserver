@@ -1,9 +1,19 @@
-//! How many long polls one app and one recipient can have waiting at once.
+//! How many long polls one app and one recipient can have waiting at once,
+//! and how many of them check the database at once.
 //!
-//! Each waiting long poll holds memory and a subscription, and checks the
-//! database on every ping to its recipient. So the number one grant holds is
-//! bounded by [`MAX_LONG_POLLS_PER_GRANT`], and the number one recipient holds
-//! across all their apps by [`MAX_LONG_POLLS_PER_RECIPIENT`].
+//! Each waiting long poll holds memory and a subscription. So the number one
+//! grant holds is bounded by [`MAX_LONG_POLLS_PER_GRANT`], and the number one
+//! recipient holds across all their apps by [`MAX_LONG_POLLS_PER_RECIPIENT`].
+//!
+//! Every ping to a recipient wakes all their waiting polls, and a woken poll
+//! checks the database. A poll that finds nothing waits again, so senders,
+//! who need no account, decide how often it checks: its inbox may be another
+//! one than the ping's, or its cursor may be ahead of the ping. These checks
+//! take nothing from the recipient's fetch rate. So a recipient's woken polls
+//! check one at a time, each in its [turn](LongPoll::turn_to_check): one
+//! recipient then has at most one such check in line for a query slot, where
+//! it had as many as it has polls. Otherwise the accounts it takes to keep
+//! every recipient's fetches waiting for a slot would be that much fewer.
 //!
 //! A poll beyond either limit is rejected, and never ends a poll that is
 //! waiting. A fetch reads one inbox, so an app runs one receive loop per
@@ -31,7 +41,10 @@ use pubky_common::{auth::jws::GrantId, crypto::PublicKey};
 use super::limits::{
     LONG_POLL_RETRY_AFTER, MAX_LONG_POLLS_PER_GRANT, MAX_LONG_POLLS_PER_RECIPIENT,
 };
-use crate::client_server::inbox::metrics::InboxMetrics;
+use crate::client_server::inbox::{
+    keyed_queue::{KeyedQueues, QueueTurn},
+    metrics::InboxMetrics,
+};
 
 /// A new poll doesn't fit: its grant has [`MAX_LONG_POLLS_PER_GRANT`] waiting,
 /// or its recipient has [`MAX_LONG_POLLS_PER_RECIPIENT`].
@@ -52,9 +65,16 @@ struct Inner {
     /// How many polls each grant of each recipient has waiting. Recipients
     /// and grants without waiting polls are absent.
     waiting: Mutex<HashMap<PublicKey, HashMap<GrantId, usize>>>,
+    /// The order in which each recipient's woken polls check the database.
+    /// Every waiting poll of a recipient fits in their queue.
+    woken_checks: KeyedQueues<PublicKey>,
     /// Counts the waiting polls.
     metrics: InboxMetrics,
 }
+
+/// The turn of one woken poll to check the database. Dropping it passes the
+/// turn on to the recipient's next woken poll.
+pub(crate) type WokenCheckTurn = QueueTurn<PublicKey>;
 
 /// A long poll that is waiting. Dropping it, when the poll returns or its
 /// request is cancelled, frees its place.
@@ -69,6 +89,7 @@ impl LongPolls {
         Self {
             inner: Arc::new(Inner {
                 waiting: Mutex::default(),
+                woken_checks: KeyedQueues::new(MAX_LONG_POLLS_PER_RECIPIENT),
                 metrics,
             }),
         }
@@ -144,6 +165,27 @@ impl LongPolls {
     }
 }
 
+impl LongPoll {
+    /// Waits for this poll's turn to check the database after a ping woke it.
+    /// Hold the turn until the check is done, the wait for a query slot
+    /// included.
+    ///
+    /// The recipient's woken polls get their turns one at a time, in the
+    /// order they ask. A poll whose request is cancelled while it waits gives
+    /// up its place.
+    pub(crate) async fn turn_to_check(&self) -> WokenCheckTurn {
+        self.polls
+            .inner
+            .woken_checks
+            .join(&self.recipient)
+            .expect(
+                "a recipient's queue holds all their waiting polls, and each asks once at a time",
+            )
+            .wait_for_turn()
+            .await
+    }
+}
+
 impl Drop for LongPoll {
     fn drop(&mut self) {
         self.polls.stop_waiting(&self.recipient, &self.grant);
@@ -152,6 +194,7 @@ impl Drop for LongPoll {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
     use pubky_common::crypto::Keypair;
 
     use super::*;
@@ -241,6 +284,27 @@ mod tests {
 
     fn waiting_polls(metrics: &TestMetrics) -> usize {
         metrics.sample("inbox_long_polls_waiting") as usize
+    }
+
+    #[tokio::test]
+    async fn woken_polls_of_one_recipient_check_one_at_a_time() {
+        let long_polls = LongPolls::new(TestMetrics::new().inbox);
+        let (recipient, grant) = (recipient(), GrantId::generate());
+        let first = long_polls.start_waiting(&recipient, &grant).unwrap();
+        let second = long_polls.start_waiting(&recipient, &grant).unwrap();
+        let of_another_recipient = long_polls
+            .start_waiting(&self::recipient(), &grant)
+            .unwrap();
+
+        let first_turn = first.turn_to_check().await;
+
+        let second_turn = second.turn_to_check().now_or_never();
+        assert!(second_turn.is_none(), "the first poll has the turn");
+        let turn_of_another_recipient = of_another_recipient.turn_to_check().now_or_never();
+        assert!(turn_of_another_recipient.is_some());
+
+        drop(first_turn);
+        assert!(second.turn_to_check().now_or_never().is_some());
     }
 
     #[test]
