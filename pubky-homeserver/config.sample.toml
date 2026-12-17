@@ -70,11 +70,13 @@ cors_headers = true
 #  Note: bandwidth quotas (kb/s, mb/s, gb/s) are NOT supported in path limits.
 #  Use [default_quotas] for bandwidth throttling.
 # `key` defines who is rate limited.
-#  - "ip" limits based on the IP address.
+#  - "ip" applies one quota per IPv4 address or IPv6 /64 prefix.
 #  - "user" limits based on the user pubkey. Requires the endpoint to have authentication.
 # `burst` is a temporary allowance of quota that is added to the limit.
 #   By default, burst is equal the quota rate.
-# `whitelist` is a list of IP addresses or user pubkeys that are exempt from the rate limit.
+# `whitelist` exempts individual IP addresses or user pubkeys from this rule.
+#  An IPv6 entry exempts only that address. Other addresses in its /64 still
+#  share the quota.
 #
 # Built-in limits:
 #
@@ -116,8 +118,8 @@ whitelist = [
 # rate_read = "10mb/s"
 # Default bandwidth limit for user writes (uploads).
 # rate_write = "5mb/s"
-# Bandwidth limit for unauthenticated IP reads (downloads).
-# Not per-user. Applies to all anonymous requests by IP.
+# Bandwidth limit for unauthenticated reads (downloads), shared by all
+# requests from the same IPv4 address or IPv6 /64 prefix.
 # unauthenticated_ip_rate_read = "1mb/s"
 
 [storage]

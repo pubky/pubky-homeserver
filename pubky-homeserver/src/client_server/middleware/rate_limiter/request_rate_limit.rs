@@ -13,7 +13,7 @@ use governor::clock::Clock;
 use std::{convert::Infallible, task::Poll, time::Duration};
 use tower::{Layer, Service};
 
-use crate::shared::quota::PathLimit;
+use crate::shared::quota::{LimitKey, PathLimit};
 use crate::shared::HttpError;
 
 use super::limiter_pool::{limit_match_path, LimitKeyExtractionError, LimitTuple};
@@ -127,10 +127,16 @@ fn check_request_count_limits(limits: &[LimitTuple], req: &Request<Body>) -> Res
                 .into_response());
             }
         };
+        // Check the exact address before grouping IPv6 clients by network.
         if limit.limit.is_whitelisted(&key) {
             continue;
         }
-        if let Err(e) = limit.limiter.check_key(&key) {
+
+        let bucket_key = match key {
+            LimitKey::Ip(ip) => &LimitKey::for_client_network(ip),
+            LimitKey::User(_) => &key,
+        };
+        if let Err(e) = limit.limiter.check_key(bucket_key) {
             let retry_after = e.wait_time_from(limit.limiter.clock().now());
             let retry_after_secs = retry_after.as_secs().max(1);
             tracing::debug!(
@@ -175,7 +181,7 @@ mod tests {
     };
     use crate::client_server::middleware::request_tenant::RequestTenant;
     use crate::client_server::routes::tenants::LEGACY_STORAGE_ROUTE;
-    use crate::shared::quota::{GlobPattern, HttpMethod, LimitKey, LimitKeyType};
+    use crate::shared::quota::{GlobPattern, HttpMethod, LimitKeyType};
     use crate::shared::webdav::WebDavPathAxum;
     use crate::shared::HttpResult;
     use crate::ClientIdentityToml;
@@ -304,6 +310,32 @@ mod tests {
             })
             .collect();
         assert_eq!(statuses, ["201", "429", "201", "429"], "{response}");
+    }
+
+    #[tokio::test]
+    async fn ipv6_clients_share_a_quota_except_for_whitelisted_addresses() {
+        let whitelisted = "2001:db8:1:2::7";
+        let mut limit = ip_limit();
+        limit.whitelist.push(whitelisted.parse().unwrap());
+        let socket = start_server_with_identity(vec![limit], header_config("127.0.0.1/32")).await;
+        let client = Client::new();
+        let url = format!("http://{socket}/upload");
+
+        for (ip, expected) in [
+            (whitelisted, StatusCode::CREATED),
+            ("2001:db8:1:2::1", StatusCode::CREATED),
+            ("2001:db8:1:2:8000::2", StatusCode::TOO_MANY_REQUESTS),
+            (whitelisted, StatusCode::CREATED),
+            ("2001:db8:1:3::1", StatusCode::CREATED),
+        ] {
+            let response = client
+                .post(&url)
+                .header("x-real-ip", ip)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{ip}");
+        }
     }
 
     #[tokio::test]

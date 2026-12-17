@@ -15,7 +15,7 @@ pub struct PathLimit {
     pub key: LimitKeyType,
     /// The burst to apply.
     pub burst: Option<NonZeroU32>,
-    /// The whitelist of keys to limit.
+    /// Individual IP addresses or user public keys exempt from this rule.
     #[serde(default)]
     pub whitelist: Vec<LimitKey>,
 }

@@ -29,7 +29,8 @@ pub struct DefaultQuotasToml {
     /// Default burst for write rate, in the rate's natural unit (e.g. MB for "…mb/s").
     /// Per-user DB overrides take precedence. `None` means burst equals rate.
     pub rate_write_burst: Option<NonZeroU32>,
-    /// Server-level bandwidth limit for unauthenticated IP reads (e.g. "1mb/s").
+    /// Bandwidth limit for unauthenticated reads per IPv4 address or IPv6 `/64`
+    /// prefix (e.g. "1mb/s").
     /// `None` means no read throttling for unauthenticated requests.
     pub unauthenticated_ip_rate_read: Option<BandwidthQuota>,
 }
