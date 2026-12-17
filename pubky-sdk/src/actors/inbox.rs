@@ -43,7 +43,7 @@ use pubky_common::{
     crypto::PublicKey,
     inbox::{self as wire, PING_PROOF_TYPE, PingProofData, SignedPing},
 };
-use reqwest::{Method, Response, Url};
+use reqwest::{Method, RequestBuilder, Response, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -63,9 +63,12 @@ const MAX_FETCH_RESPONSE_BYTES: usize = wire::FETCH_LIMIT_MAX as usize
 const PING_OTHER_FIELDS_MAX_BYTES: usize = 512;
 const MAX_SMALL_RESPONSE_BYTES: usize = 4 * 1024;
 
-/// Longest wait a fetch can ask for. Set the client's request timeout above
-/// it, or leave the timeout disabled, as it is by default.
+/// Longest wait a fetch can ask for.
 pub const MAX_FETCH_WAIT: Duration = Duration::from_secs(wire::MAX_WAIT_SECONDS as u64);
+
+/// How much longer than its wait a waiting fetch may take: the time its
+/// request and its response spend on the way.
+const FETCH_WAIT_MARGIN: Duration = Duration::from_secs(10);
 
 /// A pending ping, as its recipient receives it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +120,10 @@ pub struct FetchOptions {
     /// How long to wait for a ping if none is pending, up to
     /// [`MAX_FETCH_WAIT`], rounded up to whole seconds. `None` returns at
     /// once.
+    ///
+    /// A waiting fetch times out 10 seconds after its wait, whatever the
+    /// client's request timeout is, so a shorter client timeout doesn't end
+    /// it early.
     pub wait: Option<Duration>,
     /// Only the pings after the one with this [`ReceivedPing::cursor`]. Use
     /// it to read past pings you haven't acknowledged. `None` starts at the
@@ -335,21 +342,37 @@ impl Inbox {
             }
             .into());
         }
+        let marker_path = marker_path(inbox)?;
+        let wait = options
+            .wait
+            .map(|wait| Duration::from_secs(whole_seconds_rounded_up(wait)));
+
         let mut url = self.endpoint(wire::PINGS_ROUTE)?;
         {
             let mut query = url.query_pairs_mut();
-            query.append_pair("path", &marker_path(inbox)?);
+            query.append_pair("path", &marker_path);
             if let Some(limit) = options.limit {
                 query.append_pair("limit", &limit.to_string());
             }
-            if let Some(wait) = options.wait {
-                query.append_pair("wait", &whole_seconds_rounded_up(wait).to_string());
+            if let Some(wait) = wait {
+                query.append_pair("wait", &wait.as_secs().to_string());
             }
             if let Some(after) = &options.after {
                 query.append_pair("after", after);
             }
         }
-        let response = self.request(Method::GET, url, None::<&()>).await?;
+        let request = self
+            .session
+            .client()
+            .cross_request(Method::GET, url)
+            .await?;
+        // The client's request timeout can be shorter than the wait, and
+        // would then end every waiting fetch before the homeserver answers.
+        let request = match wait {
+            Some(wait) => request.timeout(wait + FETCH_WAIT_MARGIN),
+            None => request,
+        };
+        let response = self.send_as_session(request).await?;
         let body: wire::PendingPings =
             read_json_body(response, MAX_FETCH_RESPONSE_BYTES, "inbox fetch response").await?;
         body.pings
@@ -394,9 +417,13 @@ impl Inbox {
             let request = wire::AcknowledgeRequest {
                 pings: batch.to_vec(),
             };
-            let response = self
-                .request(Method::POST, url.clone(), Some(&request))
-                .await?;
+            let request = self
+                .session
+                .client()
+                .cross_request(Method::POST, url.clone())
+                .await?
+                .json(&request);
+            let response = self.send_as_session(request).await?;
             read_response_body(response, MAX_SMALL_RESPONSE_BYTES, "inbox acknowledgment").await?;
         }
         Ok(())
@@ -406,24 +433,16 @@ impl Inbox {
         user_endpoint_url(self.session.info().public_key(), path)
     }
 
-    async fn request(
-        &self,
-        method: Method,
-        url: Url,
-        body: Option<&impl Serialize>,
-    ) -> Result<Response> {
-        let client = self.session.client();
-        let request = client.cross_request(method, url).await?;
+    /// Sends `request` with this session's credential and returns the
+    /// response, or the homeserver's rejection as an error.
+    async fn send_as_session(&self, request: RequestBuilder) -> Result<Response> {
         // A browser looks a GET up in its HTTP cache first, one request per
         // URL at a time. A waiting fetch would hold back every equal one
         // until it returns, in other tabs too. Inbox responses are never
         // stored, so the lookup can only cost time: skip it.
         #[cfg(target_arch = "wasm32")]
         let request = request.fetch_cache_no_store();
-        let request = match body {
-            Some(body) => request.json(body),
-            None => request,
-        };
+        let client = self.session.client();
         let response = self.session.credential().send(request, client).await?;
         client.check_http_status(response).await
     }

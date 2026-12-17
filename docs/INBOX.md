@@ -150,8 +150,11 @@ const pings = await session.inbox.fetch("/pub/example.com/chat/", { waitSeconds:
 ```
 
 With `waitSeconds`, the fetch returns as soon as a ping is pending in that
-inbox, or after that time with an empty list. The maximum is 25 seconds; set
-your HTTP client timeout above it.
+inbox, or after that time with an empty list. The maximum is 25 seconds.
+
+The SDKs give a waiting fetch its own timeout of 10 seconds more than its
+wait, so a shorter request timeout of your client doesn't end it early. If you
+call the HTTP API yourself, set your client's timeout above the wait.
 
 If your app has several inboxes, fetch each one on its own; see
 [Receive from several inboxes](#receive-from-several-inboxes).

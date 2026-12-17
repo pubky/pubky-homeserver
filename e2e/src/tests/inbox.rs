@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use pubky_testnet::pubky::errors::{Error, RequestError};
 use pubky_testnet::pubky::{
-    ClientId, FetchOptions, Keypair, OutgoingPing, PubkySession, ReceivedPing, StatusCode,
+    ClientId, FetchOptions, Keypair, OutgoingPing, Pubky, PubkySession, ReceivedPing, StatusCode,
 };
 use pubky_testnet::pubky_common::crypto::PublicKey;
 use pubky_testnet::EphemeralTestnet;
@@ -16,7 +16,12 @@ const CHAT_INBOX: &str = "/pub/inbox.e2e/chat/";
 /// Signs a new user up at `homeserver`, signs them in with a root grant
 /// session, and opens their [`CHAT_INBOX`].
 async fn sign_up(testnet: &EphemeralTestnet, homeserver: &PublicKey) -> PubkySession {
-    let signer = testnet.sdk().unwrap().signer(Keypair::random());
+    sign_up_with(&testnet.sdk().unwrap(), homeserver).await
+}
+
+/// [`sign_up`] with the client of `pubky`.
+async fn sign_up_with(pubky: &Pubky, homeserver: &PublicKey) -> PubkySession {
+    let signer = pubky.signer(Keypair::random());
     signer.signup(homeserver, None).await.unwrap();
     let session = signer
         .signin(ClientId::new("inbox.e2e").unwrap())
@@ -221,6 +226,33 @@ async fn a_recipient_reads_each_inbox_on_its_own_and_past_unacknowledged_pings()
         .await
         .unwrap();
     assert_eq!(payloads(&after_oldest), [Some("second in chat".to_owned())]);
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn a_waiting_fetch_outlasts_a_shorter_request_timeout_of_its_client() {
+    let testnet = EphemeralTestnet::builder().build().await.unwrap();
+    let homeserver = testnet.homeserver_app().public_key();
+    let client = testnet
+        .client_builder()
+        .request_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let recipient = sign_up_with(&Pubky::with_client(client), &homeserver).await;
+
+    let pings = recipient
+        .inbox()
+        .fetch(
+            CHAT_INBOX,
+            FetchOptions {
+                wait: Some(Duration::from_secs(2)),
+                ..FetchOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(pings.is_empty());
 }
 
 #[tokio::test]

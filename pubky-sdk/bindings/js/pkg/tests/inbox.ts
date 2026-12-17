@@ -1,5 +1,6 @@
 import test from "tape";
 import {
+  Client,
   Keypair,
   PublicKey,
   Pubky,
@@ -71,6 +72,19 @@ test("inbox: a closed inbox loses its pings and rejects new ones", async t => {
     t.equal(getStatusCode(error), 404);
     t.equal((error.data as RequestErrorData).code, "inbox_not_found", "the error has its code");
   }
+  t.end();
+});
+
+test("inbox: a waiting fetch outlasts a shorter request timeout of its client", async t => {
+  const client = new Client({
+    requestTimeout: 1000,
+    pkarr: { relays: ["http://localhost:15411/"] },
+  });
+  const recipient = await signUp(Pubky.withClient(client));
+
+  const pings = await recipient.inbox.fetch(CHAT, { waitSeconds: 2 });
+
+  t.deepEqual(pings, [], "the fetch waited its 2 s and found nothing");
   t.end();
 });
 

@@ -74,6 +74,9 @@ pub struct FetchOptions {
     #[tsify(optional)]
     pub limit: Option<u32>,
     /// Seconds to wait for a ping if none is pending, 0 to 25. Defaults to 0.
+    ///
+    /// A waiting fetch times out 10 seconds after its wait, whatever the
+    /// client's `requestTimeout` is.
     #[tsify(optional)]
     pub wait_seconds: Option<u32>,
     /// Only the pings after the one with this `cursor`. Use it to read past
