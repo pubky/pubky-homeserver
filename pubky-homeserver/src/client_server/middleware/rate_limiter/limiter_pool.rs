@@ -144,7 +144,7 @@ impl LimitTuple {
     /// Check if a request with `method` and the [`limit_match_path`] `path`
     /// matches the limit.
     pub fn is_match(&self, method: &Method, path: &str) -> bool {
-        self.limit.method.0 == method && self.limit.path.is_match(path)
+        self.limit.method.is_match(method) && self.limit.path.is_match(path)
     }
 }
 
@@ -158,6 +158,8 @@ impl LimitTuple {
 ///   `Path<WebDavPathAxum>` extractor. If that fails, the raw path is kept and
 ///   the extractor rejects the request.
 /// - Other routes use the raw URI path.
+/// - A target that is not a path (`OPTIONS *`, `CONNECT host:port`) matches as
+///   `/`, so that a `/**` limit covers it.
 pub(super) fn limit_match_path(req: &Request<Body>) -> Cow<'_, str> {
     let extensions = req.extensions();
     if let Some(path) = extensions
@@ -168,6 +170,9 @@ pub(super) fn limit_match_path(req: &Request<Body>) -> Cow<'_, str> {
     }
 
     let raw_path = req.uri().path();
+    if !raw_path.starts_with('/') {
+        return Cow::Borrowed("/");
+    }
     // Use the matched route, not a `/pub/` prefix, which encoding can disguise.
     if extensions.get::<MatchedPath>().map(MatchedPath::as_str) != Some(LEGACY_STORAGE_ROUTE) {
         return Cow::Borrowed(raw_path);

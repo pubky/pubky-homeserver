@@ -16,7 +16,7 @@ use axum::{
     http::{header::RETRY_AFTER, HeaderName, Method},
     middleware as axum_middleware,
     routing::get,
-    Router,
+    Extension, Router,
 };
 use axum_server::{
     tls_rustls::{RustlsAcceptor, RustlsConfig},
@@ -33,7 +33,9 @@ use tower_http::cors::CorsLayer;
 
 use super::auth::{self, AuthenticationLayer};
 use super::cache_policy;
-use super::client_identity::{with_http_header_identity, ClientIdentityAcceptor};
+use super::client_identity::{
+    with_http_header_identity, ClientIdentityAcceptor, DirectClientIdentity,
+};
 use super::middleware::{
     rate_limiter::{BandwidthQuotaLimitLayer, RequestRateLimitLayer},
     request_tenant::RequestTenant,
@@ -242,7 +244,20 @@ fn configure_client_identity(
     let router = match config {
         ClientIdentityToml::HttpHeader { header, .. } => with_http_header_identity(router, header)
             .map_err(|source| ClientServerBuildError::ClientIdentityHeader { listener, source })?,
-        ClientIdentityToml::Direct {} | ClientIdentityToml::ProxyProtocol { .. } => router,
+        ClientIdentityToml::Direct {} => {
+            // A proxy on another host or container isn't a loopback client, so
+            // the warning at the first rate-limited request can't catch it. Not
+            // a warning, because `direct` is right for an exposed listener.
+            tracing::info!(
+                listener,
+                "Listener uses the TCP peer address as the client address (`direct`). Behind a \
+                 reverse proxy, all visitors share one per-IP rate limit: set \
+                 `drive.icann_client_identity` or `drive.pubky_client_identity` for this \
+                 listener (see docs/DEPLOY.md, \"Client addresses and rate limits\")."
+            );
+            router.layer(Extension(DirectClientIdentity::new(listener)))
+        }
+        ClientIdentityToml::ProxyProtocol { .. } => router,
     };
     Ok((router, acceptor))
 }
@@ -399,7 +414,12 @@ mod tests {
         shared::quota::{GlobPattern, HttpMethod, LimitKeyType, PathLimit},
     };
 
-    use super::{pubky_tls_acceptor, ClientIdentityAcceptor, RustlsConfig, FIRST_REQUEST_TIMEOUT};
+    use super::{
+        configure_client_identity, pubky_tls_acceptor, ClientIdentityAcceptor,
+        DirectClientIdentity, RustlsConfig, FIRST_REQUEST_TIMEOUT,
+    };
+    use crate::client_server::client_identity::HeaderClientIp;
+    use axum::Extension;
 
     // Certificate verification is outside this test's scope. Raw public keys
     // must still be negotiated for the Pubky TLS handshake to succeed.
@@ -748,6 +768,122 @@ mod tests {
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
             "retry-after,pubky-next-cursor,pubky-page-limit,lock-token,timeout",
         );
+    }
+
+    /// A server with the built-in rate limits, the one on all requests set to
+    /// `catch_all_quota`, whose requests all come from one remote address.
+    async fn server_with_built_in_rate_limits(catch_all_quota: &str) -> TestServer {
+        let catch_all = format!(
+            "[[drive.rate_limits]]\npath = \"/**\"\nmethod = \"*\"\nquota = \"{catch_all_quota}\"\nkey = \"ip\""
+        );
+        let rate_limits = ConfigToml::from_str_with_defaults(&catch_all)
+            .unwrap()
+            .drive
+            .rate_limits;
+        let context = AppContext::test_with_config(|c| c.drive.rate_limits = rate_limits).await;
+        let client_ip = HeaderClientIp("203.0.113.1".parse().unwrap());
+        let router = ClientServer::create_router(context)
+            .unwrap()
+            .layer(Extension(client_ip));
+        TestServer::new(router)
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn built_in_rate_limits_cover_account_creation_and_sign_in() {
+        let server = server_with_built_in_rate_limits("100000r/m").await;
+
+        for (path, quota) in [
+            ("/signup", 10),
+            ("/auth/grant/signup", 10),
+            ("/session", 20),
+            ("/auth/grant/session", 20),
+            ("/auth/grant/reconnect", 20),
+        ] {
+            for _ in 0..quota {
+                let response = server.post(path).add_header("host", "localhost").await;
+                assert_ne!(
+                    response.status_code(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "{path}"
+                );
+            }
+            let response = server.post(path).add_header("host", "localhost").await;
+            assert_eq!(
+                response.status_code(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn built_in_rate_limit_on_all_requests_spares_only_info() {
+        let server = server_with_built_in_rate_limits("1r/m").await;
+        let response = server.get("/").add_header("host", "localhost").await;
+        assert_ne!(response.status_code(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Rejected before authentication looks the token up.
+        let response = server
+            .method(Method::from_bytes(b"LOCK").unwrap(), "/pub/file.txt")
+            .add_header("host", Keypair::random().public_key().z32())
+            .add_header(header::AUTHORIZATION, "Bearer unknown")
+            .await;
+        response.assert_status(StatusCode::TOO_MANY_REQUESTS);
+        for path in ["/", "/events/", "/session", "/auth/grant/sessions"] {
+            let response = server.get(path).add_header("host", "localhost").await;
+            assert_eq!(
+                response.status_code(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{path}"
+            );
+        }
+        // A path and method that no route handles.
+        let response = server
+            .post("/unrouted")
+            .add_header("host", "localhost")
+            .await;
+        response.assert_status(StatusCode::TOO_MANY_REQUESTS);
+
+        server.get("/info").await.assert_status(StatusCode::OK);
+        server.get("/info").await.assert_status(StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn only_direct_listeners_mark_their_requests() {
+        let trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+        for (config, is_marked) in [
+            (ClientIdentityToml::Direct {}, true),
+            (
+                ClientIdentityToml::ProxyProtocol {
+                    trusted_proxies: trusted_proxies.clone(),
+                },
+                false,
+            ),
+            (
+                ClientIdentityToml::HttpHeader {
+                    header: "X-Real-IP".into(),
+                    trusted_proxies,
+                },
+                false,
+            ),
+        ] {
+            let router = Router::new().route(
+                "/",
+                get(
+                    |identity: Option<Extension<DirectClientIdentity>>| async move {
+                        identity.is_some().to_string()
+                    },
+                ),
+            );
+            let (router, _) = configure_client_identity(router, &config, "test").unwrap();
+            let server = TestServer::new(router);
+
+            let response = server.get("/").add_header("X-Real-IP", "203.0.113.1").await;
+
+            response.assert_text(is_marked.to_string());
+        }
     }
 
     #[tokio::test]

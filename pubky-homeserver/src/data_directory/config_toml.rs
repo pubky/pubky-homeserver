@@ -334,13 +334,16 @@ impl ConfigToml {
     }
 
     /// Returns a default config tuned for unit tests with full features enabled.
-    /// Note: Admin server is enabled, Metrics server is disabled.
+    /// Note: Admin server is enabled, Metrics server is disabled, and there are
+    /// no rate limits.
     /// Use this for backward compatibility with external codebases using `EphemeralTestnet::start()`.
     #[cfg(any(test, feature = "testing"))]
     pub fn default_test_config() -> Self {
         let mut config = Self::default();
         config.general.database_url = None; // Ephemeral mode does not read it; see `AppContext::new_ephemeral`.
         config.general.signup_mode = SignupMode::Open;
+        // Tests send every request from one address, which the built-in limits would throttle.
+        config.drive.rate_limits.clear();
         // Use ephemeral ports (0) so parallel tests don't collide.
         config.drive.icann_listen_socket = SocketAddr::from(([127, 0, 0, 1], 0));
         config.drive.pubky_listen_socket = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -419,7 +422,6 @@ mod tests {
     use crate::shared::quota::{LimitKey, LimitKeyType};
 
     use super::*;
-    use axum::http::Method;
     use pubky_common::crypto::Keypair;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -559,10 +561,11 @@ mod tests {
         assert_eq!(c.pkdns.dht_bootstrap_nodes, None);
         assert_eq!(c.pkdns.dht_request_timeout_ms, None);
         assert_eq!(c.pkdns.relay_request_timeout_ms, None);
-        assert_eq!(c.drive.rate_limits.len(), 2);
-        assert_eq!(c.drive.rate_limits[0].path.0, "/signup_tokens/*");
-        assert_eq!(c.drive.rate_limits[1].path.0, "/account");
-        assert_eq!(c.drive.rate_limits[1].method.0, Method::GET);
+        assert!(c
+            .drive
+            .rate_limits
+            .iter()
+            .all(|limit| limit.key == LimitKeyType::Ip));
         assert_eq!(c.default_quotas, DefaultQuotasToml::default());
         assert_eq!(c.storage.default_quota_mb, None);
         assert_eq!(c.storage.backend, StorageConfigToml::FileSystem);
@@ -576,6 +579,17 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[test]
+    fn last_built_in_rate_limit_covers_every_request() {
+        let limits = ConfigToml::default().drive.rate_limits;
+        let catch_all = limits.last().unwrap();
+        for path in ["/", "/signup", "/events-stream", "/pub/app/file.txt"] {
+            assert!(catch_all.path.is_match(path), "{path}");
+        }
+        assert_eq!(catch_all.method.to_string(), "*");
+        assert_eq!(catch_all.burst.map(|burst| burst.get()), Some(1000));
     }
 
     #[test]
@@ -710,8 +724,10 @@ trusted_proxies = ["127.0.0.1/32"]"#,
         let s = "[logging]\nlevel=\"trace\"\nmodule_levels = [ ]";
         let merged: ConfigToml = ConfigToml::from_str_with_defaults(s).unwrap();
         // Default rate limits should be preserved from defaults
-        assert_eq!(merged.drive.rate_limits.len(), 2);
-        assert_eq!(merged.drive.rate_limits[0].path.0, "/signup_tokens/*");
+        assert_eq!(
+            merged.drive.rate_limits,
+            ConfigToml::default().drive.rate_limits
+        );
         let expected_logging = Some(LoggingToml {
             level: LogLevel::from_str("trace").unwrap(),
             module_levels: vec![],
@@ -741,22 +757,34 @@ trusted_proxies = ["127.0.0.1/32"]"#,
     }
 
     #[test]
-    fn added_rate_limit_keeps_the_built_in_ones() {
-        let raw = r#"
-            [[drive.rate_limits]]
-            path = "/session"
-            method = "POST"
-            quota = "20r/m"
-            key = "ip"
-            "#;
+    fn built_in_rate_limits() {
         assert_eq!(
-            merged_rate_limits(raw),
+            merged_rate_limits(""),
             [
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
                 rate_limit("GET", "/account", "60r/m"),
+                rate_limit("POST", "/signup", "10r/m"),
+                rate_limit("POST", "/auth/grant/signup", "10r/m"),
                 rate_limit("POST", "/session", "20r/m"),
+                rate_limit("POST", "/auth/grant/session", "20r/m"),
+                rate_limit("POST", "/auth/grant/reconnect", "20r/m"),
+                rate_limit("*", "/**", "6000r/m"),
             ]
         );
+    }
+
+    #[test]
+    fn added_rate_limit_keeps_the_built_in_ones() {
+        let raw = r#"
+            [[drive.rate_limits]]
+            path = "/pub/**"
+            method = "PUT"
+            quota = "30r/m"
+            key = "ip"
+            "#;
+        let mut expected = merged_rate_limits("");
+        expected.push(rate_limit("PUT", "/pub/**", "30r/m"));
+        assert_eq!(merged_rate_limits(raw), expected);
     }
 
     #[test]
@@ -781,15 +809,14 @@ trusted_proxies = ["127.0.0.1/32"]"#,
             quota = "1r/m"
             key = "ip"
             "#;
-        assert_eq!(
-            merged_rate_limits(raw),
-            [
-                rate_limit("GET", "/signup_tokens/*", "10r/m"),
-                rate_limit("GET", "/account", "120r/m"),
-                rate_limit("GET", "/account", "5r/s"),
-                rate_limit("DELETE", "/account", "1r/m"),
-            ]
-        );
+        let mut expected = merged_rate_limits("");
+        expected.retain(|limit| *limit != rate_limit("GET", "/account", "60r/m"));
+        expected.extend([
+            rate_limit("GET", "/account", "120r/m"),
+            rate_limit("GET", "/account", "5r/s"),
+            rate_limit("DELETE", "/account", "1r/m"),
+        ]);
+        assert_eq!(merged_rate_limits(raw), expected);
     }
 
     #[test]
@@ -817,10 +844,13 @@ trusted_proxies = ["127.0.0.1/32"]"#,
                 limit.method.to_string(),
                 limit.path.0.clone(),
                 limit.quota.to_string(),
+                limit
+                    .burst
+                    .map_or("-".to_owned(), |burst| burst.to_string()),
                 limit.key.to_string(),
             ];
             let is_listed = SAMPLE_CONFIG.lines().any(|line| {
-                line.starts_with('#') && line.split_whitespace().skip(1).take(4).eq(row.iter())
+                line.starts_with('#') && line.split_whitespace().skip(1).take(5).eq(row.iter())
             });
             assert!(is_listed, "config.sample.toml does not list {limit}");
         }
