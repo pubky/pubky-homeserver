@@ -1,6 +1,6 @@
 [package]
 name = "pubky"
-description = "Pubky SDK"
+description = "Pubky homeserver SDK: account and data management for users and apps on a Pubky homeserver"
 version.workspace = true
 edition = "2024"
 rust-version.workspace = true

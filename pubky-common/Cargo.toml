@@ -1,6 +1,6 @@
 [package]
 name = "pubky-common"
-description = "Types and struct in common between Pubky client and homeserver"
+description = "The contract between the Pubky SDK and homeserver: types both sides must agree on"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

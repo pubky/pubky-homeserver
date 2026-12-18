@@ -1,5 +1,7 @@
 # Pubky SDK
 
+The homeserver SDK: everything a user or app needs to manage an account and its data on a Pubky homeserver. General key resolution lives in [pkarr](https://github.com/pubky/pkarr); bindings for mobile and other languages live in [pubky-core-ffi](https://github.com/pubky/pubky-core-ffi).
+
 Ergonomic building blocks for Pubky apps: one facade (`Pubky`) plus focused actors for sessions, storage API, signer helpers, and QR auth flow for keyless apps.
 
 Rust implementation of [Pubky](https://github.com/pubky/pubky-homeserver) SDK.
