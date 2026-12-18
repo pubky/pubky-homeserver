@@ -23,9 +23,9 @@
 
 To learn more about the vision, see [What is Pubky?](https://pubky.org/tldr/), [Censorship Resistance](https://pubky.org/explore/concepts/censorship/), and [Credible Exit](https://pubky.org/explore/concepts/credible-exit/).
 
-This repository holds everything for running a homeserver and talking to one: the homeserver itself, the homeserver SDK that apps use for all their account and data management needs, the types the two share, and a local testnet.
+This repository holds everything for running a homeserver and talking to one: the homeserver itself, the homeserver SDK that apps use for all their account and data management needs, the protocol formats the two share, and a local testnet.
 
-General key resolution (signed packets, DHT, relays) lives in [pkarr](https://github.com/pubky/pkarr). Bindings of the SDK for mobile and other languages live in [pubky-core-ffi](https://github.com/pubky/pubky-core-ffi).
+General key resolution (signed packets, DHT, relays) lives in [pkarr](https://github.com/pubky/pkarr). The SDK's JavaScript bindings are here; bindings for mobile and other languages live in [pubky-core-ffi](https://github.com/pubky/pubky-core-ffi).
 
 ## Who Is This For?
 
@@ -45,10 +45,10 @@ A Pubky homeserver stores and serves user data. Users choose which homeserver ho
 
 | Path | Purpose |
 | --- | --- |
-| [`pubky-homeserver`](./pubky-homeserver) | The homeserver: stores and serves user data, and answers every SDK call. Binary and library crate. |
+| [`pubky-homeserver`](./pubky-homeserver) | The homeserver: stores and serves user data, and answers the SDK's account and storage requests. Binary and library crate. |
 | [`pubky-sdk`](./pubky-sdk) | The homeserver SDK (crate `pubky`): sign up, sign in, sessions, auth grants, storage, events, and publishing which homeserver a key uses. Plus its JS/WASM bindings. |
-| [`pubky-common`](./pubky-common) | The contract between SDK and homeserver: the types both sides must agree on. Nothing used by only one side. |
-| [`pubky-testnet`](./pubky-testnet) | A local network (homeservers, a DHT, an optional HTTP relay) for testing code built on either side. |
+| [`pubky-common`](./pubky-common) | Protocol formats and primitives the SDK and homeserver share. |
+| [`pubky-testnet`](./pubky-testnet) | A local network (homeservers, a DHT, a pkarr relay, an optional HTTP relay) for testing code built on either side. |
 | [`homeservercli`](./homeservercli) | Command-line tool for administering a homeserver. |
 | [`examples`](./examples) | Rust and JavaScript examples for signup, auth, storage, and requests. |
 | [`e2e`](./e2e) | End-to-end tests covering cross-crate workflows. |
