@@ -30,7 +30,8 @@ use crate::{
     shared::{content_hash_base64, webdav::EntryPath, HttpError, HttpResult},
 };
 
-/// Compared by name: `http` has the method as a constant only from 1.5 on.
+/// Compared by name: `http` has the method as a constant only from 1.5 on,
+/// which only the tests rely on.
 const QUERY: &str = "QUERY";
 const URI_SCHEME: &str = "pubky://";
 const PUBLIC_KEY_Z32_LENGTH: usize = 52;
@@ -64,7 +65,9 @@ enum ItemResult {
     },
     NotFound,
     TooLarge {
-        content_hash: String,
+        /// Absent when the recorded hash is known not to be the file's.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content_hash: Option<String>,
         size: u64,
     },
     Deferred,
@@ -90,7 +93,7 @@ impl From<BatchReadOutcome> for ItemResult {
                 content_hash,
                 content_length,
             } => Self::TooLarge {
-                content_hash: content_hash_base64(&content_hash),
+                content_hash: content_hash.as_ref().map(content_hash_base64),
                 size: content_length,
             },
             BatchReadOutcome::Failed => Self::Error,
@@ -189,12 +192,12 @@ fn parse_file_uri(uri: &str) -> Result<EntryPath, String> {
     if path.path().is_directory() {
         return Err("names a directory, not a file".to_string());
     }
-    // Key parsing accepts other spellings of a key, such as `pk:<key>` or
-    // `label.<key>`. A response names each file by the URI it was asked for,
-    // so only the one spelling is taken.
+    // Parsing accepts other spellings of a file, such as a key written as
+    // `pk:<key>` or `label.<key>`. A response names each file by the URI it
+    // was asked for, so only the one spelling is taken.
     if path.pubky_uri() != uri {
         return Err(format!(
-            "must be `{URI_SCHEME}<user>/<path>` with the bare z32 key"
+            "must be `{URI_SCHEME}<user>/<path>` with the bare z32 key and a normalized path"
         ));
     }
     Ok(path)
@@ -220,6 +223,7 @@ mod tests {
     use axum::http::{header, Method, StatusCode};
     use axum_test::{TestRequest, TestServer};
     use base64::{engine::general_purpose::STANDARD, Engine};
+    use futures_util::future::join_all;
     use pubky_common::{
         capabilities::Capability,
         crypto::{hash, Keypair},
@@ -576,14 +580,14 @@ mod tests {
 
         let response = env.batch_read(&[env.uri("/pub/grown.bin")]).await;
 
-        // The hash and size are the row's.
+        // The size is the blob's. The row's hash is not the blob's, so none
+        // is reported.
         assert_eq!(
             response["items"][0],
             json!({
                 "uri": env.uri("/pub/grown.bin"),
                 "status": "too_large",
-                "content_hash": encoded_hash(b"longer than four"),
-                "size": 3,
+                "size": 16,
             })
         );
     }
@@ -700,18 +704,19 @@ mod tests {
             Keypair::random().public_key().z32()
         );
 
-        // More requests than the burst of 20 and the refill of a slow run
-        // allow together, so one is limited however long they take.
-        let mut statuses = Vec::new();
-        for _ in 0..100 {
-            let response = client
+        // Sent together, so that the refill of 10 a second adds little to
+        // the burst of 20 before the last of them arrives.
+        let requests = (0..100).map(|_| {
+            client
                 .request(Method::QUERY, format!("{base}/storage"))
                 .send()
-                .await
-                .unwrap();
-            statuses.push(response.status());
-        }
-        assert_eq!(statuses[0], StatusCode::OK);
+        });
+        let statuses: Vec<StatusCode> = join_all(requests)
+            .await
+            .into_iter()
+            .map(|response| response.unwrap().status())
+            .collect();
+        assert!(statuses.contains(&StatusCode::OK));
         assert!(statuses.contains(&StatusCode::TOO_MANY_REQUESTS));
 
         // The same method on a file's route is refused as unsupported, not

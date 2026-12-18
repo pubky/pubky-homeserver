@@ -7,7 +7,10 @@ use futures_util::{future::BoxFuture, stream, FutureExt, StreamExt};
 use pubky_common::crypto::{hash, Hash};
 
 use crate::{
-    persistence::sql::entry::{EntryEntity, EntryRepository},
+    persistence::{
+        files::opendal::opendal_service::BoundedRead,
+        sql::entry::{EntryEntity, EntryRepository},
+    },
     shared::webdav::EntryPath,
 };
 
@@ -28,10 +31,12 @@ pub enum BatchReadOutcome {
         content: Bytes,
     },
     NotFound,
-    /// The file is over `max_item_bytes`. The hash and length are the ones
-    /// the entry records.
+    /// The file is over `max_item_bytes`.
     TooLarge {
-        content_hash: Hash,
+        /// The hash the entry records, or `None` when the blob has outgrown
+        /// its entry: the entry's hash is then of other content, and the
+        /// blob's is not known without reading it.
+        content_hash: Option<Hash>,
         content_length: u64,
     },
     /// The blob could not be read.
@@ -81,13 +86,16 @@ impl FileService {
             return too_large(entry);
         }
         match self.opendal.read_up_to(&entry.path, max_item_bytes).await {
-            Ok(Some(content)) => BatchReadOutcome::Found {
+            Ok(BoundedRead::Content(content)) => BatchReadOutcome::Found {
                 content_hash: hash(&content),
                 content_type: entry.content_type.clone(),
                 content,
             },
             // The blob has outgrown its entry.
-            Ok(None) => too_large(entry),
+            Ok(BoundedRead::TooLarge { length }) => BatchReadOutcome::TooLarge {
+                content_hash: None,
+                content_length: length,
+            },
             // Deleted since the entries were read.
             Err(FileIoError::NotFound) => BatchReadOutcome::NotFound,
             Err(error) => {
@@ -100,7 +108,7 @@ impl FileService {
 
 fn too_large(entry: &EntryEntity) -> BatchReadOutcome {
     BatchReadOutcome::TooLarge {
-        content_hash: entry.content_hash,
+        content_hash: Some(entry.content_hash),
         content_length: entry.content_length,
     }
 }

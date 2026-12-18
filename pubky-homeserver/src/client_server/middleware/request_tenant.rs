@@ -23,6 +23,8 @@ use super::pubky_host::extract_legacy_pubky;
 
 const STORAGE_ROUTE_PREFIX: &str = "/storage/";
 const DAV_ROUTE_PREFIX: &str = "/dav/";
+/// The batch read across owners.
+const BATCH_READ_ROUTE: &str = "/storage";
 
 /// Tenant and optional owner-relative storage path resolved before auth runs.
 #[derive(Debug, Clone)]
@@ -56,6 +58,11 @@ impl RequestTenant {
     fn from_request(req: &Request) -> Result<Option<Self>, String> {
         if let Some(tenant) = Self::from_storage_route(req.uri().path())? {
             return Ok(Some(tenant));
+        }
+        // A batch reads files of many owners, so a host that names a user is
+        // not its tenant.
+        if req.uri().path() == BATCH_READ_ROUTE {
+            return Ok(None);
         }
 
         Ok(extract_legacy_pubky(req).map(Self::legacy))
@@ -333,6 +340,19 @@ mod tests {
         let tenant = RequestTenant::from_request(&req).unwrap().unwrap();
         assert_eq!(tenant.public_key(), &path_owner);
         assert!(tenant.storage_path().is_some());
+    }
+
+    #[test]
+    fn batch_read_ignores_legacy_tenant_inputs() {
+        let owner = Keypair::random().public_key();
+        let req = Request::builder()
+            .uri(format!("/storage?pubky-host={}", owner.z32()))
+            .header("host", owner.z32())
+            .header("pubky-host", owner.z32())
+            .body(Body::empty())
+            .unwrap();
+
+        assert!(RequestTenant::from_request(&req).unwrap().is_none());
     }
 
     #[test]

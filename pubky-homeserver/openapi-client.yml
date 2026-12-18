@@ -2544,9 +2544,10 @@ components:
           type: string
           description: |
             Base64 of the content's BLAKE3 hash, in the encoding
-            `/events-stream` uses. Present for `ok` and `too_large`. For `ok`
-            it is the hash of `body`. For `too_large` it is the recorded hash,
-            which can describe older content than the file now holds.
+            `/events-stream` uses. For `ok` it is the hash of `body`. For
+            `too_large` it is the recorded hash, which can describe older
+            content than the file now holds; it is absent when the homeserver
+            knows it does.
         content_type:
           type: string
           description: Present for `ok`.
@@ -2554,7 +2555,7 @@ components:
           type: integer
           format: int64
           description: The content length in bytes. Present for `ok` and
-            `too_large`; for `too_large` it is the recorded length.
+            `too_large`.
         body:
           type: string
           contentEncoding: base64
