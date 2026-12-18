@@ -188,6 +188,14 @@ impl PubkyError {
         }
         self
     }
+
+    /// Add the code of the server's JSON error body to request error data.
+    fn with_code(mut self, code: Option<String>) -> Self {
+        if let (Some(code), Some(Value::Object(map))) = (code, &mut self.data) {
+            map.insert("code".to_string(), json!(code));
+        }
+        self
+    }
 }
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -240,12 +248,15 @@ export type RequestErrorReason =
  * `statusCode` is present when `reason` is `"Http"`. `retryAfter` is the wait
  * in seconds that the server asked for in a `Retry-After` header, usually on a
  * 429 or 503. It is absent when the header is missing or isn't a whole number
- * of seconds. A reason describes the failure, not whether retrying is safe.
+ * of seconds. `code` is the stable code of a JSON error body, such as
+ * `"inbox_full"`; the inbox routes send one. A reason describes the failure,
+ * not whether retrying is safe.
  */
 export interface RequestErrorData {
   reason: RequestErrorReason;
   statusCode?: number;
   retryAfter?: number;
+  code?: string;
 }"#;
 
 // --- Rust-to-JavaScript pubky::Error Conversion Pipeline ---
@@ -255,7 +266,9 @@ impl From<pubky::Error> for PubkyError {
     fn from(err: pubky::Error) -> Self {
         let name = match &err {
             pubky::Error::Request(request) => {
-                return Self::request(&err, request.kind()).with_retry_after(request.retry_after());
+                return Self::request(&err, request.kind())
+                    .with_retry_after(request.retry_after())
+                    .with_code(request.error_code());
             }
             pubky::Error::CredentialRefresh(_) => PubkyErrorName::CredentialRefreshError,
             pubky::Error::Parse(_) => PubkyErrorName::InvalidInput,
@@ -492,6 +505,19 @@ mod tests {
                     retry_after: Some(Duration::from_secs(7)),
                 },
                 json!({ "reason": "Http", "statusCode": 429, "retryAfter": 7 }),
+            ),
+            (
+                RequestError::Server {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    message: r#"{"error":{"code":"inbox_full","message":"full"}}"#.into(),
+                    retry_after: Some(Duration::from_secs(7)),
+                },
+                json!({
+                    "reason": "Http",
+                    "statusCode": 429,
+                    "retryAfter": 7,
+                    "code": "inbox_full",
+                }),
             ),
             (
                 // Larger waits than a JS number holds exactly are saturated.

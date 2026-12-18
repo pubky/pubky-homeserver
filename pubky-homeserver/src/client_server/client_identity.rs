@@ -4,7 +4,7 @@ use std::{io, net::IpAddr};
 
 use axum::{
     extract::{Request, State},
-    http::{header::InvalidHeaderName, HeaderName, StatusCode},
+    http::{header::InvalidHeaderName, Extensions, HeaderName, StatusCode},
     middleware::{self, AddExtension, Next},
     response::Response,
     Extension, Router,
@@ -94,8 +94,20 @@ where
 #[derive(Clone, Copy)]
 pub(crate) struct HeaderClientIp(pub(crate) IpAddr);
 
+/// The client IP of a request: from the trusted header if the listener uses
+/// one, otherwise from the connection. `None` only for requests that didn't
+/// come through a listener, such as some in-process tests.
+pub(crate) fn client_ip(extensions: &Extensions) -> Option<IpAddr> {
+    if let Some(ip) = extensions.get::<HeaderClientIp>() {
+        return Some(ip.0);
+    }
+    extensions
+        .get::<ClientAddr>()
+        .map(|address| address.client_ip())
+}
+
 /// Wrap the complete router so identity is resolved before either rate limiter.
-pub(super) fn with_http_header_identity(
+pub(crate) fn with_http_header_identity(
     router: Router,
     header: &str,
 ) -> Result<Router, InvalidHeaderName> {

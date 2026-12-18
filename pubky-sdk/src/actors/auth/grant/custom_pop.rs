@@ -5,8 +5,8 @@ use super::{
     pop_signer::GrantSigningError,
     shared_session::active_session,
 };
-use crate::PopNonce;
 use crate::custom_pop::{CUSTOM_POP_JWS_TYP, CustomPop, CustomPopClaims};
+use crate::{GrantClaims, PopNonce, PublicKey};
 
 /// Failures when signing custom data with a grant session.
 #[derive(Debug, thiserror::Error)]
@@ -44,17 +44,28 @@ impl From<GrantSigningError> for CustomPopError {
 }
 
 impl GrantCredential {
+    /// Checks what [`Self::create_custom_pop`] checks about the grant before
+    /// it signs, without signing and without the browser's coordination.
+    ///
+    /// For callers that do slow work before they have the data to sign, such
+    /// as a network lookup, and want to fail before it. A proof can still
+    /// fail afterwards: the grant can expire meanwhile, and the key is only
+    /// used when signing.
+    pub(crate) async fn check_can_create_custom_pop(&self) -> Result<(), CustomPopError> {
+        self.check_grant_kind_can_sign()?;
+        let state = self.state.lock().await;
+        check_grant_can_sign(
+            &state.grant_claims,
+            &state.client_signer.public_key(),
+            now_unix(),
+        )
+    }
+
     pub(crate) async fn create_custom_pop(
         &self,
         data: serde_json::Value,
     ) -> Result<CustomPop, CustomPopError> {
-        // A custom proof carries one root-signed grant, and its verifiers don't
-        // check a parent chain.
-        if matches!(self.chain, GrantChain::Child { .. }) {
-            return Err(CustomPopError::InvalidGrant(
-                "custom proofs don't support child grants".into(),
-            ));
-        }
+        self.check_grant_kind_can_sign()?;
         // Follow browser lock ordering and prevent removal/logout during signing.
         // Only local lifecycle state is read; bearer freshness is irrelevant.
         let coordinator = self.coordinator().await;
@@ -79,20 +90,7 @@ impl GrantCredential {
             )
         };
         let now = now_unix();
-        if claims.exp <= now {
-            return Err(CustomPopError::GrantExpired);
-        }
-        // Future issue times are evaluated using the recipient's clock-skew policy.
-        if claims.iat >= claims.exp {
-            return Err(CustomPopError::InvalidGrant(
-                "invalid validity period".into(),
-            ));
-        }
-        if signer.public_key() != claims.cnf {
-            return Err(CustomPopError::InvalidGrant(
-                "signing key does not match the grant cnf".into(),
-            ));
-        }
+        check_grant_can_sign(&claims, &signer.public_key(), now)?;
         let proof = CustomPopClaims {
             gid: claims.jti,
             iat: now,
@@ -105,20 +103,56 @@ impl GrantCredential {
         }
         Ok(CustomPop { grant, pop })
     }
+
+    fn check_grant_kind_can_sign(&self) -> Result<(), CustomPopError> {
+        // A custom proof carries one root-signed grant, and its verifiers don't
+        // check a parent chain.
+        if matches!(self.chain, GrantChain::Child { .. }) {
+            return Err(CustomPopError::InvalidGrant(
+                "custom proofs don't support child grants".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Checks that a grant with `claims` can sign a custom proof at `now` with the
+/// key `signer_key`.
+fn check_grant_can_sign(
+    claims: &GrantClaims,
+    signer_key: &PublicKey,
+    now: u64,
+) -> Result<(), CustomPopError> {
+    if claims.exp <= now {
+        return Err(CustomPopError::GrantExpired);
+    }
+    // Future issue times are evaluated using the recipient's clock-skew policy.
+    if claims.iat >= claims.exp {
+        return Err(CustomPopError::InvalidGrant(
+            "invalid validity period".into(),
+        ));
+    }
+    if *signer_key != claims.cnf {
+        return Err(CustomPopError::InvalidGrant(
+            "signing key does not match the grant cnf".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::custom_pop::{DEFAULT_CUSTOM_POP_CLOCK_SKEW, verify_custom_grant_pop};
     use crate::{
-        ClientId, DelegatedGrantCredentialState, GRANT_JWS_TYP, GrantClaims, GrantId,
+        ClientId, DelegatedGrantCredentialState, GRANT_JWS_TYP, GrantId,
         actors::auth::grant::pop_signer::{GrantPopSigner, delegated_sign_callback},
     };
     use pubky_common::crypto::Keypair;
     use serde_json::json;
 
-    fn credential() -> (GrantCredential, Keypair) {
+    /// A root grant's credential that can sign, and its signing key.
+    pub(crate) fn credential() -> (GrantCredential, Keypair) {
         credential_with_issue_offset(0)
     }
 
@@ -203,6 +237,23 @@ mod tests {
         credential.state.lock().await.grant_claims.exp = now_unix();
         assert!(matches!(
             credential.create_custom_pop(json!(null)).await,
+            Err(CustomPopError::GrantExpired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_check_before_signing_finds_what_signing_would_reject() {
+        let (credential, _) = credential();
+        credential.check_can_create_custom_pop().await.unwrap();
+
+        credential.state.lock().await.client_signer = GrantPopSigner::local(Keypair::random());
+        assert!(matches!(
+            credential.check_can_create_custom_pop().await,
+            Err(CustomPopError::InvalidGrant(_))
+        ));
+        credential.state.lock().await.grant_claims.exp = now_unix();
+        assert!(matches!(
+            credential.check_can_create_custom_pop().await,
             Err(CustomPopError::GrantExpired)
         ));
     }

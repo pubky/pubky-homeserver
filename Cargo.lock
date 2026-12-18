@@ -4089,6 +4089,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "url",
+ "web-time",
  "zeroize",
 ]
 
@@ -4118,6 +4119,7 @@ dependencies = [
  "futures-util",
  "governor",
  "hex",
+ "hmac 0.13.0",
  "hostname-validator",
  "httpdate",
  "infer",
@@ -5494,6 +5496,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "uuid",
  "webpki-roots 0.26.11",
 ]
 
@@ -5575,6 +5578,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "uuid",
  "whoami",
 ]
 
@@ -5613,6 +5617,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "uuid",
  "whoami",
 ]
 
@@ -5639,6 +5644,7 @@ dependencies = [
  "time",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]

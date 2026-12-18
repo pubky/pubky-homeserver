@@ -61,6 +61,15 @@ impl<'a> GrantSessionView<'a> {
         self.credential.create_custom_pop(data).await
     }
 
+    /// Checks, without signing, what [`Self::create_custom_pop`] checks about
+    /// the grant before it signs; see
+    /// [`GrantCredential::check_can_create_custom_pop`].
+    pub(crate) async fn check_can_create_custom_pop(
+        &self,
+    ) -> std::result::Result<(), CustomPopError> {
+        self.credential.check_can_create_custom_pop().await
+    }
+
     pub(crate) const fn new(session: &'a PubkySession, credential: &'a GrantCredential) -> Self {
         Self {
             session,

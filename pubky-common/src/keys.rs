@@ -143,8 +143,25 @@ impl PublicKey {
     }
 
     /// Parse a public key from raw z-base32 text (without the `pubky` prefix).
+    ///
+    /// Also reads the key out of a URL or a host name, where it takes the
+    /// last label: `<key A>.<key B>` is key B. Use [`Self::from_exact_z32`]
+    /// where the text must name one key and nothing else.
     pub fn try_from_z32(value: &str) -> Result<Self, ParseError> {
         pkarr::PublicKey::try_from(value.to_string()).map(Self)
+    }
+
+    /// The public key that `value` spells out: exactly the 52 z-base-32
+    /// characters that [`Self::z32`] returns, and nothing else.
+    ///
+    /// `None` for every other spelling of a key, such as one with the `pubky`
+    /// prefix, in a URL or a host name, or in upper case. For text that names
+    /// who receives or sent something, a lenient parser could pick another
+    /// key than the one a person saw.
+    #[must_use]
+    pub fn from_exact_z32(value: &str) -> Option<Self> {
+        let key = Self::try_from_z32(value).ok()?;
+        (key.z32() == value).then_some(key)
     }
 }
 
@@ -266,6 +283,32 @@ mod tests {
         let parsed: PublicKey = serde_json::from_str(&json).unwrap();
 
         assert_eq!(parsed, public_key);
+    }
+
+    #[test]
+    fn an_exact_public_key_is_its_z_base_32_characters_and_nothing_else() {
+        let key = Keypair::random().public_key();
+        let another_key = Keypair::random().public_key().z32();
+        let z32 = key.z32();
+
+        assert_eq!(PublicKey::from_exact_z32(&z32), Some(key));
+        for other_form in [
+            format!("pubky{z32}"),
+            format!("pubky://{z32}"),
+            format!("https://{z32}"),
+            format!("{z32}/pub/example.com/"),
+            format!("{z32}."),
+            // The lenient parser reads the other key out of these.
+            format!("{z32}.{another_key}"),
+            format!("{z32}@{another_key}"),
+            z32.to_uppercase(),
+        ] {
+            assert_eq!(
+                PublicKey::from_exact_z32(&other_form),
+                None,
+                "{other_form:?}"
+            );
+        }
     }
 
     #[test]
