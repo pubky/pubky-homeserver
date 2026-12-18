@@ -80,7 +80,7 @@ impl FileService {
         if entry.content_length > max_item_bytes {
             return too_large(entry);
         }
-        match self.read_blob(entry, max_item_bytes).await {
+        match self.opendal.read_up_to(&entry.path, max_item_bytes).await {
             Ok(Some(content)) => BatchReadOutcome::Found {
                 content_hash: hash(&content),
                 content_type: entry.content_type.clone(),
@@ -95,33 +95,6 @@ impl FileService {
                 BatchReadOutcome::Failed
             }
         }
-    }
-
-    /// The blob of `entry`, or `None` when it is longer than `max_item_bytes`.
-    ///
-    /// A read of exactly the length the entry records is the cheapest one a
-    /// backend serves, and its hash tells whether the entry still describes
-    /// the blob. When it does not, or that read fails, the blob is read
-    /// without relying on the entry.
-    async fn read_blob(
-        &self,
-        entry: &EntryEntity,
-        max_item_bytes: u64,
-    ) -> Result<Option<Bytes>, FileIoError> {
-        // A read of no bytes would not notice a blob that is missing or has
-        // grown.
-        if entry.content_length > 0 {
-            let recorded = self
-                .opendal
-                .read_prefix(&entry.path, entry.content_length)
-                .await;
-            if let Ok(content) = recorded {
-                if hash(&content) == entry.content_hash {
-                    return Ok(Some(content));
-                }
-            }
-        }
-        self.opendal.read_up_to(&entry.path, max_item_bytes).await
     }
 }
 

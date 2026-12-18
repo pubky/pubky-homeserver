@@ -588,6 +588,38 @@ mod tests {
         );
     }
 
+    /// The row describes a shorter file that the blob begins with, as after an
+    /// append the row missed: the whole blob is served, not that beginning.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_blob_that_extends_what_its_row_describes_is_served_whole() {
+        let env = Environment::new(|config| config.drive.batch_read.max_item_bytes = 6).await;
+        for path in ["/pub/whole.txt", "/pub/large.txt"] {
+            let content = if path == "/pub/whole.txt" {
+                "abcdef"
+            } else {
+                "abcdefg"
+            };
+            env.put(path, content.as_bytes()).await;
+            sqlx::query("UPDATE entries SET content_length = 3, content_hash = $1 WHERE path = $2")
+                .bind(hash(b"abc").as_bytes().to_vec())
+                .bind(path)
+                .execute(env.context.sql_db.pool())
+                .await
+                .unwrap();
+        }
+
+        let response = env
+            .batch_read(&[env.uri("/pub/whole.txt"), env.uri("/pub/large.txt")])
+            .await;
+
+        let whole = &response["items"][0];
+        assert_eq!(whole["body"], STANDARD.encode(b"abcdef"));
+        assert_eq!(whole["content_hash"], encoded_hash(b"abcdef"));
+        assert_eq!(whole["size"], 6);
+        assert_eq!(response["items"][1]["status"], "too_large");
+    }
+
     /// A delete removes the row before the blob, so a blob can be missing
     /// only when the row is on its way out or was left behind.
     #[tokio::test]
