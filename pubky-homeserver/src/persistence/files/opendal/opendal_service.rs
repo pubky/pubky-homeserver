@@ -16,7 +16,7 @@ use crate::{
     storage_config::{StorageConfigToml, StorageToml},
 };
 use bytes::Bytes;
-use futures_util::{stream::StreamExt, Stream, TryStreamExt};
+use futures_util::{stream::StreamExt, Stream};
 #[cfg(test)]
 use opendal::Buffer;
 use opendal::{Operator, Writer};
@@ -276,42 +276,28 @@ impl OpendalService {
         Ok((length, Box::new(stream)))
     }
 
-    /// The first `length` bytes of the stored blob, in one read of the
-    /// backend. Fails when the blob is shorter.
-    pub async fn read_prefix(&self, path: &EntryPath, length: u64) -> Result<Bytes, FileIoError> {
-        let content = self
-            .operator
-            .read_with(path.as_str())
-            .range(0..length)
-            .await?;
-        Ok(content.to_bytes())
-    }
-
     /// The whole stored blob, or `None` when it is longer than `max_length`.
     ///
-    /// One read of the backend, with no `stat` before it: the read stops as
-    /// soon as it has passed `max_length`, so a large blob costs little more
-    /// than a small one. The length being unknown, the filesystem backend
-    /// reads into a buffer of its default size, 2 MiB, whatever the blob's.
+    /// As [`get_sized_stream`](Self::get_sized_stream) does, a `stat` gives
+    /// the length and the read is of exactly that many bytes, conditional on
+    /// the ETag where the backend has one. A blob over `max_length` is not
+    /// read at all, and the backend sizes its buffer to the blob, not to a
+    /// default that suits large files.
     pub async fn read_up_to(
         &self,
         path: &EntryPath,
         max_length: u64,
     ) -> Result<Option<Bytes>, FileIoError> {
-        let mut chunks = self
-            .operator
-            .reader(path.as_str())
-            .await?
-            .into_stream(..)
-            .await?;
-        let mut content = Vec::new();
-        while let Some(chunk) = chunks.try_next().await? {
-            content.extend_from_slice(&chunk.to_bytes());
-            if content.len() as u64 > max_length {
-                return Ok(None);
-            }
+        let metadata = self.operator.stat(path.as_str()).await?;
+        let length = metadata.content_length();
+        if length > max_length {
+            return Ok(None);
         }
-        Ok(Some(Bytes::from(content)))
+        let mut read = self.operator.read_with(path.as_str()).range(0..length);
+        if let Some(etag) = metadata.etag() {
+            read = read.if_match(etag);
+        }
+        Ok(Some(read.await?.to_bytes()))
     }
 
     /// The size of the stored blob.
