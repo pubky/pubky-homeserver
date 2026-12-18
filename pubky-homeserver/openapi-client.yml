@@ -101,6 +101,7 @@ info:
 
     Operators can limit request counts per path and method, keyed by client IP
     or user. A limited request returns `429` with `Retry-After` in seconds.
+    IP-based limits apply per IPv4 address or IPv6 `/64` prefix.
     Storage requests match limits by their decoded, normalized storage path, so
     `/%70ub/file`, `/pub//file`, `/pub/./file` and
     `/storage/{user_z32}/pub/file` share the limits of `/pub/file`. Other

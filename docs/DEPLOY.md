@@ -48,8 +48,13 @@ The modes determine which client IP is used for IP-based rate limits:
 - `http_header` reads a configured single-IP header on each request from a
   trusted proxy. The proxy must overwrite the header with the client's IP.
 
-User-based limits remain separate. The `direct` and `proxy_protocol` modes
-ignore HTTP client identity headers.
+The `direct` and `proxy_protocol` modes ignore HTTP client identity headers.
+
+In all three modes, IP-based request limits and unauthenticated read
+bandwidth limits apply per IPv4 address or IPv6 `/64` prefix. IPv4-mapped
+IPv6 addresses share limits with their IPv4 equivalents. An IPv6 address
+in a request rule's `whitelist` exempts only that address from the rule.
+User-based limits remain separate.
 
 For HTTP header mode, edit `~/.pubky/config.toml`. Remove any existing
 `icann_client_identity` inline setting from `[drive]`, then add this table
@@ -71,8 +76,7 @@ In `http_header` mode, every request must contain exactly one header value:
 a bare IPv4 or IPv6 address, without a port. Missing, duplicate, or malformed
 values receive `400 Bad Request`, even on routes without IP limits.
 Address lists such as `X-Forwarded-For` chains are unsupported, and no other
-header is used as a fallback. IPv4-mapped IPv6 addresses share limits with
-their IPv4 equivalents.
+header is used as a fallback.
 
 For Cloudflare Tunnel, use `CF-Connecting-IP` as the header and trust only
 the local connector's source address. Keeping `direct` mode continues to

@@ -194,7 +194,7 @@ impl BandwidthState {
                 "Missing client address for rate limiting",
             )
         })?;
-        Ok(Some((LimitKey::Ip(*ip), limiter.clone())))
+        Ok(Some((LimitKey::for_client_network(*ip), limiter.clone())))
     }
 }
 
@@ -353,6 +353,31 @@ mod tests {
             GrantId::generate(),
             time::Timestamp::now().as_seconds() as u64 + 3600,
         ))
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn unauthenticated_reads_share_bandwidth_by_client_network() {
+        let defaults = DefaultQuotasToml {
+            unauthenticated_ip_rate_read: Some("1kb/m".parse().unwrap()),
+            ..Default::default()
+        };
+        let user_service = UserService::new(SqlDb::test_without_migrations().await);
+        let state = BandwidthState::new(user_service, defaults);
+
+        // Check one kilobyte at a time without waiting for the bucket to refill.
+        for (ip, allowed) in [
+            ("2001:db8:1:2::1", true),
+            ("2001:db8:1:2:8000::2", false),
+            ("2001:db8:1:3::1", true),
+            ("192.0.2.1", true),
+            ("::ffff:192.0.2.1", false),
+            ("192.0.2.2", true),
+        ] {
+            let client_ip = Ok(ip.parse().unwrap());
+            let (key, limiter) = state.ip_throttler(&client_ip).unwrap().unwrap();
+            assert_eq!(limiter.check_key(&key).is_ok(), allowed, "{ip}");
+        }
     }
 
     #[tokio::test]

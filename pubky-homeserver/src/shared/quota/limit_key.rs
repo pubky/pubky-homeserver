@@ -2,18 +2,29 @@ use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
 
+use ipnet::Ipv6Net;
 use pubky_common::crypto::PublicKey;
 
-/// The key to limit the quota on.
+/// A key used to match a whitelist entry or track quota usage.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LimitKey {
-    /// Limit on the user pubkey
+    /// The user's public key.
     User(PublicKey),
-    /// Limit on the ip address
+    /// The client's address for whitelist checks or its network for quota usage.
     Ip(IpAddr),
 }
 
 impl LimitKey {
+    /// Share a quota across an IPv6 /64 so rotating addresses within the
+    /// subnet doesn't give a client a fresh quota.
+    pub(crate) fn for_client_network(ip: IpAddr) -> Self {
+        let network = match ip.to_canonical() {
+            IpAddr::V4(ip) => ip.into(),
+            IpAddr::V6(ip) => Ipv6Net::new_assert(ip, 64).network().into(),
+        };
+        Self::Ip(network)
+    }
+
     /// Get the type of the limit key.
     pub fn get_type(&self) -> LimitKeyType {
         match self {
@@ -73,12 +84,13 @@ impl<'de> serde::Deserialize<'de> for LimitKey {
     }
 }
 
-/// The key type to limit the quota on.
+/// How requests are grouped for rate limiting.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LimitKeyType {
-    /// Limit on the user id    
+    /// Apply one quota per user public key.
     User,
-    /// Limit on the ip address
+    /// Apply one quota per IPv4 address or IPv6 `/64` prefix.
+    /// IPv4-mapped IPv6 addresses share the quota of their IPv4 equivalent.
     Ip,
 }
 
