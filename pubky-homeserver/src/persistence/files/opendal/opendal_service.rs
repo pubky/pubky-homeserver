@@ -266,6 +266,30 @@ impl OpendalService {
         Ok((length, Box::new(stream)))
     }
 
+    /// The whole stored blob, or `None` when it is longer than `max_length`.
+    ///
+    /// As [`get_sized_stream`](Self::get_sized_stream) does, a `stat` gives
+    /// the length and the read is of exactly that many bytes, conditional on
+    /// the ETag where the backend has one. A blob over `max_length` is not
+    /// read at all, and the backend sizes its buffer to the blob, not to a
+    /// default that suits large files.
+    pub async fn read_up_to(
+        &self,
+        path: &EntryPath,
+        max_length: u64,
+    ) -> Result<Option<Bytes>, FileIoError> {
+        let metadata = self.operator.stat(path.as_str()).await?;
+        let length = metadata.content_length();
+        if length > max_length {
+            return Ok(None);
+        }
+        let mut read = self.operator.read_with(path.as_str()).range(0..length);
+        if let Some(etag) = metadata.etag() {
+            read = read.if_match(etag);
+        }
+        Ok(Some(read.await?.to_bytes()))
+    }
+
     /// The size of the stored blob.
     pub async fn blob_length(&self, path: &EntryPath) -> Result<u64, FileIoError> {
         Ok(self.operator.stat(path.as_str()).await?.content_length())

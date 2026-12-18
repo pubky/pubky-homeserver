@@ -1,6 +1,6 @@
 use crate::persistence::files::FileIoError;
 use crate::persistence::sql::entry::EntryEntity;
-use crate::shared::{HttpError, HttpResult};
+use crate::shared::{content_hash_base64, HttpError, HttpResult};
 use crate::{
     client_server::{
         auth::{has_read_permission, AuthSession},
@@ -141,10 +141,7 @@ async fn list(
             }
             e => e.into(),
         })?;
-    let pubky_urls = entries
-        .iter()
-        .map(|entry| format!("pubky://{}", entry))
-        .collect::<Vec<_>>();
+    let pubky_urls = entries.iter().map(EntryPath::pubky_uri).collect::<Vec<_>>();
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -173,13 +170,7 @@ pub(crate) fn is_not_modified(headers: &HeaderMap, entry: &EntryEntity) -> bool 
         .get(header::IF_NONE_MATCH)
         .and_then(|h| h.to_str().ok())
     {
-        let current_etag = format!(
-            "\"{}\"",
-            base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                entry.content_hash.as_bytes()
-            )
-        );
+        let current_etag = format!("\"{}\"", content_hash_base64(&entry.content_hash));
         return request_etag
             .trim()
             .split(',')
@@ -199,13 +190,7 @@ pub(crate) fn not_modified_response(entry: &EntryEntity) -> HttpResult<Response<
         .status(StatusCode::NOT_MODIFIED)
         .header(
             header::ETAG,
-            format!(
-                "\"{}\"",
-                base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    entry.content_hash.as_bytes()
-                )
-            ),
+            format!("\"{}\"", content_hash_base64(&entry.content_hash)),
         )
         .header(
             header::LAST_MODIFIED,
@@ -241,15 +226,9 @@ impl EntryEntity {
         );
         headers.insert(
             header::ETAG,
-            format!(
-                "\"{}\"",
-                base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    self.content_hash.as_bytes()
-                )
-            )
-            .try_into()
-            .expect("base64 string is valid"),
+            format!("\"{}\"", content_hash_base64(&self.content_hash))
+                .try_into()
+                .expect("base64 string is valid"),
         );
         headers.insert(
             header::CACHE_CONTROL,
@@ -1089,7 +1068,6 @@ mod tests {
         let (_, _, server, public_key, _) = create_environment().await.unwrap();
 
         let malformed = [
-            "/storage".to_string(),
             "/storage/".to_string(),
             "/storage/short/pub/file.txt".to_string(),
             format!("/storage/pubky{}/pub/file.txt", public_key.z32()),

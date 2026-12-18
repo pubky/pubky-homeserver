@@ -1,5 +1,5 @@
 ---
-openapi: 3.1.0
+openapi: 3.2.0
 info:
   title: Pubky Homeserver Client API
   description: |-
@@ -58,7 +58,8 @@ info:
     `/storage/{user_z32}/{path}` accepts the WebDAV `LOCK` and `UNLOCK` methods
     (RFC 4918) on file paths, advertised as the `webdav-locks` feature. The
     deprecated owner-relative routes do not, but their writes obey locks the
-    same way. OpenAPI cannot list these methods, so they are described here.
+    same way. Both are listed as operations of that path; this section is the
+    contract they share with `PUT` and `DELETE`.
 
     `LOCK` takes an exclusive write lock on one file path, mapped or not, for the
     caller with write capability on it. `Timeout: Second-N` requests a lifetime
@@ -177,6 +178,7 @@ paths:
                 - path-addressed-storage
                 - grant-delegation
                 - webdav-locks
+                - batch-read
                 - websites
   "/signup_tokens/{token}":
     description: Only GET is supported. Unsupported methods return 405 with Allow set to GET.
@@ -657,6 +659,86 @@ paths:
               description: Cookie removal header
               schema:
                 type: string
+  "/storage":
+    description: Only QUERY is supported. Unsupported methods return 405 with Allow set to QUERY.
+    query:
+      tags:
+      - Data
+      summary: Read many small public files
+      description: |
+        Returns the content of many files in one response, for any users on
+        this homeserver. It saves a request per file when files are small, as
+        the records an event stream points at usually are. Supported when
+        `/info` lists `batch-read`.
+
+        `QUERY` (RFC 10008) is a safe, idempotent method that carries a body.
+        Browsers send a CORS preflight for it.
+
+        Every file reports its own `status`, so one that is missing or too
+        large does not fail the others. Items come back in request order, one
+        per distinct URI.
+
+        Only `/pub/` files are served, and no authentication is needed. Any
+        other path is reported as `forbidden`.
+
+        The server limits the files looked up per request (100 by default)
+        and the size of a file it returns (4096 bytes by default). Files past
+        the first limit are `deferred`: ask for them again in another
+        request. A file over the second is `too_large`.
+
+        The default rate limit is 10 requests per second per IP, with a burst
+        of 20.
+      operationId: batchRead
+      requestBody:
+        required: false
+        description: |
+          The files to read, one `pubky://{user_z32}{path}` URI per line, with
+          the user as a bare z32 key. The path must be normalized and must not
+          end in `/`. It is taken as written, with no percent-decoding. Empty
+          lines are skipped, and lines may end in `\n` or `\r\n`.
+
+          The body may be as long as the longest request of as many files as
+          the server looks up: about 101 KiB by default.
+        content:
+          text/plain:
+            schema:
+              type: string
+            example: |
+              pubky://o4dksfbqk85ogzdb5osziw6befigbuxmuxkuxq8434q89uj56uyy/pub/example.com/a.json
+              pubky://o4dksfbqk85ogzdb5osziw6befigbuxmuxkuxq8434q89uj56uyy/pub/example.com/b.json
+      responses:
+        '200':
+          description: One item per distinct URI, in request order
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/BatchReadResponse"
+              example:
+                items:
+                - uri: pubky://o4dksfbqk85ogzdb5osziw6befigbuxmuxkuxq8434q89uj56uyy/pub/example.com/a.json
+                  status: ok
+                  content_hash: r0NJufX5oaagQE3qNtzJSZvLJcmtwRK3zJqTyuQfMmI=
+                  content_type: application/json
+                  size: 13
+                  body: eyJhIjoiaGVsbG8ifQ==
+                - uri: pubky://o4dksfbqk85ogzdb5osziw6befigbuxmuxkuxq8434q89uj56uyy/pub/example.com/b.json
+                  status: not_found
+        '400':
+          description: A line is not a valid file URI, or the body is not
+            UTF-8. The message names the line by its number.
+        '413':
+          description: The request body is too large
+        '429':
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: integer
   "/storage/{user_z32}/{path}":
     parameters:
     - name: user_z32
@@ -936,6 +1018,106 @@ paths:
           description: The `If` header names a token that is not the live lock on this path.
         '423':
           description: The path is locked and the request carries no lock token.
+    additionalOperations:
+      LOCK:
+        tags:
+        - Data
+        summary: Lock a file path, or refresh a lock
+        description: |
+          Takes an exclusive write lock on one file path, mapped or not.
+          With the held token in `If`, refreshes that lock instead. The
+          authenticated user must match `user_z32` and have write capability
+          covering the storage path. See Locking.
+        operationId: lockPathAddressedEntry
+        security:
+        - bearerAuth: []
+        - cookieAuth: []
+        parameters:
+        - name: Timeout
+          in: header
+          required: false
+          description: The lifetime asked for, as `Second-N` or `Infinite`.
+            Capped at 60 seconds; 30 when absent.
+          schema:
+            type: string
+            example: Second-30
+        - name: If
+          in: header
+          required: false
+          description: The held lock token, for example
+            `(<opaquelocktoken:6b1a...>)`, to refresh that lock.
+          schema:
+            type: string
+        requestBody:
+          required: false
+          description: An optional WebDAV `lockinfo`, at most 16 KiB. Only an
+            `exclusive` `write` lock is granted. Not read on a refresh.
+          content:
+            application/xml:
+              schema:
+                type: string
+        responses:
+          '200':
+            description: Lock granted or refreshed.
+            headers:
+              Lock-Token:
+                description: The lock token, as `<opaquelocktoken:...>`. Sent
+                  when a lock is granted, not on a refresh.
+                schema:
+                  type: string
+              Timeout:
+                description: The granted lifetime, as `Second-N`.
+                schema:
+                  type: string
+            content:
+              application/xml:
+                schema:
+                  type: string
+                  description: A WebDAV `lockdiscovery` document.
+          '400':
+            description: Invalid owner public key or storage path, a directory
+              path, or a `lockinfo` asking for another kind of lock.
+          '401':
+            description: No valid session.
+          '403':
+            description: Insufficient permissions or path outside `pub/` and `priv/`.
+          '412':
+            description: The `If` header names no live lock on this path.
+          '413':
+            description: The `lockinfo` body is over 16 KiB.
+          '423':
+            description: Another live lock exists on this path.
+      UNLOCK:
+        tags:
+        - Data
+        summary: Release a lock
+        description: |
+          Releases the lock the token names. The authenticated user must
+          match `user_z32` and have write capability covering the storage
+          path. See Locking.
+        operationId: unlockPathAddressedEntry
+        security:
+        - bearerAuth: []
+        - cookieAuth: []
+        parameters:
+        - name: Lock-Token
+          in: header
+          required: true
+          description: The lock token, as `<opaquelocktoken:...>`.
+          schema:
+            type: string
+        responses:
+          '204':
+            description: Lock released.
+          '400':
+            description: Invalid owner public key or storage path, or a
+              missing or malformed `Lock-Token` header.
+          '401':
+            description: No valid session.
+          '403':
+            description: Insufficient permissions or path outside `pub/` and `priv/`.
+          '409':
+            description: No lock with this token exists on this path.
   "/{path}":
     parameters:
     - name: path
@@ -1618,6 +1800,63 @@ components:
         parent_id:
           type: string
           description: The parent grant's ID. Present only for child grants.
+    BatchReadResponse:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/BatchReadItem"
+    BatchReadItem:
+      type: object
+      required:
+      - uri
+      - status
+      properties:
+        uri:
+          type: string
+          description: The file, as `pubky://{user_z32}{path}`, as it was requested.
+        status:
+          type: string
+          description: |
+            - `ok`: the file is in `body`.
+            - `not_found`: no such file, or no such user on this homeserver.
+            - `too_large`: the file is over the size limit; read it with
+              `GET /storage/{user_z32}/{path}`.
+            - `deferred`: not looked at in this response; ask again.
+            - `forbidden`: the path is not readable.
+            - `error`: the file could not be read; ask again later.
+
+            Statuses may be added. Treat an unknown one as a failure of that
+            item.
+          examples:
+          - ok
+          - not_found
+          - too_large
+          - deferred
+          - forbidden
+          - error
+        content_hash:
+          type: string
+          description: |
+            Base64 of the content's BLAKE3 hash, in the encoding
+            `/events-stream` uses. Present for `ok` and `too_large`. For `ok`
+            it is the hash of `body`. For `too_large` it is the recorded hash,
+            which can describe older content than the file now holds.
+        content_type:
+          type: string
+          description: Present for `ok`.
+        size:
+          type: integer
+          format: int64
+          description: The content length in bytes. Present for `ok` and
+            `too_large`; for `too_large` it is the recorded length.
+        body:
+          type: string
+          contentEncoding: base64
+          description: The file content. Present for `ok`.
     SignupTokenResponse:
       type: object
       required:

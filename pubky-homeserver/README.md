@@ -99,6 +99,11 @@ pubky-homeserver --data-dir ~/.pubky
 capability. See [Private Storage](../docs/PRIVATE_STORAGE.md) for the full contract.
 Files can be locked for read-modify-write cycles with WebDAV `LOCK`/`UNLOCK`.
 
+`QUERY /storage`, with one `pubky://` URI per line of the body, reads many
+small public files in one request, for any users on the homeserver. Each file
+reports its own status, and `[drive.batch_read]` sets the limits. See the
+[Client API](openapi-client.yml).
+
 ## Caching and Proxies
 
 Private file reads (`GET`/`HEAD` with a `200` or `304`) are sent with

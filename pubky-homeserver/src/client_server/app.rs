@@ -15,7 +15,7 @@ use std::time::Duration;
 use axum::{
     http::{header::RETRY_AFTER, HeaderName, Method},
     middleware as axum_middleware,
-    routing::get,
+    routing::{any, get},
     Router,
 };
 use axum_server::{
@@ -40,7 +40,7 @@ use super::middleware::{
     trace::with_trace_layer,
     upload_idle_timeout,
 };
-use super::routes::{account, events, info, root, signup_tokens, tenants, website};
+use super::routes::{account, batch_read, events, info, root, signup_tokens, tenants, website};
 
 // Starts after client identification and any TLS handshake, and ends at request dispatch.
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -277,6 +277,11 @@ fn base() -> Router<AppState> {
             get(signup_tokens::get)
                 .head(reject_allow([Method::GET]))
                 .fallback(reject_allow([Method::GET])),
+        )
+        .route(
+            "/storage",
+            // QUERY is not in axum's method filter set.
+            any(batch_read::dispatch),
         )
         // Events
         .route("/events/", get(events::feed))
@@ -773,7 +778,7 @@ mod tests {
         response.assert_header(header::CONTENT_TYPE, "application/json");
         response.assert_header(header::CACHE_CONTROL, "no-store");
         response.assert_json(&serde_json::json!({
-            "features": ["path-addressed-storage", "grant-proof-logout", "grant-delegation", "webdav-locks", "websites"]
+            "features": ["path-addressed-storage", "grant-proof-logout", "grant-delegation", "webdav-locks", "batch-read", "websites"]
         }));
     }
 
