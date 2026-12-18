@@ -55,7 +55,7 @@ This triggers the release workflow. That's it -- CI handles the rest.
 When a `v*` tag is pushed, the [release workflow](.github/workflows/release.yml):
 
 1. **Validates** the tag is valid semver, and matches the version in `Cargo.toml`
-2. **Builds artifacts** for all platforms (linux-arm64, linux-amd64, windows-amd64, osx-arm64, osx-amd64)
+2. **Builds artifacts** for all platforms (linux-arm64, linux-amd64, windows-amd64, osx-arm64, osx-amd64), and Debian packages for the two Linux ones, which it installs to check that the homeserver runs
 3. **Creates a GitHub Release** with auto-generated release notes and attached artifacts
 4. **Publishes all crates to crates.io** via `cargo ws publish`
 5. **Publishes the npm package** to npmjs.com
