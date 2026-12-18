@@ -183,6 +183,13 @@ impl AppContext {
     /// `db_server` is the Postgres server to create the database on; see
     /// [`DatabaseMode::ephemeral`] for the fallbacks.
     ///
+    /// If `config.pkdns.dht_bootstrap_nodes` is unset, a placeholder node
+    /// replaces the mainnet ones and the relays are cleared, so a config that
+    /// does not choose a network stays off mainnet. Nothing listens on the
+    /// placeholder, so [`HomeserverApp::start`](crate::HomeserverApp::start)
+    /// fails on such a context when it publishes the homeserver's key; set the
+    /// bootstrap nodes to run the full app.
+    ///
     /// # Errors
     ///
     /// Returns [`AppContextBuildError::DatabaseResolution`] if
@@ -190,10 +197,13 @@ impl AppContext {
     /// built-in default, because ephemeral mode does not read it.
     #[cfg(any(test, feature = "testing"))]
     pub async fn new_ephemeral(
-        config: ConfigToml,
+        mut config: ConfigToml,
         keypair: Keypair,
         db_server: Option<ConnectionString>,
     ) -> Result<Self, AppContextBuildError> {
+        if config.pkdns.dht_bootstrap_nodes.is_none() {
+            config.pkdns.use_isolated_network();
+        }
         // Every config built from `config.default.toml` carries the default URL,
         // so only a different value shows the caller expected it to be used.
         if let Some(url) = &config.general.database_url {
@@ -448,6 +458,25 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("db_server"), "{message}");
         assert!(!message.contains("secret-password"), "{message}");
+    }
+
+    /// A config that leaves the network unset, such as the embedded defaults,
+    /// gets the placeholder node and no relays instead of mainnet.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn new_ephemeral_isolates_a_config_without_bootstrap_nodes() {
+        let mut config = ConfigToml::minimal_test_config();
+        config.pkdns.dht_bootstrap_nodes = None;
+        config.pkdns.dht_relay_nodes = ConfigToml::default().pkdns.dht_relay_nodes;
+
+        let context = AppContext::new_ephemeral(config, Keypair::random(), None)
+            .await
+            .expect("a config without bootstrap nodes should be isolated");
+
+        assert_eq!(
+            context.config_toml.pkdns,
+            ConfigToml::minimal_test_config().pkdns
+        );
     }
 
     /// Configs built from the embedded defaults carry the default
