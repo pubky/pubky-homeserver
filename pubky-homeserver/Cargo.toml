@@ -63,9 +63,9 @@ mime_guess = "2"
 
 # Update these pins together: adapter patch releases can change OpenDAL
 # compatibility.
-opendal = { version = "=0.59.5", features = ["services-fs"] }
-opendal-http-transport-reqwest = "=0.59.5"
-dav-server-opendalfs = "=0.7.11"
+opendal = { version = "=0.60.0", features = ["services-fs"] }
+opendal-http-transport-reqwest = "=0.60.0"
+dav-server-opendalfs = "=0.8.0"
 
 dav-server = "0.11"
 sea-query = { version = "1", features = ["with-time", "postgres-array"] }
