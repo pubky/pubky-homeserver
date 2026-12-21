@@ -4089,6 +4089,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "url",
+ "web-time",
  "zeroize",
 ]
 
@@ -4118,7 +4119,9 @@ dependencies = [
  "futures-util",
  "governor",
  "hex",
+ "hmac 0.13.0",
  "hostname-validator",
+ "http-body-util",
  "httpdate",
  "infer",
  "ipnet",
@@ -4158,6 +4161,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "xml",
 ]
 
 [[package]]
@@ -5494,6 +5498,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "uuid",
  "webpki-roots 0.26.11",
 ]
 
@@ -5575,6 +5580,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "uuid",
  "whoami",
 ]
 
@@ -5613,6 +5619,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "uuid",
  "whoami",
 ]
 
@@ -5639,6 +5646,7 @@ dependencies = [
  "time",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -6145,8 +6153,10 @@ checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
 dependencies = [
  "bitflags",
  "bytes",
+ "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "percent-encoding",
  "pin-project-lite",
  "tokio",

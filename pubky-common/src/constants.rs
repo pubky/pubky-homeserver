@@ -33,6 +33,10 @@ pub mod features {
     /// Homeserver accepts `DELETE /account` from a root grant session, which
     /// removes an account that holds no files.
     pub const ACCOUNT_DELETION: &str = "account-deletion";
+    /// Homeserver accepts pings for its users at `/inbox/...`: senders sign
+    /// each ping with a custom grant proof, recipients use their grant
+    /// session. See [`crate::inbox`].
+    pub const INBOX: &str = "inbox";
 }
 
 /// Local test network's hardcoded port numbers for local development.

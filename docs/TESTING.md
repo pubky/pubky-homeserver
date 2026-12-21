@@ -11,8 +11,11 @@ docker run --name pubky-postgres \
   -e POSTGRES_USER=postgres \
   -e POSTGRES_PASSWORD=postgres \
   -p 127.0.0.1:5432:5432 \
-  -d postgres:18
+  -d postgres:18 \
+  -c max_connections=300
 ```
+
+`max_connections=300` leaves room for the tests that run at the same time; see [Database connections](#database-connections).
 
 Then run tests with a test connection string:
 
@@ -22,6 +25,27 @@ TEST_PUBKY_CONNECTION_STRING='postgres://postgres:postgres@localhost:5432/postgr
 ```
 
 In test builds, each test automatically gets its own ephemeral `pubky_test_{uuid}` database on the configured server. Databases are cleaned up after each test.
+
+### Database connections
+
+Cargo runs one test per CPU core at a time, and each homeserver that a test starts holds 6 to 7 database connections. With 15 tests at a time, the end-to-end tests open up to 108 connections and the homeserver tests up to 95.
+
+PostgreSQL allows 100 connections by default. When the tests need more, PostgreSQL refuses connections, and tests fail with `500 Internal server error` or a database error.
+
+If your PostgreSQL instance already runs with the default, do one of the following:
+
+- Raise the limit, then restart PostgreSQL:
+
+  ```bash
+  psql 'postgres://postgres:postgres@localhost:5432/postgres' \
+    -c 'ALTER SYSTEM SET max_connections = 300'
+  ```
+
+- Run fewer tests at a time:
+
+  ```bash
+  cargo test -p e2e -- --test-threads=6
+  ```
 
 ## Automatic Database Cleanup
 

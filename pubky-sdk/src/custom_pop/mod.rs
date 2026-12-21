@@ -2,14 +2,12 @@
 //!
 //! Applications define the JSON data and validate its meaning, including any
 //! audience, challenge, freshness, replay protection, and authorization rules.
-
-mod proof;
-mod verifier;
+//! Create a proof with
+//! [`GrantSessionView::create_custom_pop`](crate::GrantSessionView::create_custom_pop).
 
 pub use crate::actors::CustomPopError;
-pub(crate) use proof::CustomPopClaims;
-pub use proof::{CUSTOM_POP_JWS_TYP, CustomPop};
-pub use verifier::{
-    CustomPopVerificationError, DEFAULT_CUSTOM_POP_CLOCK_SKEW, VerifiedCustomPop,
-    verify_custom_grant_pop,
+pub(crate) use pubky_common::auth::custom_pop::CustomPopClaims;
+pub use pubky_common::auth::custom_pop::{
+    CUSTOM_POP_JWS_TYP, CustomPop, CustomPopVerificationError, DEFAULT_CUSTOM_POP_CLOCK_SKEW,
+    VerifiedCustomPop, verify_custom_grant_pop,
 };

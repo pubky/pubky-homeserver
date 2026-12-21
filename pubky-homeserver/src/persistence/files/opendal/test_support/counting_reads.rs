@@ -1,4 +1,4 @@
-//! A layer that counts the reads a backend receives.
+//! A layer that counts the reads and stats a backend receives.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -10,16 +10,22 @@ use opendal::raw::{
 };
 use opendal::{Buffer, BytesRange, Capability, OperationContext, Result};
 
-/// Counts the reads that reach the backend underneath. Each one is a request
-/// of its own on an object store, so their count is what a download costs.
+/// Counts the reads and stats that reach the backend underneath. Each one is
+/// a request of its own on an object store, so their count is what a download
+/// or a listing costs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CountingReads {
     reads: Arc<AtomicUsize>,
+    stats: Arc<AtomicUsize>,
 }
 
 impl CountingReads {
     pub(crate) fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn stats(&self) -> usize {
+        self.stats.load(Ordering::SeqCst)
     }
 }
 
@@ -28,6 +34,7 @@ impl Layer for CountingReads {
         Arc::new(CountingReadsService {
             inner,
             reads: self.reads.clone(),
+            stats: self.stats.clone(),
         })
     }
 }
@@ -36,6 +43,7 @@ impl Layer for CountingReads {
 pub(crate) struct CountingReadsService {
     inner: Servicer,
     reads: Arc<AtomicUsize>,
+    stats: Arc<AtomicUsize>,
 }
 
 impl Service for CountingReadsService {
@@ -64,6 +72,7 @@ impl Service for CountingReadsService {
     }
 
     async fn stat(&self, ctx: &OperationContext, path: &str, args: OpStat) -> Result<RpStat> {
+        self.stats.fetch_add(1, Ordering::SeqCst);
         self.inner.stat(ctx, path, args).await
     }
 

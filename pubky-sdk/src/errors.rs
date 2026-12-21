@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use pubky_common::homeserver::InvalidHomeserverTarget;
+use pubky_common::{homeserver::InvalidHomeserverTarget, inbox::ErrorResponse};
 use thiserror::Error;
 
 // --- Client Configuration and Build Errors ---
@@ -409,6 +409,22 @@ impl RequestError {
             _ => None,
         }
     }
+
+    /// The stable code a [`Self::Server`] error carries in a JSON body of the
+    /// form `{"error": {"code": …}}`, such as `inbox_full`. The inbox routes
+    /// answer in this form; branch on the code instead of the message.
+    ///
+    /// `None` for a body in another form, and for a client that captures no
+    /// error bodies because its
+    /// [`max_error_body_bytes`](crate::PubkyHttpClientBuilder::max_error_body_bytes)
+    /// is 0.
+    pub fn error_code(&self) -> Option<String> {
+        let Self::Server { message, .. } = self else {
+            return None;
+        };
+        let body: ErrorResponse = serde_json::from_str(message).ok()?;
+        Some(body.error.code)
+    }
 }
 
 /// A specialized `Result` type for `pubky` operations.
@@ -449,6 +465,35 @@ impl_from_for_error!(reqwest::Error, Error::Request);
 #[cfg(test)]
 mod tests {
     use super::{RequestError, RequestErrorKind};
+
+    fn server_error(message: &str) -> RequestError {
+        RequestError::Server {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+
+    #[test]
+    fn a_server_error_with_a_json_error_body_has_its_code() {
+        let error = server_error(
+            r#"{"error":{"code":"inbox_full","message":"The recipient inbox has reached its capacity."}}"#,
+        );
+
+        assert_eq!(error.error_code().as_deref(), Some("inbox_full"));
+    }
+
+    #[test]
+    fn an_error_without_a_json_error_body_has_no_code() {
+        // A plain-text body, and what a client that captures no bodies reports.
+        for message in ["Too many requests", "Too Many Requests", ""] {
+            assert_eq!(server_error(message).error_code(), None, "{message:?}");
+        }
+        let not_from_the_server = RequestError::Validation {
+            message: r#"{"error":{"code":"inbox_full","message":"m"}}"#.into(),
+        };
+        assert_eq!(not_from_the_server.error_code(), None);
+    }
 
     #[test]
     fn request_categories_do_not_contain_diagnostics() {

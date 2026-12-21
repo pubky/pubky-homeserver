@@ -4,6 +4,7 @@
 //! This module embeds that file at compile-time, parses it once,
 //! and lets callers optionally layer their own TOML on top.
 
+use super::inbox_toml::{deserialize_inbox, InboxToml};
 #[cfg(any(test, feature = "testing"))]
 use super::storage_config::StorageConfigToml;
 use super::storage_config::StorageToml;
@@ -73,6 +74,8 @@ pub struct DriveToml {
     pub icann_client_identity: ClientIdentityToml,
     /// How the Pubky TLS listener determines the client address.
     pub pubky_client_identity: ClientIdentityToml,
+    /// Serve every user's public folder as a read-only WebDAV share under `/dav`.
+    pub webdav: bool,
     /// Per-path request-count rate limits, validated during deserialization.
     #[serde(deserialize_with = "deserialize_path_limits")]
     pub rate_limits: Vec<PathLimit>,
@@ -247,6 +250,10 @@ pub struct ConfigToml {
     pub metrics: MetricsToml,
     /// Peer‐to‐peer DHT / PKDNS settings (public endpoints, bootstrap, relays).
     pub pkdns: PkdnsToml,
+    /// Inbox settings: whether it runs, ping expiry, and its limits.
+    /// Validated during deserialization.
+    #[serde(default, deserialize_with = "deserialize_inbox")]
+    pub inbox: InboxToml,
     /// Logging configuration. If provided, the homeserver instance attempts to init
     /// global tracing:Subscriber. If environment variables are set, they override config settings
     pub logging: Option<LoggingToml>,
@@ -559,12 +566,15 @@ mod tests {
         assert_eq!(c.pkdns.dht_bootstrap_nodes, None);
         assert_eq!(c.pkdns.dht_request_timeout_ms, None);
         assert_eq!(c.pkdns.relay_request_timeout_ms, None);
-        assert_eq!(c.drive.rate_limits.len(), 3);
+        assert!(!c.drive.webdav);
+        assert_eq!(c.drive.rate_limits.len(), 4);
         assert_eq!(c.drive.rate_limits[0].path.0, "/signup_tokens/*");
         assert_eq!(c.drive.rate_limits[1].path.0, "/account");
         assert_eq!(c.drive.rate_limits[1].method.0, Method::GET);
         assert_eq!(c.drive.rate_limits[2].path.0, "/account");
         assert_eq!(c.drive.rate_limits[2].method.0, Method::DELETE);
+        assert_eq!(c.drive.rate_limits[3].path.0, "/pub/**");
+        assert_eq!(c.drive.rate_limits[3].method.0.as_str(), "PROPFIND");
         assert_eq!(c.default_quotas, DefaultQuotasToml::default());
         assert_eq!(c.storage.default_quota_mb, None);
         assert_eq!(c.storage.backend, StorageConfigToml::FileSystem);
@@ -712,7 +722,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
         let s = "[logging]\nlevel=\"trace\"\nmodule_levels = [ ]";
         let merged: ConfigToml = ConfigToml::from_str_with_defaults(s).unwrap();
         // Default rate limits should be preserved from defaults
-        assert_eq!(merged.drive.rate_limits.len(), 3);
+        assert_eq!(merged.drive.rate_limits.len(), 4);
         assert_eq!(merged.drive.rate_limits[0].path.0, "/signup_tokens/*");
         let expected_logging = Some(LoggingToml {
             level: LogLevel::from_str("trace").unwrap(),
@@ -757,6 +767,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
                 rate_limit("GET", "/account", "60r/m"),
                 rate_limit("DELETE", "/account", "10r/m"),
+                rate_limit("PROPFIND", "/pub/**", "120r/m"),
                 rate_limit("POST", "/session", "20r/m"),
             ]
         );
@@ -788,6 +799,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
             merged_rate_limits(raw),
             [
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
+                rate_limit("PROPFIND", "/pub/**", "120r/m"),
                 rate_limit("GET", "/account", "120r/m"),
                 rate_limit("GET", "/account", "5r/s"),
                 rate_limit("DELETE", "/account", "1r/m"),

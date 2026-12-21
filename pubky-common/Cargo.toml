@@ -1,6 +1,6 @@
 [package]
 name = "pubky-common"
-description = "Types and struct in common between Pubky client and homeserver"
+description = "Pubky protocol formats and primitives shared by the SDK and homeserver"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,6 +27,8 @@ pubky-timestamp = { version = "0.4", features = ["full"] }
 serde.workspace = true
 pkarr = { workspace = true, features = ["signed_packet"] }
 url.workspace = true
-serde_json.workspace = true
+# Parse floats in signed custom proof data exactly, not within 1 ULP.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+web-time = "1"
 base64.workspace = true
 percent-encoding.workspace = true

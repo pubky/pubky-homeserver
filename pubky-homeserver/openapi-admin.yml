@@ -327,6 +327,11 @@ paths:
     description: |
       Full WebDAV endpoint. In addition to GET/PUT/DELETE shown here, this route
       accepts any HTTP method (via `any()` handler) including PROPFIND, MKCOL, etc.
+      Except on a `PUT` or `PATCH` upload, a request body over 64 KiB returns
+      `413`, and one that takes over 30 seconds to arrive `408`. A `PROPFIND`,
+      `PROPPATCH` or `LOCK` body returns `400` if it contains a `DOCTYPE`, nests elements
+      more than 16 deep, holds more than 512 elements, or has more than 32
+      namespaces in scope on one element.
     get:
       tags:
       - Admin

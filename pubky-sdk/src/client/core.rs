@@ -353,8 +353,10 @@ impl PubkyHttpClientBuilder {
             #[cfg(not(target_arch = "wasm32"))]
             transport: super::http_targets::native::TransportResolver::new(),
 
-            #[cfg(target_arch = "wasm32")]
             request_timeout: self.request_timeout,
+
+            #[cfg(not(target_arch = "wasm32"))]
+            read_timeout: self.native_http.read_timeout,
 
             #[cfg(target_arch = "wasm32")]
             testnet_host: self.testnet_host.clone(),
@@ -402,6 +404,12 @@ impl PubkyHttpClientBuilder {
     ///
     /// The duration resets after every successful read. This detects stalled
     /// response bodies without imposing a total deadline on an active stream.
+    ///
+    /// It also bounds the time from sending a request until the response's
+    /// headers arrive, and no request can extend it. A request that waits for
+    /// the homeserver, such as an inbox fetch with a wait, therefore needs a
+    /// read timeout above its wait; see
+    /// [`InboxFetchOptions::wait`](crate::InboxFetchOptions::wait).
     pub fn read_timeout(&mut self, timeout: Duration) -> &mut Self {
         self.native_http.read_timeout = Some(timeout);
         self
@@ -555,9 +563,16 @@ pub struct PubkyHttpClient {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) transport: super::http_targets::native::TransportResolver,
 
-    /// Total deadline applied to each HTTP request (WASM only).
-    #[cfg(target_arch = "wasm32")]
+    /// Total deadline of each HTTP request. On native, reqwest applies it;
+    /// on WASM, the SDK sets it on each request. Kept so that a request that
+    /// waits for the homeserver can ask for a longer one.
     pub(crate) request_timeout: Option<Duration>,
+
+    /// Deadline of each HTTP read, which also bounds the wait for the
+    /// response's headers. Kept so that a request that waits for the
+    /// homeserver can tell whether it would run into it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) read_timeout: Option<Duration>,
 
     /// The hostname to use for testnet URL transformations (WASM only).
     #[cfg(target_arch = "wasm32")]

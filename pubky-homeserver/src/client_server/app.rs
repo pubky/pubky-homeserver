@@ -27,6 +27,7 @@ use pubky_common::auth::grant_session_responses::{
 };
 use std::{net::SocketAddr, sync::Arc};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use tower_cookies::CookieManagerLayer;
 use tower_http::cors::CorsLayer;
@@ -40,7 +41,8 @@ use super::middleware::{
     trace::with_trace_layer,
     upload_idle_timeout,
 };
-use super::routes::{account, events, info, root, signup_tokens, tenants, website};
+use super::routes::{account, dav, events, info, root, signup_tokens, tenants, website};
+use crate::shared::webdav::endpoint as dav_endpoint;
 
 // Starts after client identification and any TLS handshake, and ends at request dispatch.
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -91,6 +93,9 @@ pub struct ClientServer {
     pub(crate) pubky_tls_handle: Handle<SocketAddr>,
     pub(crate) pubky_tls_socket: SocketAddr,
     pubky_tls_task: JoinHandle<()>,
+
+    /// Ends long-lived requests, such as waiting inbox fetches, on shutdown.
+    requests_shutdown: CancellationToken,
 }
 
 impl ClientServer {
@@ -108,7 +113,9 @@ impl ClientServer {
     ) -> std::result::Result<Self, ClientServerBuildError> {
         // Validate both listeners before binding either socket.
         let drive = &context.config_toml.drive;
-        let router = Self::create_router(Arc::clone(&context))?;
+        let state = AppState::new(Arc::clone(&context));
+        let requests_shutdown = state.shutdown.clone();
+        let router = super::create_app(state)?;
         let (icann_router, icann_identity_acceptor) =
             configure_client_identity(router.clone(), &drive.icann_client_identity, "ICANN HTTP")?;
         let (pubky_router, pubky_identity_acceptor) =
@@ -131,9 +138,12 @@ impl ClientServer {
             pubky_tls_handle,
             pubky_tls_socket,
             pubky_tls_task,
+            requests_shutdown,
         })
     }
 
+    /// The router `start` serves, for tests that call it in process.
+    #[cfg(test)]
     pub(crate) fn create_router(
         context: Arc<AppContext>,
     ) -> std::result::Result<Router, ClientServerBuildError> {
@@ -212,6 +222,9 @@ impl ClientServer {
 
     /// Shutdown the http and tls servers.
     pub fn shutdown(&self) {
+        // Waiting inbox fetches would otherwise hold the graceful shutdown for
+        // up to 25 seconds, past its 5-second limit.
+        self.requests_shutdown.cancel();
         self.icann_http_handle
             .graceful_shutdown(Some(Duration::from_secs(5)));
         self.pubky_tls_handle
@@ -224,6 +237,9 @@ impl ClientServer {
     /// Unlike [`shutdown`](Self::shutdown), this returns only once both
     /// listeners have stopped.
     pub(crate) async fn drain(mut self, grace: Duration) {
+        // Waiting inbox fetches return at once, so they don't hold the drain
+        // for as long as they would have waited.
+        self.requests_shutdown.cancel();
         tokio::join!(
             drain_listener(&self.icann_http_handle, &mut self.icann_http_task, grace),
             drain_listener(&self.pubky_tls_handle, &mut self.pubky_tls_task, grace),
@@ -296,6 +312,7 @@ fn base() -> Router<AppState> {
 
 pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBuildError> {
     let auth_state = state.auth_state.clone();
+    let auth_state_for_inbox = state.auth_state.clone();
     let cors_headers = state.context.config_toml.drive.cors_headers;
     let request_rate_limit_layer = RequestRateLimitLayer::from_path_limits(
         state.context.config_toml.drive.rate_limits.clone(),
@@ -319,29 +336,73 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
             website::serve,
         ));
 
+    let inbox = state
+        .context
+        .inbox
+        .as_ref()
+        .map(|inbox| inbox.routers(auth_state_for_inbox, state.shutdown.clone()));
+    let (inbox_send, inbox_recipient) = match inbox {
+        Some(routers) => (routers.send, routers.recipient),
+        None => (Router::new(), Router::new()),
+    };
+
     let app = base()
         .merge(tenants::router(state.context.metrics.clone()))
         .with_state(state.clone())
         .merge(auth::base_router(auth_state.clone()))
         .merge(auth::tenant_router(auth_state))
-        .layer(middleware)
+        // Recipients fetch and acknowledge with a grant session, like any
+        // other request of a signed-in user.
+        .merge(inbox_recipient)
+        .layer(middleware.clone())
         // Keep feature discovery independent of authentication and database-backed quotas.
-        .route("/info", get(info::get).with_state(state.clone()));
+        .route("/info", get(info::get).with_state(state.clone()))
+        // A send authenticates itself with a signed proof, not a grant
+        // bearer, and the inbox applies its own limits to it.
+        .merge(inbox_send);
 
     // Resolve the target before tracing and authentication. Valid `/storage/...`
     // requests are therefore logged using their Pubky URL, and website requests
     // using their site file's (`website::resolve` replaces the tenant).
     let app = with_trace_layer(app)
-        .layer(axum_middleware::from_fn_with_state(state, website::resolve))
+        .layer(axum_middleware::from_fn_with_state(
+            state.clone(),
+            website::resolve,
+        ))
         .layer(axum_middleware::from_fn(RequestTenant::resolve));
 
-    if !cors_headers {
-        // A reverse proxy handles CORS. This also drops CORS on the Pubky TLS
-        // listener, which browsers can't reach directly.
+    // Keep CORS outermost so tenant-resolution errors are usable by browsers.
+    // When a reverse proxy handles CORS the layer is dropped, which also drops
+    // it on the Pubky TLS listener that browsers can't reach directly.
+    let app = if cors_headers {
+        app.layer(cors_layer())
+    } else {
+        app
+    };
+
+    if !state.context.config_toml.drive.webdav {
         return Ok(app);
     }
-    // Keep CORS outermost so tenant-resolution errors are usable by browsers.
-    Ok(app.layer(cors_layer()))
+
+    // WebDAV brings its own CORS and is merged beside the CORS-wrapped routes,
+    // not under them — see `dav_endpoint::with_cors`. It is anonymous, but it
+    // runs behind the REST routes' middleware so the configured request and
+    // bandwidth limits apply to it. Request-count limits match the storage
+    // path and their limiters are shared with REST, so a limit on `/pub/a`
+    // covers both routes. Bandwidth buckets are per route, so a client's read
+    // allowance on `/dav` is counted separately from its allowance on
+    // `/storage`.
+    let dav = dav::router(state).layer(middleware);
+    // As above: resolve the target before tracing and rate limiting, and keep
+    // CORS outermost, or leave it to the reverse proxy.
+    let dav_app = with_trace_layer(dav).layer(axum_middleware::from_fn(RequestTenant::resolve_dav));
+    let dav_app = if cors_headers {
+        dav_endpoint::with_cors(dav_app, dav::ACCESS)
+    } else {
+        dav_app
+    };
+
+    Ok(app.merge(dav_app))
 }
 
 /// Allows browser apps on every origin to call the homeserver.
@@ -786,7 +847,7 @@ mod tests {
         response.assert_header(header::CONTENT_TYPE, "application/json");
         response.assert_header(header::CACHE_CONTROL, "no-store");
         response.assert_json(&serde_json::json!({
-            "features": ["path-addressed-storage", "grant-proof-logout", "grant-delegation", "webdav-locks", "account-deletion", "websites"]
+            "features": ["path-addressed-storage", "grant-proof-logout", "grant-delegation", "webdav-locks", "account-deletion", "websites", "inbox"]
         }));
     }
 

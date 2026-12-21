@@ -4,6 +4,12 @@ A custom proof of possession (PoP) lets a grant session sign arbitrary JSON with
 its client key. The result contains both the original root-signed `grant` JWS and
 the client-signed `pop` JWS, so a recipient can verify the identity chain offline.
 Creation works with local and browser-held keys and needs no fresh bearer token.
+Custom proofs need a direct grant: a session backed by a child grant can't create
+one yet ([#887](https://github.com/pubky/pubky-homeserver/issues/887)).
+
+The verifier lives in `pubky-common`, as `pubky_common::auth::custom_pop`, so
+services can verify proofs without depending on the SDK. The SDK re-exports it
+as `pubky::custom_pop`.
 
 ## Rust
 

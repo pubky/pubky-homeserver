@@ -7,8 +7,8 @@ use axum::{
     Json,
 };
 use pubky_common::constants::features::{
-    ACCOUNT_DELETION, GRANT_DELEGATION, GRANT_PROOF_LOGOUT, PATH_ADDRESSED_STORAGE, WEBDAV_LOCKS,
-    WEBSITES,
+    ACCOUNT_DELETION, GRANT_DELEGATION, GRANT_PROOF_LOGOUT, INBOX, PATH_ADDRESSED_STORAGE,
+    WEBDAV_LOCKS, WEBSITES,
 };
 use serde::Serialize;
 
@@ -30,6 +30,9 @@ pub async fn get(State(state): State<AppState>) -> impl IntoResponse {
     ];
     if state.context.config_toml.drive.websites {
         features.push(WEBSITES);
+    }
+    if state.context.inbox.is_some() {
+        features.push(INBOX);
     }
     (
         StatusCode::OK,
