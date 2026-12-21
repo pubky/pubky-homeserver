@@ -187,7 +187,8 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
 - At most 64 waiting long polls per recipient across all their apps and
   devices. Beyond that, a new poll is rejected in the same way. Each waiting
   poll checks the database when it starts, when a ping to the recipient is
-  created or replaced, and when its wait ends. It doesn't
+  created or replaced, and when its wait ends. If a check is still running when
+  the wait ends, the poll checks once more after it finishes. It doesn't
   check in between, so an idle poll costs two queries however long it waits.
 - A recipient's polls that a ping woke check the database one at a time. A
   woken poll that finds nothing waits again, and that costs the recipient
@@ -203,7 +204,9 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
   therefore makes a waiting fetch check the database once a second, not five
   times. The second is measured from the last wake-up, not from the start of a
   fetch, so a receive loop that fetches again after a wake-up stays in the same
-  window. The ping is stored at once; only the wake-up is combined.
+  window. The ping is stored at once; only the wake-up is combined, and a fetch
+  that already finds a ping in the database isn't delayed. Each replica keeps
+  its own wake windows.
 
 ### Inboxes keep apps apart
 

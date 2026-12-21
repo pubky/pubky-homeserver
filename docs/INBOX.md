@@ -518,9 +518,11 @@ replace the newer one. Sign the latest ping again instead.
 Each homeserver has a default expiry, 7 days unless the operator changed it,
 and a maximum, 365 days unless changed. Omit `ttlSeconds` to use the default; a
 longer one is capped at the maximum, so check `expiresAt` in the response. The
-shortest expiry is 1 second.
-Choose a longer expiry when the recipient's app may stay offline for long and
-must still process the ping when it returns.
+shortest expiry is 1 second. The homeserver combines wake-ups for up to one
+second, so a ping with a one-second expiry can expire before a waiting fetch
+reads it, even while the recipient's app is online. Choose a longer expiry when
+the recipient must receive the ping, and an even longer one when their app may
+stay offline for long and must still process the ping when it returns.
 
 No expiry covers every absence. Pings are wake-up signals, not the record of
 what happened, so let your application catch up when it starts, for example by

@@ -32,13 +32,13 @@ use super::{
     Inbox,
 };
 
-/// Result of [`Inbox::fetch_pings`]: the pending pings and whether the fetch
-/// waited for one.
+/// Result of [`Inbox::fetch_pings`]: the pending pings and whether the caller
+/// must recheck the recipient's session before returning them.
 pub(super) struct FetchedPings {
     pub pings: Vec<PendingPing>,
-    /// True if the fetch waited for pings; callers must recheck the recipient's
-    /// session before returning pings from a wait.
-    pub waited: bool,
+    /// True if the request was allowed to wait; callers must recheck the
+    /// recipient's session because it can change while the fetch runs.
+    pub must_recheck_session: bool,
 }
 
 impl Inbox {
@@ -224,10 +224,11 @@ impl Inbox {
     /// for one to arrive if there are none.
     ///
     /// The fetch checks the database when it starts, when a notification for
-    /// the recipient wakes it, and once more when its wait ends. It doesn't
-    /// check in between: an idle wait then costs two queries however long it
-    /// is, and a ping whose notification was lost is found when the wait
-    /// ends, at the latest.
+    /// the recipient wakes it, and once more starting after its wait ends, so a
+    /// ping committed before the wait ended is found. It doesn't check in
+    /// between: an idle wait then costs two queries however long it is, and a
+    /// ping whose notification was lost is found when the wait ends, at the
+    /// latest.
     ///
     /// The wait ends early, with whatever is pending, when `shutdown` is
     /// cancelled. No database connection is held while waiting, and each
@@ -283,17 +284,27 @@ impl Inbox {
         let mut woken_check_turn: Option<WokenCheckTurn> = None;
 
         loop {
-            let pending = {
+            let (pending, started_after_wait_ended) = {
                 let _woken_check_turn = woken_check_turn.take();
                 let _query_slot = self.query_slots.acquire().await?;
-                repository::fetch_pending_pings(&self.db, recipient, query).await?
+                // A check that starts after the wait ended sees every ping
+                // committed before it ended. One that started before can miss
+                // a ping committed while it runs, so it isn't the last check.
+                let started_after_wait_ended =
+                    Instant::now() >= deadline || shutdown.is_cancelled();
+                let pending = repository::fetch_pending_pings(&self.db, recipient, query).await?;
+                (pending, started_after_wait_ended)
             };
-            let wait_is_over = Instant::now() >= deadline || shutdown.is_cancelled();
-            if !pending.is_empty() || wait_is_over {
+            if !pending.is_empty() || started_after_wait_ended {
                 return Ok(FetchedPings {
                     pings: pending,
-                    waited: long_poll_place.is_some(),
+                    must_recheck_session: !wait.is_zero(),
                 });
+            }
+            if Instant::now() >= deadline || shutdown.is_cancelled() {
+                // The wait ended while the check ran. One last check follows,
+                // now that it has ended.
+                continue;
             }
 
             let long_poll = match &mut long_poll_place {

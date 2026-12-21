@@ -320,9 +320,9 @@ async fn fetch_pings(
         )
         .await?;
 
-    if fetched.waited {
+    if fetched.must_recheck_session {
         // The session can be signed out or its grant revoked while the fetch
-        // waits. Such a session gets no pings.
+        // runs. Such a session gets no pings.
         routes
             .auth
             .grant_auth_service

@@ -7,7 +7,9 @@ use futures_util::future::join_all;
 use pubky_common::{capabilities::Capability, crypto::Keypair};
 use serde_json::{json, Value};
 
-use super::support::{inbox_path, ping, TestApp, TestRecipient, TestResponse, TestSender};
+use super::support::{
+    inbox_path, ping, TestApp, TestRecipient, TestResponse, TestSender, DEFAULT_INBOX,
+};
 use crate::client_server::inbox::{
     cleanup::delete_expired_pings,
     limits::{
@@ -29,6 +31,72 @@ async fn sender_and_recipient(app: &TestApp) -> (TestSender, TestRecipient) {
     let sender = TestSender::new();
     let recipient = app.sign_up_recipient().await;
     (sender, recipient)
+}
+
+/// Replaces `inbox_pings` with a view that sleeps before reading the real
+/// table, so a fetch's check outlasts its two-second wait. The view's snapshot
+/// is taken before the sleep, so a ping committed during it is invisible to
+/// that check.
+async fn delay_inbox_ping_queries(app: &TestApp) {
+    let pool = app.context.sql_db.pool();
+    sqlx::query("ALTER TABLE inbox_pings RENAME TO inbox_pings_real")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE VIEW inbox_pings AS
+         SELECT p.*
+         FROM (
+             SELECT 1 AS one
+             WHERE (SELECT pg_sleep(2.1)) IS NOT NULL
+         ) AS delay
+         CROSS JOIN LATERAL (SELECT * FROM inbox_pings_real) AS p",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Waits until a fetch's check is running against the delayed view.
+async fn wait_for_fetch_query(app: &TestApp) {
+    let pool = app.context.sql_db.pool();
+    let running = async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND state = 'active'
+                   AND query LIKE 'SELECT row_id, sender_pubky%'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if count > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the fetch's check is running");
+}
+
+/// Stores a ping in `recipient`'s [`DEFAULT_INBOX`] without a notification.
+async fn store_ping_in_real_table(app: &TestApp, recipient: &TestRecipient) {
+    sqlx::query(
+        "INSERT INTO inbox_pings_real (sender_pubky, recipient_pubky, path, revision,
+                                       received_at, expires_at,
+                                       origin_network_hash, origin_site_hash)
+         VALUES ($1, $2, $3, gen_random_uuid(), now(), now() + interval '1 hour',
+                 decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'))",
+    )
+    .bind(Keypair::random().public_key().z32())
+    .bind(recipient.identity())
+    .bind(inbox_path(DEFAULT_INBOX))
+    .execute(app.context.sql_db.pool())
+    .await
+    .unwrap();
 }
 
 /// The paths of the pings in a fetch response, in order.
@@ -1139,6 +1207,90 @@ async fn a_waiting_fetch_wakes_when_a_ping_arrives() {
         .expect("the notification wakes the fetch")
         .unwrap();
     assert_eq!(response.body["pings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_fetch_checks_again_when_a_check_crosses_the_wait_deadline() {
+    let app = Arc::new(TestApp::new().await);
+    let recipient = app.sign_up_recipient().await;
+    delay_inbox_ping_queries(&app).await;
+    let waiting = tokio::spawn({
+        let app = Arc::clone(&app);
+        let grant_token = recipient.grant_token.clone();
+        async move { app.fetch(&grant_token, "wait=2").await }
+    });
+    wait_for_fetch_query(&app).await;
+    store_ping_in_real_table(&app, &recipient).await;
+
+    let response = tokio::time::timeout(Duration::from_secs(6), waiting)
+        .await
+        .expect("the follow-up check finishes the fetch")
+        .unwrap();
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(paths_of(&response.body), [inbox_path(DEFAULT_INBOX)]);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_fetch_rechecks_its_session_after_a_check_crosses_the_wait_deadline() {
+    let app = Arc::new(TestApp::new().await);
+    let recipient = app.sign_up_recipient().await;
+    delay_inbox_ping_queries(&app).await;
+    let waiting = tokio::spawn({
+        let app = Arc::clone(&app);
+        let grant_token = recipient.grant_token.clone();
+        async move { app.fetch(&grant_token, "wait=2").await }
+    });
+    wait_for_fetch_query(&app).await;
+    store_ping_in_real_table(&app, &recipient).await;
+
+    let revocation = app
+        .request(
+            Method::DELETE,
+            "/auth/grant/session",
+            Some(&recipient.grant_token),
+            None,
+        )
+        .await;
+    assert!(revocation.status.is_success(), "{}", revocation.body);
+
+    let response = tokio::time::timeout(Duration::from_secs(6), waiting)
+        .await
+        .expect("the follow-up check finishes the fetch")
+        .unwrap();
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[pubky_test_utils::test]
+async fn a_fetch_rechecks_its_session_when_a_non_empty_check_crosses_the_wait_deadline() {
+    let app = Arc::new(TestApp::new().await);
+    let recipient = app.sign_up_recipient().await;
+    delay_inbox_ping_queries(&app).await;
+    store_ping_in_real_table(&app, &recipient).await;
+    let waiting = tokio::spawn({
+        let app = Arc::clone(&app);
+        let grant_token = recipient.grant_token.clone();
+        async move { app.fetch(&grant_token, "wait=2").await }
+    });
+    wait_for_fetch_query(&app).await;
+
+    let revocation = app
+        .request(
+            Method::DELETE,
+            "/auth/grant/session",
+            Some(&recipient.grant_token),
+            None,
+        )
+        .await;
+    assert!(revocation.status.is_success(), "{}", revocation.body);
+
+    let response = tokio::time::timeout(Duration::from_secs(4), waiting)
+        .await
+        .expect("the first check finishes the fetch")
+        .unwrap();
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

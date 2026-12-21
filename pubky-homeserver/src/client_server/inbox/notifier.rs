@@ -213,9 +213,11 @@ impl PingNotifier {
     }
 
     fn wake_recipient(&self, recipient: &str) {
-        let now = Instant::now();
         let timer = {
             let mut subscribers = self.lock_subscribers();
+            // Read the clock under the lock, so waiting for the lock can't
+            // let the next wake-up come sooner than the interval after this one.
+            let now = Instant::now();
             let Subscribers {
                 next_wake_generation,
                 by_recipient,
@@ -508,12 +510,11 @@ mod tests {
         subscription.notified().now_or_never().is_some()
     }
 
-    /// Lets spawned timers register, then moves past the coalescing interval
-    /// and lets the timers at its end run.
+    /// Lets spawned timers register, then waits past the coalescing interval
+    /// so the timers at its end run. Sleeping with paused time advances it only
+    /// after the runtime has polled the spawned timers.
     async fn end_coalescing_interval() {
-        tokio::task::yield_now().await;
-        tokio::time::advance(WAKE_COALESCE_INTERVAL).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(WAKE_COALESCE_INTERVAL + Duration::from_millis(1)).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -628,6 +629,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_trailing_wake_fires_at_the_original_windows_deadline() {
+        let notifier = PingNotifier::default();
+        let recipient = random_identity();
+        let subscription = notifier.subscribe(&recipient);
+
+        notifier.wake_recipient(&recipient.z32());
+        assert!(was_woken(&subscription));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        notifier.wake_recipient(&recipient.z32());
+        assert!(!was_woken(&subscription), "the replacement waits");
+
+        tokio::time::sleep(Duration::from_millis(101)).await;
+        assert!(
+            was_woken(&subscription),
+            "the replacement wakes at the original window's deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_old_expiry_timer_does_not_forget_a_new_wake_window() {
         let notifier = PingNotifier::default();
         let recipient = random_identity();
@@ -635,11 +655,12 @@ mod tests {
 
         notifier.wake_recipient(&recipient.z32());
         assert!(was_woken(&subscription));
+        let old_generation = notifier.lock_subscribers().wake_windows[&recipient.z32()].generation;
         tokio::time::advance(WAKE_COALESCE_INTERVAL).await;
         notifier.wake_recipient(&recipient.z32());
         assert!(was_woken(&subscription), "the ping after the window wakes");
-        tokio::task::yield_now().await;
 
+        expire_wake(&notifier.subscribers, &recipient.z32(), old_generation);
         notifier.wake_recipient(&recipient.z32());
         assert!(
             !was_woken(&subscription),
@@ -651,6 +672,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stale_trailing_wake_does_nothing() {
+        let notifier = PingNotifier::default();
+        let recipient = random_identity();
+        let subscription = notifier.subscribe(&recipient);
+
+        notifier.wake_recipient(&recipient.z32());
+        assert!(was_woken(&subscription));
+        notifier.wake_recipient(&recipient.z32());
+        let stale_generation = notifier.lock_subscribers().wake_windows[&recipient.z32()]
+            .scheduled_trailing_wake
+            .expect("the replacement scheduled a trailing wake");
+
+        // Let the window expire without running its spawned timer, then start a
+        // new window with an immediate wake.
+        notifier
+            .lock_subscribers()
+            .wake_windows
+            .get_mut(&recipient.z32())
+            .unwrap()
+            .last_wake -= WAKE_COALESCE_INTERVAL;
+        notifier.wake_recipient(&recipient.z32());
+        assert!(was_woken(&subscription));
+
+        wake_trailing(&notifier.subscribers, &recipient.z32(), stale_generation);
+        assert!(
+            !was_woken(&subscription),
+            "the stale timer doesn't wake the new window's fetches"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_later_ping_wakes_again_after_the_interval() {
         let notifier = PingNotifier::default();
         let recipient = random_identity();
@@ -659,7 +711,7 @@ mod tests {
         notifier.wake_recipient(&recipient.z32());
         assert!(was_woken(&subscription));
 
-        tokio::time::advance(WAKE_COALESCE_INTERVAL).await;
+        end_coalescing_interval().await;
         notifier.wake_recipient(&recipient.z32());
         assert!(was_woken(&subscription));
     }
