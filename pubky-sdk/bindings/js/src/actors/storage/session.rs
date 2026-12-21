@@ -260,7 +260,8 @@ impl SessionStorage {
                 retried = true;
                 continue;
             }
-            return super::utils::check_web_http_status(response, limit).await;
+            super::utils::check_web_http_status(response, limit).await?;
+            return Ok(());
         }
     }
 }

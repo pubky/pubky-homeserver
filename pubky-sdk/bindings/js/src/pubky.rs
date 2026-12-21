@@ -289,15 +289,11 @@ impl Pubky {
         unchecked_return_type = "\"supported\" | \"unsupported\" | \"unknown\""
     )]
     pub async fn grant_delegation_support(&self, user_public_key: &PublicKey) -> String {
-        match self
-            .0
-            .grant_delegation_support(user_public_key.as_inner())
-            .await
-        {
-            pubky::FeatureSupport::Supported => "supported",
-            pubky::FeatureSupport::Unsupported => "unsupported",
-            pubky::FeatureSupport::Unknown => "unknown",
-        }
+        feature_support_name(
+            self.0
+                .grant_delegation_support(user_public_key.as_inner())
+                .await,
+        )
         .to_owned()
     }
 
@@ -403,5 +399,14 @@ impl Pubky {
             self.0.client().clone(),
             homeserver.as_inner(),
         ))
+    }
+}
+
+/// A feature check's answer as the bindings return it.
+pub(crate) fn feature_support_name(support: pubky::FeatureSupport) -> &'static str {
+    match support {
+        pubky::FeatureSupport::Supported => "supported",
+        pubky::FeatureSupport::Unsupported => "unsupported",
+        pubky::FeatureSupport::Unknown => "unknown",
     }
 }

@@ -72,8 +72,13 @@ pub use actors::{PublicStorage, SessionStorage};
 pub use errors::{BuildError, CredentialRefreshError, Error, Result};
 
 // Export common types and constants
+#[doc(hidden)]
+pub use crate::actors::storage::batch_read::{
+    BATCH_READ_RESPONSE_LABEL, BatchReadRequest, MAX_BATCH_READ_BYTES,
+};
 #[doc(inline)]
 pub use crate::actors::storage::{
+    batch_read::BatchReadItem,
     list::ListBuilder,
     lock::StorageLock,
     resource::{IntoPubkyResource, IntoResourcePath, resolve_pubky},

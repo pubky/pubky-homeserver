@@ -1,5 +1,9 @@
 // js/src/client/storage/public.rs
+#[cfg(target_arch = "wasm32")]
+use super::batch_read::BatchReadOptions;
 use super::stats::ResourceStats;
+#[cfg(target_arch = "wasm32")]
+use js_sys::Array;
 use js_sys::Uint8Array;
 use serde::Serialize;
 use tsify::Ts;
@@ -7,6 +11,8 @@ use wasm_bindgen::prelude::*;
 use web_sys::Response;
 
 use crate::js_error::{JsResult, serialize_ts};
+use crate::pubky::feature_support_name;
+use crate::wrappers::keys::PublicKey;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_ADDRESS: &'static str =
@@ -128,5 +134,79 @@ impl PublicStorage {
             Some(stats) => Ok(Some(serialize_ts(&ResourceStats::from(stats))?)),
             None => Ok(None),
         }
+    }
+
+    /// Read many small public files from one homeserver in a single request.
+    ///
+    /// Sends one `QUERY /storage` to `homeserver` and resolves with one item per
+    /// address, in the order given. The files may belong to any users of that
+    /// homeserver. Unlike `get`, the homeserver is the one named here, not the
+    /// one each owner's record points to, so a crawler can read from the
+    /// homeserver whose event stream listed the files.
+    ///
+    /// The call is one request and nothing more: it does not split a long list,
+    /// ask again for `deferred` files, fetch `too_large` ones, or fall back to
+    /// `get`. Check {@link PublicStorage.batchReadSupport} first.
+    ///
+    /// @param {PublicKey} homeserver The homeserver to read from.
+    /// @param {Address[]} addresses Files, not directories.
+    /// @param {BatchReadOptions=} options `signal` and `priority` for the fetch.
+    /// @returns {Promise<BatchReadItem[]>}
+    /// @throws {PubkyError} What goes wrong with the request, not with one file:
+    /// - `RequestError` with `data.reason` `"InvalidRequest"` for an address that
+    ///   cannot be sent, and `InvalidInput` for a bad option.
+    /// - `RequestError` with `data.statusCode` for a refusal: 429 when rate
+    ///   limited, with `data.retryAfter` when the homeserver sent one; an error
+    ///   status such as 405 from a homeserver without batch reads; 413 for more
+    ///   addresses than it accepts.
+    /// - `RequestError` when the homeserver cannot be reached, the request is
+    ///   aborted, or the response is over 16 MiB or not a batch read response.
+    /// - `PkarrError` when the homeserver's record cannot be resolved.
+    /// @example
+    /// const items = await pubky.publicStorage.getManyFrom(homeserver, addresses, { signal });
+    /// for (const item of items) {
+    ///   if (item.status === "ok") console.log(item.content.length);
+    /// }
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = "getManyFrom", unchecked_return_type = "BatchReadItem[]")]
+    pub async fn get_many_from(
+        &self,
+        homeserver: &PublicKey,
+        #[wasm_bindgen(unchecked_param_type = "Address[]")] addresses: Vec<String>,
+        options: Option<BatchReadOptions>,
+    ) -> JsResult<Array> {
+        let batch = pubky::BatchReadRequest::new(addresses)?;
+        if batch.is_empty() {
+            return Ok(Array::new());
+        }
+        let (request, error_limit) = self
+            .0
+            .prepare_get_many_from(homeserver.as_inner(), &batch)
+            .await?;
+        let response = super::batch_read::send(&request, options).await?;
+        let response = super::utils::check_web_http_status(response, error_limit).await?;
+        let body = super::utils::read_web_body(
+            response,
+            pubky::MAX_BATCH_READ_BYTES,
+            pubky::BATCH_READ_RESPONSE_LABEL,
+        )
+        .await?;
+        super::batch_read::items_to_js(batch.decode(&body)?)
+    }
+
+    /// Whether a homeserver serves batch reads, to choose between
+    /// {@link PublicStorage.getManyFrom} and one `get` per file.
+    ///
+    /// `unknown` means the homeserver gave no usable answer, so the check can be
+    /// retried. Answers are cached for a short time.
+    ///
+    /// @param {PublicKey} homeserver
+    /// @returns {Promise<"supported" | "unsupported" | "unknown">}
+    #[wasm_bindgen(
+        js_name = "batchReadSupport",
+        unchecked_return_type = "\"supported\" | \"unsupported\" | \"unknown\""
+    )]
+    pub async fn batch_read_support(&self, homeserver: &PublicKey) -> String {
+        feature_support_name(self.0.batch_read_support(homeserver.as_inner()).await).to_owned()
     }
 }

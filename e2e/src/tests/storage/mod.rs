@@ -1,4 +1,5 @@
 mod authorization;
+mod batch_read;
 mod legacy_put_get_delete;
 mod listing;
 mod locks;

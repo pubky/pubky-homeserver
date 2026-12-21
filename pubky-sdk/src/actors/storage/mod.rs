@@ -1,3 +1,4 @@
+pub mod batch_read;
 pub mod core;
 #[cfg(feature = "json")]
 pub mod json;

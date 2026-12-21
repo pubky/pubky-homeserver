@@ -621,6 +621,27 @@ await pub.list(
 
 Use `get()` when you need the raw `Response` for streaming or custom parsing.
 
+Batch read: many small public files from one homeserver in one request.
+
+```js
+// `homeserver` is the PublicKey of the homeserver to read from, which can
+// differ from the one a user's record points to.
+if ((await pub.batchReadSupport(homeserver)) === "supported") {
+  const items = await pub.getManyFrom(
+    homeserver,
+    [`pubky://${userPk}/pub/example.com/a.json`, `pubky://${userPk}/pub/example.com/b.json`],
+    { signal, priority: "low" } // optional fetch options
+  );
+  // One item per address, in the same order.
+  for (const item of items) {
+    if (item.status === "ok") console.log(item.contentType, item.content); // Uint8Array
+    // other statuses: "not_found" | "too_large" | "deferred" | "forbidden" | "error"
+  }
+}
+```
+
+`getManyFrom` sends one request. It does not split long lists, retry, or fall back to `get`: a refused request, such as a `429` (see `error.data.retryAfter`), rejects the call for the caller to pace.
+
 #### SessionStorage (read/write)
 
 ```js
