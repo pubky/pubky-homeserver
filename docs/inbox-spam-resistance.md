@@ -197,6 +197,11 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
   many polls it has waiting and however many pings arrive. Without this, an
   account had up to 64 in line, and the accounts it takes to keep every
   recipient's fetches waiting were that much fewer.
+- A recipient's waiting fetches wake at most once a second. A ping or
+  replacement inside that second is remembered, and the fetches wake once more
+  when it ends. A sender replacing its pending ping five times a second
+  therefore makes the recipient's receive loops fetch once a second, not five
+  times. The ping is stored at once; only the wake-up is combined.
 
 ### Inboxes keep apps apart
 

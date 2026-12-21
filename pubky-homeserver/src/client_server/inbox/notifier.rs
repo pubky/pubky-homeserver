@@ -8,6 +8,12 @@
 //! Notifications sent while the listener connection is down are lost. So
 //! whenever the listener is connected again, it wakes every waiting fetch;
 //! see [`PingNotifier::wake_all_gradually`].
+//!
+//! A recipient's waiting fetches are woken at most once per
+//! [`WAKE_COALESCE_INTERVAL`]. A ping or replacement inside that window is
+//! remembered, and the fetches are woken once more when the window ends.
+//! Senders can replace their pending pings several times a second; coalescing
+//! the hints bounds how often that makes the recipient's receive loops fetch.
 
 use std::{
     collections::HashMap,
@@ -20,12 +26,19 @@ use sqlx::{
     postgres::{PgListener, PgPoolOptions},
     PgPool,
 };
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{
+    sync::Notify,
+    task::JoinHandle,
+    time::{sleep, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::client_server::inbox::metrics::{InboxMetrics, ListenerError};
 
 pub(crate) const PING_CHANNEL: &str = "inbox_pings";
+
+/// How long a recipient's waiting fetches stay quiet after a wake-up.
+const WAKE_COALESCE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long to wait before each attempt to connect the listener again.
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -47,7 +60,19 @@ pub(crate) struct PingNotifier {
 #[derive(Default)]
 struct Subscribers {
     next_id: u64,
-    by_recipient: HashMap<String, HashMap<u64, Arc<Notify>>>,
+    by_recipient: HashMap<String, RecipientSubscribers>,
+}
+
+#[derive(Default)]
+struct RecipientSubscribers {
+    subscriptions: HashMap<u64, Arc<Notify>>,
+    /// When this recipient's waiting fetches were last woken.
+    last_wake: Option<Instant>,
+    /// The generation of the trailing wake-up that is scheduled, if any.
+    scheduled_trailing_wake: Option<u64>,
+    /// Incremented for each scheduled trailing wake-up, so a timer that was
+    /// replaced before it fired doesn't wake the fetches.
+    wake_generation: u64,
 }
 
 /// A registration to be woken when the recipient may have a new ping.
@@ -101,6 +126,7 @@ impl PingNotifier {
             .by_recipient
             .entry(recipient.z32())
             .or_default()
+            .subscriptions
             .insert(id, Arc::clone(&notify));
 
         PingSubscription {
@@ -117,7 +143,7 @@ impl PingNotifier {
         self.lock_subscribers()
             .by_recipient
             .values()
-            .map(HashMap::len)
+            .map(|recipient| recipient.subscriptions.len())
             .sum()
     }
 
@@ -169,12 +195,43 @@ impl PingNotifier {
     }
 
     fn wake_recipient(&self, recipient: &str) {
-        let subscribers = self.lock_subscribers();
-        let Some(recipient_subscriptions) = subscribers.by_recipient.get(recipient) else {
-            return;
+        let now = Instant::now();
+        let trailing = {
+            let mut subscribers = self.lock_subscribers();
+            let Some(recipient_subscribers) = subscribers.by_recipient.get_mut(recipient) else {
+                return;
+            };
+            let wait = recipient_subscribers.last_wake.and_then(|last_wake| {
+                let elapsed = now.saturating_duration_since(last_wake);
+                (elapsed < WAKE_COALESCE_INTERVAL).then(|| WAKE_COALESCE_INTERVAL - elapsed)
+            });
+            match wait {
+                None => {
+                    recipient_subscribers.last_wake = Some(now);
+                    recipient_subscribers.scheduled_trailing_wake = None;
+                    wake_subscriptions(&recipient_subscribers.subscriptions);
+                    None
+                }
+                Some(wait) => {
+                    if recipient_subscribers.scheduled_trailing_wake.is_some() {
+                        None
+                    } else {
+                        recipient_subscribers.wake_generation =
+                            recipient_subscribers.wake_generation.wrapping_add(1);
+                        let generation = recipient_subscribers.wake_generation;
+                        recipient_subscribers.scheduled_trailing_wake = Some(generation);
+                        Some((wait, generation))
+                    }
+                }
+            }
         };
-        for notify in recipient_subscriptions.values() {
-            notify.notify_one();
+        if let Some((wait, generation)) = trailing {
+            let subscribers = Arc::clone(&self.subscribers);
+            let recipient = recipient.to_owned();
+            tokio::spawn(async move {
+                sleep(wait).await;
+                wake_trailing(&subscribers, &recipient, generation);
+            });
         }
     }
 
@@ -192,7 +249,7 @@ impl PingNotifier {
             .lock_subscribers()
             .by_recipient
             .values()
-            .flat_map(HashMap::values)
+            .flat_map(|recipient| recipient.subscriptions.values())
             .cloned()
             .collect();
         tokio::spawn(async move {
@@ -221,12 +278,33 @@ impl PingSubscription {
 impl Drop for PingSubscription {
     fn drop(&mut self) {
         let mut subscribers = lock(&self.subscribers);
-        if let Some(recipient_subscriptions) = subscribers.by_recipient.get_mut(&self.recipient) {
-            recipient_subscriptions.remove(&self.id);
-            if recipient_subscriptions.is_empty() {
+        if let Some(recipient_subscribers) = subscribers.by_recipient.get_mut(&self.recipient) {
+            recipient_subscribers.subscriptions.remove(&self.id);
+            if recipient_subscribers.subscriptions.is_empty() {
                 subscribers.by_recipient.remove(&self.recipient);
             }
         }
+    }
+}
+
+/// Wakes the recipient's trailing wake-up if its timer is still the current
+/// one. A timer replaced by an immediate wake-up or a newer timer exits.
+fn wake_trailing(subscribers: &Arc<Mutex<Subscribers>>, recipient: &str, generation: u64) {
+    let mut subscribers = lock(subscribers);
+    let Some(recipient_subscribers) = subscribers.by_recipient.get_mut(recipient) else {
+        return;
+    };
+    if recipient_subscribers.scheduled_trailing_wake != Some(generation) {
+        return;
+    }
+    recipient_subscribers.scheduled_trailing_wake = None;
+    recipient_subscribers.last_wake = Some(Instant::now());
+    wake_subscriptions(&recipient_subscribers.subscriptions);
+}
+
+fn wake_subscriptions(subscriptions: &HashMap<u64, Arc<Notify>>) {
+    for notify in subscriptions.values() {
+        notify.notify_one();
     }
 }
 
@@ -317,6 +395,46 @@ mod tests {
     /// Whether the subscription was woken since this was last asked.
     fn was_woken(subscription: &PingSubscription) -> bool {
         subscription.notified().now_or_never().is_some()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wakes_inside_the_interval_are_coalesced_into_one_trailing_wake() {
+        let notifier = PingNotifier::default();
+        let recipient = random_identity();
+        let subscription = notifier.subscribe(&recipient);
+
+        notifier.wake_recipient(&recipient.z32());
+        assert!(was_woken(&subscription), "the first ping wakes at once");
+
+        notifier.wake_recipient(&recipient.z32());
+        notifier.wake_recipient(&recipient.z32());
+        assert!(
+            !was_woken(&subscription),
+            "replacement pings wait in the interval"
+        );
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(WAKE_COALESCE_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert!(was_woken(&subscription), "the interval ends with one wake");
+        assert!(
+            !was_woken(&subscription),
+            "several pings cause only one trailing wake"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_ping_wakes_again_after_the_interval() {
+        let notifier = PingNotifier::default();
+        let recipient = random_identity();
+        let subscription = notifier.subscribe(&recipient);
+
+        notifier.wake_recipient(&recipient.z32());
+        assert!(was_woken(&subscription));
+
+        tokio::time::advance(WAKE_COALESCE_INTERVAL).await;
+        notifier.wake_recipient(&recipient.z32());
+        assert!(was_woken(&subscription));
     }
 
     #[tokio::test(start_paused = true)]
