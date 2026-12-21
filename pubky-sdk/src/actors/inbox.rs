@@ -714,12 +714,14 @@ mod tests {
 
         // The wait alone isn't enough: connecting and the response take time too.
         let too_short = check_read_timeout_allows(wait, Some(wait));
-        assert!(
-            matches!(
-                too_short,
-                Err(Error::Request(RequestError::Validation { .. }))
-            ),
-            "{too_short:?}"
+        let message = match too_short {
+            Err(Error::Request(RequestError::Validation { message })) => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            message,
+            "an inbox fetch that waits 3s needs a client read timeout of at least 13s, \
+             and this client's is 3s: wait less, or raise the read timeout"
         );
         check_read_timeout_allows(wait, Some(outlasting_the_wait)).unwrap();
         check_read_timeout_allows(wait, None).unwrap();

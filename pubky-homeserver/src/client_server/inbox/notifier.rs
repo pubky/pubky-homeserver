@@ -9,7 +9,7 @@
 //! whenever the listener is connected again, it wakes every waiting fetch;
 //! see [`PingNotifier::wake_all_gradually`].
 //!
-//! A recipient's waiting fetches are woken at most once per
+//! Pings wake a recipient's waiting fetches at most once per
 //! [`WAKE_COALESCE_INTERVAL`]. A ping or replacement inside that window is
 //! remembered, and the fetches are woken once more when the window ends.
 //! Senders can replace their pending pings several times a second; coalescing
@@ -29,7 +29,7 @@ use sqlx::{
 use tokio::{
     sync::Notify,
     task::JoinHandle,
-    time::{sleep, Instant},
+    time::{sleep_until, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -60,6 +60,9 @@ pub(crate) struct PingNotifier {
 #[derive(Default)]
 struct Subscribers {
     next_id: u64,
+    /// The generation handed to the next trailing wake-up. It never resets,
+    /// so a timer of a dropped subscription can't match a newer one.
+    next_wake_generation: u64,
     by_recipient: HashMap<String, RecipientSubscribers>,
 }
 
@@ -70,9 +73,6 @@ struct RecipientSubscribers {
     last_wake: Option<Instant>,
     /// The generation of the trailing wake-up that is scheduled, if any.
     scheduled_trailing_wake: Option<u64>,
-    /// Incremented for each scheduled trailing wake-up, so a timer that was
-    /// replaced before it fired doesn't wake the fetches.
-    wake_generation: u64,
 }
 
 /// A registration to be woken when the recipient may have a new ping.
@@ -195,41 +195,48 @@ impl PingNotifier {
     }
 
     fn wake_recipient(&self, recipient: &str) {
-        let now = Instant::now();
         let trailing = {
             let mut subscribers = self.lock_subscribers();
-            let Some(recipient_subscribers) = subscribers.by_recipient.get_mut(recipient) else {
+            let Subscribers {
+                next_wake_generation,
+                by_recipient,
+                ..
+            } = &mut *subscribers;
+            let Some(recipient_subscribers) = by_recipient.get_mut(recipient) else {
                 return;
             };
-            let wait = recipient_subscribers.last_wake.and_then(|last_wake| {
-                let elapsed = now.saturating_duration_since(last_wake);
-                (elapsed < WAKE_COALESCE_INTERVAL).then(|| WAKE_COALESCE_INTERVAL - elapsed)
-            });
-            match wait {
+            let now = Instant::now();
+            let deadline = recipient_subscribers
+                .last_wake
+                .map(|last_wake| last_wake + WAKE_COALESCE_INTERVAL);
+            let wait_until = match deadline {
+                Some(deadline) if now < deadline => Some(deadline),
+                _ => None,
+            };
+            match wait_until {
                 None => {
                     recipient_subscribers.last_wake = Some(now);
                     recipient_subscribers.scheduled_trailing_wake = None;
                     wake_subscriptions(&recipient_subscribers.subscriptions);
                     None
                 }
-                Some(wait) => {
+                Some(deadline) => {
                     if recipient_subscribers.scheduled_trailing_wake.is_some() {
                         None
                     } else {
-                        recipient_subscribers.wake_generation =
-                            recipient_subscribers.wake_generation.wrapping_add(1);
-                        let generation = recipient_subscribers.wake_generation;
+                        let generation = next_wake_generation.wrapping_add(1);
+                        *next_wake_generation = generation;
                         recipient_subscribers.scheduled_trailing_wake = Some(generation);
-                        Some((wait, generation))
+                        Some((deadline, generation))
                     }
                 }
             }
         };
-        if let Some((wait, generation)) = trailing {
+        if let Some((deadline, generation)) = trailing {
             let subscribers = Arc::clone(&self.subscribers);
             let recipient = recipient.to_owned();
             tokio::spawn(async move {
-                sleep(wait).await;
+                sleep_until(deadline).await;
                 wake_trailing(&subscribers, &recipient, generation);
             });
         }
@@ -460,6 +467,7 @@ mod tests {
         let first = notifier.subscribe(&recipient);
         let second = notifier.subscribe(&recipient);
         assert_eq!(notifier.subscription_count(), 2);
+        notifier.wake_recipient(&recipient.z32());
 
         drop(first);
         drop(second);

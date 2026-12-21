@@ -24,8 +24,7 @@ use crate::{
 /// equal inboxes are equal strings.
 ///
 /// The database's triggers that delete an inbox's pings when it is deleted
-/// match the same
-/// file name; see the migration `m20261201_create_inbox`.
+/// match the same file name; see the migration `m20261201_create_inbox`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct InboxPath(StoragePath);
 
