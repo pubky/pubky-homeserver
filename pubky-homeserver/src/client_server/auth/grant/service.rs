@@ -97,7 +97,6 @@ impl GrantAuthService {
         let grant = self.verify_grant_and_pop(grant_jws, pop_jws).await?;
         let mut tx = self.sql_db.pool().begin().await?;
         let user = self.lock_grant_owner(&grant.iss, &mut tx).await?;
-        Self::require_issued_since_signup(&grant.jti, grant.iat, &user, &mut tx).await?;
         let new_grant = NewGrant::direct(&grant, user.id);
         Self::store_grant(&new_grant, uexecutor!(tx)).await?;
         self.mint_session(&grant, tx).await
@@ -506,34 +505,6 @@ impl GrantAuthService {
             })
     }
 
-    /// Refuse a grant on first use if it was signed before its owner's
-    /// current account was created.
-    ///
-    /// Deleting an account removes its grants and their revocations with it, so
-    /// once the same key signs up again, an old grant, revoked or not, would
-    /// pass as a first use. Comparing `iat` with the signup time refuses it
-    /// without keeping anything about the deleted account. [`POP_MAX_AGE_SECS`]
-    /// of slack covers a signer clock behind the homeserver's, so a sign-in
-    /// right after signup still works. A grant this account already stored
-    /// keeps working: the row is only looked up when the times disagree.
-    async fn require_issued_since_signup(
-        grant_id: &GrantId,
-        iat: u64,
-        user: &UserEntity,
-        tx: &mut Transaction<'static, Postgres>,
-    ) -> Result<(), AuthServiceError> {
-        let signed_up_at = user.created_at.as_utc().unix_timestamp();
-        let iat = i64::try_from(iat).unwrap_or(i64::MAX);
-        if iat.saturating_add(POP_MAX_AGE_SECS as i64) >= signed_up_at {
-            return Ok(());
-        }
-        match GrantRepository::get_by_id(grant_id, uexecutor!(*tx)).await {
-            Ok(stored) if stored.user_id == user.id => Ok(()),
-            Ok(_) | Err(sqlx::Error::RowNotFound) => Err(AuthServiceError::GrantPredatesAccount),
-            Err(e) => Err(e.into()),
-        }
-    }
-
     /// Verify the grant has not been revoked. A not-yet-stored grant passes (first use).
     async fn check_grant_not_revoked(&self, grant: &GrantClaims) -> Result<(), AuthServiceError> {
         let is_revoked = GrantRepository::is_revoked(&grant.jti, &mut self.sql_db.pool().into())
@@ -782,45 +753,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AuthServiceError::UserNotFound));
-    }
-
-    /// A grant signed before the account existed was made for an earlier
-    /// account with the same key, deleted since, so it must not sign in. One
-    /// signed within the clock-skew allowance of signup still does.
-    #[tokio::test]
-    #[pubky_test_utils::test]
-    async fn create_grant_session_refuses_grants_older_than_the_account() {
-        let service = test_service().await;
-        let (user_kp, _user_id) = create_test_user(&service).await;
-        let hs_pubkey = service.homeserver_public_key();
-        let now = Timestamp::now().as_seconds() as u64;
-
-        for (age, accepted) in [
-            (POP_MAX_AGE_SECS + 60, false),
-            (POP_MAX_AGE_SECS - 60, true),
-        ] {
-            let client_kp = Keypair::random();
-            let grant = GrantClaims {
-                iss: user_kp.public_key(),
-                client_id: ClientId::new("test.app").unwrap(),
-                caps: vec![Capability::root()],
-                cnf: client_kp.public_key(),
-                jti: GrantId::generate(),
-                iat: now - age,
-                exp: now + 3600,
-            };
-            let (grant_jws, pop_jws) = sign_grant_claims(&user_kp, &client_kp, &hs_pubkey, &grant);
-            let result = service.create_grant_session(&grant_jws, &pop_jws).await;
-            if accepted {
-                result.unwrap();
-            } else {
-                let err = result.unwrap_err();
-                assert!(
-                    matches!(err, AuthServiceError::GrantPredatesAccount),
-                    "{err:?}"
-                );
-            }
-        }
     }
 
     #[tokio::test]

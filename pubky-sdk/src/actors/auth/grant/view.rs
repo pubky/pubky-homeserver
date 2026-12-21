@@ -171,6 +171,11 @@ impl<'a> GrantSessionView<'a> {
     /// Drop it, and any persisted copy. Signing up again with the same key
     /// creates a fresh, empty account.
     ///
+    /// Grants are signed by the key, not the account. If the key signs up
+    /// again on the same homeserver, any unexpired grant issued before the
+    /// delete, including a revoked one, is accepted on first use and its app
+    /// signs back in. Revoke such grants again after signing up if that matters.
+    ///
     /// # Errors
     /// - `401` for invalid auth, `403` without write permission on the root scope.
     /// - `409 Conflict` if files remain; the account is unchanged. Delete them

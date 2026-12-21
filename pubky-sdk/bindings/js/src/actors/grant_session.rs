@@ -107,6 +107,10 @@ impl GrantSession {
     /// On success every session of the account is gone, this one included:
     /// further calls with it fail with `401`. Drop it and any persisted copy.
     ///
+    /// Grants are signed by the key, not the account. If the key signs up
+    /// again on the same homeserver, any unexpired grant issued before the
+    /// delete, including a revoked one, is accepted on first use.
+    ///
     /// @returns {Promise<void>}
     #[wasm_bindgen(js_name = "deleteAccount")]
     pub async fn delete_account(&self) -> JsResult<()> {

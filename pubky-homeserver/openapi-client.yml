@@ -616,8 +616,10 @@ paths:
         grants, grant sessions, events and WebDAV locks. Every session of the
         account, the calling one included, then gets `401`. Signing up again
         with the same key creates a new, empty account with default quota.
-        Grants signed more than 180 seconds before the new account was created
-        are refused with `401`, so the old account's grants don't carry over.
+        Grants are signed by the key, not the account: an unexpired grant
+        issued before the delete, including one that was revoked, is accepted
+        again by the new account on first use. To end an app's access for
+        good, let its grant expire or revoke it again after signing up.
 
         Requires a grant (bearer) session with write permission (`w`) on the
         root scope (`/`), such as `/:rw`; cookie sessions get `401`. Disabled
