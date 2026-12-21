@@ -2,6 +2,24 @@
 
 See [README.md](README.md) for the repository layout and project overview.
 
+## Scope
+
+This repository is for running a homeserver and talking to one. Decide where a
+change belongs before writing it:
+
+- `pubky` ([pubky-sdk](pubky-sdk)) is the homeserver SDK: everything a user or
+  app needs to manage an account and its data on a homeserver. Its JS/WASM
+  bindings live in [pubky-sdk/bindings/js](pubky-sdk/bindings/js).
+- [pubky-homeserver](pubky-homeserver) is the server that answers the SDK's
+  account and storage requests. HTTP behaviour, storage and server-side auth
+  are fixed here.
+- [pubky-common](pubky-common) holds the protocol's formats and primitives that
+  the two share. New code belongs there when another implementation would have
+  to match it; otherwise prefer the crate that uses it.
+- General key resolution (signed packets, DHT, relays) belongs in
+  [pkarr](https://github.com/pubky/pkarr). The SDK only publishes and resolves
+  which homeserver a key uses.
+
 ## Principles
 
 - Code should never prevent the user from exercising the
