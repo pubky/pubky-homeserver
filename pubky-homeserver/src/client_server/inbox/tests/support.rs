@@ -177,7 +177,7 @@ impl TestApp {
     }
 
     /// Creates a user of this homeserver, signs them in with a root grant
-    /// session, as an app would, and opens their inbox [`DEFAULT_INBOX`].
+    /// session, as an app would, and creates their inbox [`DEFAULT_INBOX`].
     pub async fn sign_up_recipient(&self) -> TestRecipient {
         let root = Keypair::random();
         self.context
@@ -187,22 +187,22 @@ impl TestApp {
             .unwrap();
         let grant_token = self.grant_session(&root).await;
         let recipient = TestRecipient { root, grant_token };
-        self.open_inbox(&recipient, &inbox_path(DEFAULT_INBOX))
+        self.create_inbox(&recipient, &inbox_path(DEFAULT_INBOX))
             .await;
         recipient
     }
 
-    /// Opens the inbox at `marker_path` by writing its `.inbox` file, as the
+    /// Creates the inbox at `marker_path` by writing its `.inbox` file, as the
     /// recipient's app does.
-    pub async fn open_inbox(&self, recipient: &TestRecipient, marker_path: &str) {
+    pub async fn create_inbox(&self, recipient: &TestRecipient, marker_path: &str) {
         let response = self
             .storage(recipient, Method::PUT, marker_path, Body::empty())
             .await;
         assert!(response.status.is_success(), "{}", response.body);
     }
 
-    /// Closes the inbox at `marker_path` by deleting its `.inbox` file.
-    pub async fn close_inbox(&self, recipient: &TestRecipient, marker_path: &str) {
+    /// Deletes the inbox at `marker_path` by deleting its `.inbox` file.
+    pub async fn delete_inbox(&self, recipient: &TestRecipient, marker_path: &str) {
         let response = self
             .storage(recipient, Method::DELETE, marker_path, Body::empty())
             .await;
@@ -466,7 +466,7 @@ pub(super) fn ping_proof_data(homeserver: &PublicKey, ping: &Value) -> Value {
 /// The app directory the tests' inboxes are in.
 pub(super) const APP_DIRECTORY: &str = "/pub/test.app/";
 
-/// The inbox [`TestApp::sign_up_recipient`] opens.
+/// The inbox [`TestApp::sign_up_recipient`] creates.
 pub(super) const DEFAULT_INBOX: &str = "s1";
 
 /// The marker path of the inbox `name` in [`APP_DIRECTORY`].

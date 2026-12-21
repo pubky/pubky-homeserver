@@ -372,7 +372,7 @@ async fn turn_to_check_after_a_ping(
 /// from one origin can exceed them by up to the number of sends in progress; see
 /// [`repository::count_pending_pings`].
 ///
-/// The ping's inbox must be open: a `.inbox` marker file of an enabled user
+/// The ping's inbox must exist: a `.inbox` marker file of an enabled user
 /// of this homeserver. Disabled users can still read and acknowledge their
 /// pings, but receive no new ones, as they can read and delete their files
 /// but not write.
@@ -412,7 +412,7 @@ async fn store_ping_in(
     ping: &PingSubmission,
 ) -> Result<(AcceptedPing, SendOutcome), SendError> {
     repository::lock_capacity(transaction, &ping.sender, &ping.recipient).await?;
-    if !repository::inbox_is_open(transaction, &ping.recipient, &ping.inbox).await? {
+    if !repository::inbox_exists(transaction, &ping.recipient, &ping.inbox).await? {
         return Err(SendError::NoInbox);
     }
 

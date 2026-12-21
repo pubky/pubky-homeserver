@@ -24,7 +24,7 @@ use crate::shared::quota::{GlobPattern, HttpMethod, LimitKeyType, PathLimit};
 /// seconds, was woken.
 const WELL_BEFORE_THE_WAIT_ENDS: Duration = Duration::from_secs(2);
 
-/// A new sender, and a new recipient signed in with an open inbox.
+/// A new sender, and a new recipient signed in with a created inbox.
 async fn sender_and_recipient(app: &TestApp) -> (TestSender, TestRecipient) {
     let sender = TestSender::new();
     let recipient = app.sign_up_recipient().await;
@@ -573,7 +573,7 @@ async fn a_full_inbox_rejects_new_pings_but_accepts_replacements_and_other_inbox
     })
     .await;
     let recipient = app.sign_up_recipient().await;
-    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    app.create_inbox(&recipient, &inbox_path("s2")).await;
     let first = TestSender::new();
     let second = TestSender::new();
     let third = TestSender::new();
@@ -633,7 +633,7 @@ async fn a_recipients_inboxes_together_hold_at_most_the_recipient_limit() {
     .await;
     let (sender, recipient) = sender_and_recipient(&app).await;
     for name in ["s2", "s3"] {
-        app.open_inbox(&recipient, &inbox_path(name)).await;
+        app.create_inbox(&recipient, &inbox_path(name)).await;
     }
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
     send_ok(&app, &sender, &ping(&recipient, "s2", "x")).await;
@@ -656,7 +656,7 @@ async fn pings_count_against_the_network_they_are_sent_from() {
     let sender = TestSender::new();
     let other_sender = TestSender::new();
     for name in ["a", "b", "c", "d", "e"] {
-        app.open_inbox(&recipient, &inbox_path(name)).await;
+        app.create_inbox(&recipient, &inbox_path(name)).await;
         let response = app
             .send_ping_from("198.51.100.7", &sender, &ping(&recipient, name, "x"))
             .await;
@@ -687,7 +687,7 @@ async fn a_sender_holds_at_most_the_sender_limit_across_recipients() {
     let sender = TestSender::new();
     let first_recipient = app.sign_up_recipient().await;
     let second_recipient = app.sign_up_recipient().await;
-    app.open_inbox(&first_recipient, &inbox_path("s2")).await;
+    app.create_inbox(&first_recipient, &inbox_path("s2")).await;
     send_ok(&app, &sender, &ping(&first_recipient, "s1", "x")).await;
     send_ok(&app, &sender, &ping(&second_recipient, "s1", "x")).await;
 
@@ -848,7 +848,7 @@ async fn a_recipient_found_full_takes_replacements_but_stays_full_for_a_moment()
     .await;
     let recipient = app.sign_up_recipient().await;
     for name in ["s2", "s3"] {
-        app.open_inbox(&recipient, &inbox_path(name)).await;
+        app.create_inbox(&recipient, &inbox_path(name)).await;
     }
     let sender = TestSender::new();
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
@@ -882,7 +882,7 @@ async fn a_recipient_found_full_takes_replacements_but_stays_full_for_a_moment()
 async fn an_inbox_found_full_stays_full_for_a_moment_and_other_inboxes_take_pings() {
     let app = TestApp::with_inbox_config(|inbox| inbox.max_pending_per_inbox = 1).await;
     let recipient = app.sign_up_recipient().await;
-    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    app.create_inbox(&recipient, &inbox_path("s2")).await;
     send_ok(&app, &TestSender::new(), &ping(&recipient, "s1", "x")).await;
 
     // This new ping is counted, which finds the inbox at its limit.
@@ -1265,7 +1265,7 @@ async fn a_waiting_fetch_beyond_the_apps_limit_is_rejected_after_it_checked_its_
     let app = Arc::new(TestApp::new().await);
     let (sender, recipient) = sender_and_recipient(&app).await;
     let recipient = Arc::new(recipient);
-    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    app.create_inbox(&recipient, &inbox_path("s2")).await;
     send_ok(&app, &sender, &ping(&recipient, "s2", "x")).await;
     let polls: Vec<_> = (0..MAX_LONG_POLLS_PER_GRANT)
         .map(|_| {
@@ -1303,7 +1303,7 @@ async fn a_fetch_that_a_ping_to_another_inbox_wakes_keeps_waiting() {
     let app = Arc::new(TestApp::new().await);
     let (sender, recipient) = sender_and_recipient(&app).await;
     let recipient = Arc::new(recipient);
-    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    app.create_inbox(&recipient, &inbox_path("s2")).await;
     let waiting_on_s1 = tokio::spawn({
         let app = Arc::clone(&app);
         let recipient = Arc::clone(&recipient);
@@ -1596,7 +1596,7 @@ async fn a_sender_can_only_send_to_inboxes_its_grant_may_write() {
 
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
     for path in ["/pub/other.app/.inbox", "/priv/test.app/.inbox"] {
-        app.open_inbox(&recipient, path).await;
+        app.create_inbox(&recipient, path).await;
         let rejected = app
             .send_ping(
                 &sender,
@@ -1626,7 +1626,7 @@ async fn an_app_fetches_only_from_the_inboxes_its_grant_may_read() {
         next_to_the_readable_directory,
     ];
     for path in inboxes {
-        app.open_inbox(&recipient, path).await;
+        app.create_inbox(&recipient, path).await;
         send_ok(
             &app,
             &sender,
@@ -1722,22 +1722,22 @@ async fn long_polls_are_limited_per_app() {
 
 #[tokio::test]
 #[pubky_test_utils::test]
-async fn a_ping_needs_an_open_inbox_and_closing_it_deletes_its_pings() {
+async fn a_ping_needs_a_created_inbox_and_deleting_it_deletes_its_pings() {
     let app = TestApp::new().await;
     let (sender, recipient) = sender_and_recipient(&app).await;
 
-    let unopened = app.send_ping(&sender, &ping(&recipient, "s2", "x")).await;
-    assert_eq!(unopened.status, StatusCode::NOT_FOUND);
-    assert_eq!(unopened.error_code(), "inbox_not_found");
+    let missing = app.send_ping(&sender, &ping(&recipient, "s2", "x")).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.error_code(), "inbox_not_found");
 
-    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    app.create_inbox(&recipient, &inbox_path("s2")).await;
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
     send_ok(&app, &sender, &ping(&recipient, "s2", "x")).await;
     // Rewriting a marker keeps the inbox's pings.
-    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    app.create_inbox(&recipient, &inbox_path("s2")).await;
     assert_eq!(app.count_rows("inbox_pings").await, 2);
 
-    app.close_inbox(&recipient, &inbox_path("s2")).await;
+    app.delete_inbox(&recipient, &inbox_path("s2")).await;
 
     let paths: Vec<Value> = app
         .pending(&recipient)
@@ -1747,8 +1747,8 @@ async fn a_ping_needs_an_open_inbox_and_closing_it_deletes_its_pings() {
         .collect();
     assert_eq!(paths, [json!(inbox_path("s1"))]);
     assert_eq!(app.count_rows("inbox_pings").await, 1);
-    let closed = app.send_ping(&sender, &ping(&recipient, "s2", "x")).await;
-    assert_eq!(closed.error_code(), "inbox_not_found");
+    let deleted = app.send_ping(&sender, &ping(&recipient, "s2", "x")).await;
+    assert_eq!(deleted.error_code(), "inbox_not_found");
 }
 
 #[tokio::test]
@@ -1838,7 +1838,7 @@ async fn a_waiting_fetch_after_a_cursor_wakes_only_for_newer_pings() {
 async fn a_fetch_reads_the_one_inbox_it_names() {
     let app = TestApp::new().await;
     let (sender, recipient) = sender_and_recipient(&app).await;
-    app.open_inbox(&recipient, &inbox_path("s2")).await;
+    app.create_inbox(&recipient, &inbox_path("s2")).await;
     send_ok(&app, &sender, &ping(&recipient, "s1", "x")).await;
     send_ok(&app, &sender, &ping(&recipient, "s2", "x")).await;
 

@@ -46,7 +46,7 @@ CREATE TABLE inbox_pings (
 -- the order stable if a step of the database clock ever gives two the same.
 --
 -- The index also finds an inbox's pings for the limits per inbox and when
--- the inbox is closed, and a recipient's pings for the limit per recipient.
+-- the inbox is deleted, and a recipient's pings for the limit per recipient.
 --
 -- sender_pubky is in it for the statements that look for one sender's ping
 -- in an inbox: a send's replacement lookup, and acknowledgments. Where most
@@ -65,10 +65,10 @@ CREATE INDEX inbox_pings_expires_at_idx ON inbox_pings (expires_at)
 CREATE INDEX inbox_pings_origin_site_idx ON inbox_pings (origin_site_hash)
 "#,
     r#"
--- Closing an inbox, by deleting its .inbox marker file, deletes its pings in
+-- Deleting an inbox, by deleting its .inbox marker file, deletes its pings in
 -- the same transaction. A send locks the marker's row while it stores a ping,
 -- so the deletion waits for it and removes that ping too.
-CREATE FUNCTION inbox_delete_pings_of_closed_inbox() RETURNS trigger
+CREATE FUNCTION inbox_delete_pings_of_deleted_inbox() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     DELETE FROM inbox_pings
@@ -79,10 +79,10 @@ END
 $$
 "#,
     r#"
-CREATE TRIGGER inbox_close_on_marker_delete
+CREATE TRIGGER inbox_delete_pings_on_marker_delete
 AFTER DELETE ON entries
 FOR EACH ROW WHEN (OLD.path LIKE '%/.inbox')
-EXECUTE FUNCTION inbox_delete_pings_of_closed_inbox()
+EXECUTE FUNCTION inbox_delete_pings_of_deleted_inbox()
 "#,
     r#"
 -- Deleting a user deletes the pings to them. Their entries go by cascade, but

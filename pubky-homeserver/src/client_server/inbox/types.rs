@@ -16,14 +16,15 @@ use crate::{
 /// or `/priv/` of at most [`PATH_MAX_BYTES`] bytes, for example
 /// `/pub/example.com/.inbox`.
 ///
-/// The recipient's app opens an inbox by writing the marker file. The path
+/// The recipient's app creates an inbox by writing the marker file. The path
 /// scopes the inbox's pings like that file: sending needs write capability on
 /// it, fetching read capability, and acknowledging write capability. Each
 /// `(sender, recipient, inbox)` holds at most one pending ping, so a newer
 /// ping to the same inbox replaces it. Only canonical paths are accepted, so
 /// equal inboxes are equal strings.
 ///
-/// The database's triggers that delete a closed inbox's pings match the same
+/// The database's triggers that delete an inbox's pings when it is deleted
+/// match the same
 /// file name; see the migration `m20261201_create_inbox`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct InboxPath(StoragePath);

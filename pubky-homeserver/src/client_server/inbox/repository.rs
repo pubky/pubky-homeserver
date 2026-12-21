@@ -3,7 +3,7 @@
 //! Pending pings live in `inbox_pings`. Two things tie that table to the
 //! homeserver's storage tables, `entries` and `users`:
 //!
-//! - [`inbox_is_open`] reads them to find an inbox's `.inbox` marker file and
+//! - [`inbox_exists`] reads them to find an inbox's `.inbox` marker file and
 //!   its owner.
 //! - Triggers from the migration `m20261201_create_inbox` delete an inbox's
 //!   pings when its marker file is deleted, and a user's when the user is.
@@ -69,14 +69,14 @@ const LOCK_PENDING_PING_TO_REPLACE: &str = "SELECT 1 FROM inbox_pings
        AND expires_at > now()
      FOR UPDATE";
 
-/// Whether `recipient`'s `inbox` is open: `recipient` is a user of this
+/// Whether `recipient`'s `inbox` exists: `recipient` is a user of this
 /// homeserver who isn't disabled and has a `.inbox` marker file there.
 ///
 /// Locks the marker's row with `FOR KEY SHARE` until the transaction ends.
 /// Deleting the marker, which deletes the inbox's pings with it, then waits
-/// for this send to commit, so a ping can't land in an inbox that was closed
+/// for this send to commit, so a ping can't land in an inbox that was deleted
 /// meanwhile. Overwriting the marker doesn't wait.
-pub(crate) async fn inbox_is_open(
+pub(crate) async fn inbox_exists(
     transaction: &mut PgConnection,
     recipient: &PublicKey,
     inbox: &InboxPath,
@@ -561,9 +561,9 @@ mod tests {
         assert_eq!(spread.oldest_ping_age_seconds, 0.0);
     }
 
-    /// Creates `recipient` as a user with an open inbox at [`inbox`], and
+    /// Creates `recipient` as a user with an inbox at [`inbox`], and
     /// returns the marker's entry id.
-    async fn open_inbox(db: &PgPool, recipient: &PublicKey) -> i64 {
+    async fn create_inbox(db: &PgPool, recipient: &PublicKey) -> i64 {
         let user_id: i32 =
             sqlx::query_scalar("INSERT INTO users (public_key) VALUES ($1) RETURNING id")
                 .bind(recipient.z32())
@@ -584,10 +584,10 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn closing_an_inbox_waits_for_a_send_in_progress_and_deletes_its_ping() {
+    async fn deleting_an_inbox_waits_for_a_send_in_progress_and_deletes_its_ping() {
         let (_context, db) = crate::client_server::inbox::test_database().await;
         let recipient = random_identity();
-        let marker_id = open_inbox(&db, &recipient).await;
+        let marker_id = create_inbox(&db, &recipient).await;
         let ping = PingSubmission {
             sender: random_identity(),
             sender_origin: IpHashPepper::new([7; 32])
@@ -598,12 +598,12 @@ mod tests {
             ttl_seconds: 3600,
         };
         let mut send = db.begin().await.unwrap();
-        assert!(inbox_is_open(&mut send, &ping.recipient, &ping.inbox)
+        assert!(inbox_exists(&mut send, &ping.recipient, &ping.inbox)
             .await
             .unwrap());
         create_or_replace_ping(&mut send, &ping).await.unwrap();
 
-        let close = tokio::spawn({
+        let deletion = tokio::spawn({
             let db = db.clone();
             async move {
                 crate::persistence::sql::entry::EntryRepository::delete(
@@ -614,9 +614,9 @@ mod tests {
             }
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(!close.is_finished(), "closing waits for the send");
+        assert!(!deletion.is_finished(), "deleting waits for the send");
         send.commit().await.unwrap();
-        close.await.unwrap().unwrap();
+        deletion.await.unwrap().unwrap();
 
         let pings: i64 = sqlx::query_scalar("SELECT count(*) FROM inbox_pings")
             .fetch_one(&db)
@@ -624,7 +624,7 @@ mod tests {
             .unwrap();
         assert_eq!(pings, 0, "the ping went with its inbox");
         let mut after = db.begin().await.unwrap();
-        assert!(!inbox_is_open(&mut after, &ping.recipient, &ping.inbox)
+        assert!(!inbox_exists(&mut after, &ping.recipient, &ping.inbox)
             .await
             .unwrap());
     }

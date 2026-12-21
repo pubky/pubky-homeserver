@@ -37,7 +37,7 @@
 //! rejected before its body is read; the proof is verified and the ping
 //! validated; the send takes a token from the send rates; the sender's
 //! capabilities must allow writing to the inbox; the send waits for its turn
-//! in memory; and one transaction checks that the inbox is open, counts the
+//! in memory; and one transaction checks that the inbox exists, counts the
 //! pending pings the limits apply to, creates or replaces the ping, and
 //! notifies the recipient. PostgreSQL delivers the notification only on
 //! commit, so a woken fetch always finds the ping.
