@@ -265,13 +265,6 @@ async fn signup_after_delete_starts_a_fresh_account() {
         .await
         .unwrap();
     let fresh_default = session.as_grant().unwrap().account().await.unwrap().quota;
-    let old = grant_session(
-        &testnet,
-        &signer,
-        Capabilities::builder().cap(Capability::root()).finish(),
-        "old.app",
-    )
-    .await;
 
     // A quota override that must not survive into the next account.
     let admin_socket = server.admin_server().unwrap().listen_socket();
@@ -306,8 +299,8 @@ async fn signup_after_delete_starts_a_fresh_account() {
     let account = renewed.as_grant().unwrap().account().await.unwrap();
     assert_eq!(account.used_bytes, 0);
     assert_eq!(account.quota, fresh_default);
-    let err = old.as_grant().unwrap().account().await.unwrap_err();
-    assert_status(&err, StatusCode::UNAUTHORIZED);
+    // Grants of the old account are refused by their `iat`; see
+    // `create_grant_session_refuses_grants_older_than_the_account`.
 }
 
 #[tokio::test]

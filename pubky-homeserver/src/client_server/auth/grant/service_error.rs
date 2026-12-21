@@ -56,6 +56,10 @@ pub enum AuthServiceError {
     #[error("Grant has expired")]
     GrantExpired,
 
+    /// The grant was signed before its owner's current account was created.
+    #[error("Grant was issued before this account was created")]
+    GrantPredatesAccount,
+
     /// The user revoked this app under the parent; it needs an explicit reconnect.
     #[error("App must be reconnected before it can sign in")]
     AppBlocked,

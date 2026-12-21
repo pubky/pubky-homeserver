@@ -42,6 +42,8 @@ impl GrantAuthService {
         self.verify_and_track_pop(pop_jws, &child.grant).await?;
         let mut tx = self.sql_db.pool().begin().await?;
         let user = self.lock_grant_owner(&parent.iss, &mut tx).await?;
+        // The chain is valid only if the child is no older than its parent.
+        Self::require_issued_since_signup(&parent.jti, parent.iat, &user, &mut tx).await?;
         let new_parent = NewGrant::parent(parent, user.id);
         let new_child = NewGrant::child(&chain, user.id);
         let client_id = &child.grant.client_id;
@@ -180,6 +182,7 @@ impl GrantAuthService {
         self.check_nonce_replay(&pop).await?;
         let mut tx = self.sql_db.pool().begin().await?;
         let user = self.lock_grant_owner(&parent.iss, &mut tx).await?;
+        Self::require_issued_since_signup(&parent.jti, parent.iat, &user, &mut tx).await?;
         let new_parent = NewGrant::parent(&parent, user.id);
         Self::store_grant(&new_parent, uexecutor!(tx))
             .await?
