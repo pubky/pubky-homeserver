@@ -201,7 +201,9 @@ rate of 30 a minute and 10 at once. Sends beyond the origin's rate get
   replacement inside that second is remembered, and the fetches wake once more
   when it ends. A sender replacing its pending ping five times a second
   therefore makes a waiting fetch check the database once a second, not five
-  times. The ping is stored at once; only the wake-up is combined.
+  times. The second is measured from the last wake-up, not from the start of a
+  fetch, so a receive loop that fetches again after a wake-up stays in the same
+  window. The ping is stored at once; only the wake-up is combined.
 
 ### Inboxes keep apps apart
 
