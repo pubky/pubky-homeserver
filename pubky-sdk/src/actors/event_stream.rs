@@ -89,6 +89,8 @@ use std::time::{Duration, SystemTime};
 use std::{io::Cursor, num::NonZeroUsize, pin::Pin};
 
 use crate::PublicKey;
+// Only the test modules encode hashes.
+#[cfg(test)]
 use base64::Engine;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use pubky_common::{StoragePath, constants::storage::PRIVATE_ROOT, crypto::Hash};
@@ -104,6 +106,7 @@ use crate::{
     actors::session::credential::SessionCredential,
     cross_log,
     errors::{Error, RequestError, Result},
+    util::content_hash_from_base64,
 };
 
 /// A single event from the event stream.
@@ -842,24 +845,7 @@ fn decode_content_hash(content_hash_base64: Option<&str>) -> Result<Hash> {
             })
         })?;
 
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|e| {
-            Error::from(RequestError::Validation {
-                message: format!("Invalid content_hash base64 encoding: {e}"),
-            })
-        })?;
-
-    let hash_bytes: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
-        Error::from(RequestError::Validation {
-            message: format!(
-                "content_hash must be exactly 32 bytes, got {} bytes",
-                bytes.len()
-            ),
-        })
-    })?;
-
-    Ok(Hash::from_bytes(hash_bytes))
+    content_hash_from_base64(b64)
 }
 
 #[cfg(test)]

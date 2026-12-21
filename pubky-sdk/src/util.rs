@@ -1,6 +1,8 @@
 use std::{fmt::Write, time::Duration};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt};
+use pubky_common::crypto::Hash;
 use reqwest::{
     Response, StatusCode,
     header::{HeaderMap, RETRY_AFTER},
@@ -78,6 +80,27 @@ pub(crate) fn decode_json_body<T: serde::de::DeserializeOwned>(
         }
         .into()
     })
+}
+
+/// Decode a content hash as homeservers give it: base64 of the 32-byte blake3
+/// digest. Anything else reports [`RequestError::Validation`].
+pub(crate) fn content_hash_from_base64(base64: &str) -> Result<Hash> {
+    let bytes = STANDARD.decode(base64).map_err(|e| {
+        Error::from(RequestError::Validation {
+            message: format!("Invalid content_hash base64 encoding: {e}"),
+        })
+    })?;
+
+    let hash_bytes: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
+        Error::from(RequestError::Validation {
+            message: format!(
+                "content_hash must be exactly 32 bytes, got {} bytes",
+                bytes.len()
+            ),
+        })
+    })?;
+
+    Ok(Hash::from_bytes(hash_bytes))
 }
 
 /// Parse a delta-seconds `Retry-After` value (RFC 9110). Anything else,

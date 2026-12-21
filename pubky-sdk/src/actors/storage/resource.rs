@@ -28,7 +28,7 @@ use url::Url;
 use crate::{Error, errors::RequestError};
 
 #[inline]
-fn invalid(msg: impl Into<String>) -> Error {
+pub(super) fn invalid(msg: impl Into<String>) -> Error {
     RequestError::Validation {
         message: msg.into(),
     }

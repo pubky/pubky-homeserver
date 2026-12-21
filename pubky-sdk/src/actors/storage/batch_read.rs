@@ -7,9 +7,8 @@ use serde::Deserialize;
 use url::Url;
 
 use super::core::PublicStorage;
-use super::resource::{IntoPubkyResource, PubkyResource};
-use crate::errors::RequestError;
-use crate::util::{decode_json_body, read_response_body};
+use super::resource::{IntoPubkyResource, PubkyResource, invalid};
+use crate::util::{content_hash_from_base64, decode_json_body, read_response_body};
 use crate::{FeatureSupport, PublicKey, Result, cross_log};
 
 /// Maximum size, inclusive, of a batch read response. A client-side bound:
@@ -68,7 +67,8 @@ pub struct BatchReadRequest {
 
 impl BatchReadRequest {
     /// # Errors
-    /// Returns [`RequestError::Validation`] for an address that names a
+    /// Returns [`RequestError::Validation`](crate::errors::RequestError::Validation)
+    /// for an address that names a
     /// directory or contains a line break, and the address's own error when
     /// it does not parse.
     pub fn new<A: IntoPubkyResource>(addresses: impl IntoIterator<Item = A>) -> Result<Self> {
@@ -111,7 +111,8 @@ impl BatchReadRequest {
     /// and a file it left out is [`BatchReadItem::Failed`].
     ///
     /// # Errors
-    /// Returns [`RequestError::DecodeJson`] when `body` is not a batch read response.
+    /// Returns [`RequestError::DecodeJson`](crate::errors::RequestError::DecodeJson)
+    /// when `body` is not a batch read response.
     pub fn decode(&self, body: &[u8]) -> Result<Vec<BatchReadItem>> {
         let response: BatchReadResponse = decode_json_body(body, BATCH_READ_RESPONSE_LABEL)?;
         let mut answered: HashMap<String, BatchReadItem> = response
@@ -163,7 +164,7 @@ impl From<ResponseItem> for BatchReadItem {
                 content_hash: item
                     .content_hash
                     .as_deref()
-                    .and_then(content_hash_from_base64),
+                    .and_then(|hash| content_hash_from_base64(hash).ok()),
                 size,
             }),
             "deferred" => Self::Deferred,
@@ -176,22 +177,10 @@ impl From<ResponseItem> for BatchReadItem {
 /// `None` when an `ok` item lacks a field or one does not decode.
 fn found(item: ResponseItem) -> Option<BatchReadItem> {
     Some(BatchReadItem::Found {
-        content_hash: content_hash_from_base64(&item.content_hash?)?,
+        content_hash: content_hash_from_base64(&item.content_hash?).ok()?,
         content_type: item.content_type?,
         content: STANDARD.decode(item.body?).ok()?,
     })
-}
-
-fn content_hash_from_base64(base64: &str) -> Option<Hash> {
-    let bytes: [u8; 32] = STANDARD.decode(base64).ok()?.try_into().ok()?;
-    Some(Hash::from_bytes(bytes))
-}
-
-fn invalid(message: &str) -> crate::Error {
-    RequestError::Validation {
-        message: message.to_string(),
-    }
-    .into()
 }
 
 impl PublicStorage {
@@ -230,18 +219,23 @@ impl PublicStorage {
     /// # Errors
     /// What goes wrong with one file is its [`BatchReadItem`]; what goes wrong
     /// with the request fails the call:
-    /// - [`RequestError::Validation`] for an address that names a directory or
+    /// - [`RequestError::Validation`](crate::errors::RequestError::Validation)
+    ///   for an address that names a directory or
     ///   contains a line break, before anything is sent.
-    /// - [`RequestError::Server`] for a non-success status: 429 when rate
-    ///   limited, with [`retry_after`](RequestError::retry_after) when the
+    /// - [`RequestError::Server`](crate::errors::RequestError::Server) for a
+    ///   non-success status: 429 when rate limited, with
+    ///   [`retry_after`](crate::errors::RequestError::retry_after) when the
     ///   homeserver sent one; an error status such as 405 from a homeserver
     ///   without batch reads; 413 for more addresses than it accepts in one
     ///   request; 400 for a path it does not accept.
-    /// - [`RequestError::Transport`] when the homeserver cannot be reached. In a
+    /// - [`RequestError::Transport`](crate::errors::RequestError::Transport)
+    ///   when the homeserver cannot be reached. In a
     ///   browser, a homeserver whose record cannot be resolved is
     ///   [`Error::Pkarr`](crate::Error::Pkarr).
-    /// - [`RequestError::Oversized`] for a response over 16 MiB, and
-    ///   [`RequestError::DecodeJson`] for one that is not a batch read response.
+    /// - [`RequestError::Oversized`](crate::errors::RequestError::Oversized)
+    ///   for a response over 16 MiB, and
+    ///   [`RequestError::DecodeJson`](crate::errors::RequestError::DecodeJson)
+    ///   for one that is not a batch read response.
     pub async fn get_many_from<A: IntoPubkyResource>(
         &self,
         homeserver: &PublicKey,
@@ -309,7 +303,7 @@ impl PublicStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, Keypair};
+    use crate::{Error, Keypair, errors::RequestError};
 
     fn hash_base64(content: &[u8]) -> String {
         STANDARD.encode(pubky_common::crypto::hash(content).as_bytes())
