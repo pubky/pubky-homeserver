@@ -45,7 +45,6 @@ use crate::client_server::AppState;
 use crate::constants::PUBLIC_ROOT;
 use crate::persistence::files::RecordedAs;
 use crate::shared::{
-    quota::PathLimit,
     webdav::{
         endpoint::{self as dav_endpoint, DavAccess, DavEndpoint},
         EntryPath, StoragePath,
@@ -59,19 +58,6 @@ pub(crate) const ACCESS: DavAccess = DavAccess::ReadOnly;
 /// The `/dav` routes.
 pub(crate) fn router(state: AppState) -> Router {
     dav_endpoint::router(dav_handler).with_state(state)
-}
-
-/// Whether `limits` apply to listings of public folders: `PROPFIND` rules
-/// whose paths cover the folder a client mounts and the folders beneath it. A
-/// rule for some other path, or for the top folder alone, does not count.
-pub(crate) fn limits_listings(limits: &[PathLimit]) -> bool {
-    [PUBLIC_ROOT, "/pub/folder/", "/pub/folder/nested/"]
-        .iter()
-        .all(|folder| {
-            limits
-                .iter()
-                .any(|limit| limit.method.0.as_str() == "PROPFIND" && limit.path.is_match(folder))
-        })
 }
 
 async fn dav_handler(
@@ -242,27 +228,6 @@ mod tests {
             .find(|href| !href.ends_with('/') && !href.ends_with("other.txt"))
             .unwrap_or_else(|| panic!("{name} is not listed: {listing}"));
         share.server.get(&href).await.assert_text("hello");
-    }
-
-    #[test]
-    fn only_a_propfind_rule_covering_the_public_folder_limits_listings() {
-        let rule = |path: &str, method: &str| -> PathLimit {
-            toml::from_str(&format!(
-                "path = \"{path}\"\nmethod = \"{method}\"\nquota = \"1r/m\"\nkey = \"ip\""
-            ))
-            .unwrap()
-        };
-
-        assert!(limits_listings(&ConfigToml::default().drive.rate_limits));
-        assert!(limits_listings(&[rule("/pub/**", "PROPFIND")]));
-        assert!(limits_listings(&[rule("/**", "PROPFIND")]));
-        // Neither another verb nor another path limits a listing of `/pub/`.
-        assert!(!limits_listings(&[rule("/pub/**", "GET")]));
-        assert!(!limits_listings(&[rule("/session", "PROPFIND")]));
-        // Nor does a rule that leaves the folders beneath it unlimited.
-        assert!(!limits_listings(&[rule("/pub/", "PROPFIND")]));
-        assert!(!limits_listings(&[rule("/pub/*", "PROPFIND")]));
-        assert!(!limits_listings(&[]));
     }
 
     #[tokio::test]

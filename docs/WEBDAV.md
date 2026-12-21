@@ -106,10 +106,8 @@ quota = "120r/m"
 key = "ip"
 ```
 
-Declaring any `[[drive.rate_limits]]` in your configuration replaces the
-defaults. If you declare your own, add this rule to them. The homeserver logs
-a warning at startup when WebDAV is enabled and no `PROPFIND` rule covers
-`/pub/` and the folders beneath it.
+This is a built-in limit, so it stays when you declare limits of your own. To
+change its quota, declare a rule with the same `method` and `path`.
 
 The bandwidth limits in `[default_quotas]` also apply. A client's read
 allowance on `/dav` is counted separately from its allowance on `/storage`.

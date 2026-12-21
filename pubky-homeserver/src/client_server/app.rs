@@ -382,14 +382,6 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
     if !state.context.config_toml.drive.webdav {
         return Ok(app);
     }
-    // The default configuration limits listings, but declaring any rate limit
-    // replaces the defaults, this one included.
-    if !dav::limits_listings(&state.context.config_toml.drive.rate_limits) {
-        tracing::warn!(
-            "WebDAV is enabled with no PROPFIND rate limit: add one to [[drive.rate_limits]], \
-             see docs/WEBDAV.md"
-        );
-    }
 
     // WebDAV brings its own CORS and is merged beside the CORS-wrapped routes,
     // not under them — see `dav_endpoint::with_cors`. It is anonymous, but it
