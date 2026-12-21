@@ -32,8 +32,9 @@
 //!
 //! Storage policy lives in the OpenDAL layer stack, so the stock adapter
 //! inherits it and the admin operator is covered by the same code. Only file
-//! reads are replaced, see [`DavFs`](super::dav_fs::DavFs). Whether
-//! writes stay on `dav-server` at all is open; see
+//! reads and folder listings are replaced, see
+//! [`DavFs`](super::dav_fs::DavFs). Whether writes stay on `dav-server` at all
+//! is open; see
 //! <https://github.com/pubky/pubky-homeserver/issues/656>.
 use std::{error::Error, time::Duration};
 
@@ -47,14 +48,14 @@ use axum::{
     routing::any,
     Router,
 };
-use dav_server::{fakels::FakeLs, DavHandler, DavMethodSet};
+use dav_server::{davpath::DavPath, fakels::FakeLs, DavHandler, DavMethodSet};
 use http_body_util::LengthLimitError;
 use opendal::Operator;
 use pubky_common::url_encode_path;
 use tower_http::catch_panic::CatchPanicLayer;
 use xml::reader::{EventReader, ParserConfig, XmlEvent};
 
-use super::dav_fs::DavFs;
+use super::dav_fs::{exceeds_listing_cap, DavFs, LISTING_CAP};
 
 /// URL prefix stripped before a path is resolved against storage.
 const DAV_PREFIX: &str = "/dav";
@@ -189,6 +190,16 @@ impl DavAccess {
         }
     }
 
+    /// The most entries a folder may hold and still be listed. Only a share
+    /// anyone can read has one: the admin password already buys every other
+    /// request the backend takes, and its root folder names every drive.
+    fn listing_cap(self) -> Option<usize> {
+        match self {
+            Self::ReadOnly => Some(LISTING_CAP),
+            Self::ReadWrite => None,
+        }
+    }
+
     /// Whether the share serves `method` at all.
     pub(crate) fn allows(self, method: &Method) -> bool {
         self.methods().contains(&method.as_str())
@@ -263,6 +274,7 @@ where
 pub(crate) struct DavEndpoint {
     handler: DavHandler,
     access: DavAccess,
+    operator: Operator,
 }
 
 impl DavEndpoint {
@@ -271,21 +283,22 @@ impl DavEndpoint {
     /// wants to confine the share does so by scoping the operator.
     pub(crate) fn new(operator: Operator, access: DavAccess) -> Self {
         let builder = DavHandler::builder()
-            .filesystem(DavFs::new(operator))
+            .filesystem(DavFs::new(operator.clone(), access.listing_cap()))
             .strip_prefix(DAV_PREFIX)
             // Refuses anything else with 405, and keeps a bare OPTIONS from
             // offering MKCOL, PUT and LOCK on an unmapped path.
             .methods(access.method_set());
         let builder = match access {
-            // No index page on the anonymous share: it lists a folder exactly
-            // as PROPFIND does, one stat per entry, but through a verb a
-            // PROPFIND rate limit never sees.
+            // No index page on the anonymous share: it lists a folder as
+            // PROPFIND does, but through a verb that neither a PROPFIND rate
+            // limit nor the listing cap ever sees.
             DavAccess::ReadOnly => builder.autoindex(false),
             DavAccess::ReadWrite => builder.autoindex(true).locksystem(FakeLs::new()),
         };
         Self {
             handler: builder.build_handler(),
             access,
+            operator,
         }
     }
 
@@ -302,6 +315,17 @@ impl DavEndpoint {
             Ok(req) => req,
             Err(status) => return status.into_response(),
         };
+        // Refused here because dav-server cannot refuse it: see `dav_fs`.
+        if let (Some(cap), Some(path)) = (self.access.listing_cap(), listed_path(&req)) {
+            match exceeds_listing_cap(&self.operator, &path, cap).await {
+                Ok(false) => {}
+                Ok(true) => return StatusCode::INSUFFICIENT_STORAGE.into_response(),
+                Err(error) => {
+                    tracing::warn!(%error, "Refused a /dav listing: the folder could not be counted");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+        }
         let mut response = self.handler.handle(req).await.into_response();
 
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
@@ -330,6 +354,27 @@ impl DavEndpoint {
         }
         response
     }
+}
+
+/// The path whose children `req` asks to have listed, if it asks that.
+///
+/// Read as dav-server reads it, or the folder counted would not be the
+/// one listed: the path percent-decoded, and the children left out only
+/// for a single `Depth: 0`. dav-server lists them when the header is
+/// repeated, as when it is missing.
+fn listed_path(req: &Request<Body>) -> Option<DavPath> {
+    if req.method().as_str() != "PROPFIND" {
+        return None;
+    }
+    let mut depths = req.headers().get_all(DEPTH_HEADER).iter();
+    let asks_for_the_folder_alone =
+        depths.next().map(HeaderValue::as_bytes) == Some(b"0") && depths.next().is_none();
+    if asks_for_the_folder_alone {
+        return None;
+    }
+    let mut path = DavPath::new(req.uri().path()).ok()?;
+    path.set_prefix(DAV_PREFIX).ok()?;
+    Some(path)
 }
 
 /// Make `req` safe to hand to dav-server, or say why it is refused.
@@ -594,7 +639,7 @@ fn preflight(access: DavAccess, requested_headers: Option<&HeaderValue>) -> Resp
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persistence::files::test_support::Versioned;
+    use crate::persistence::files::test_support::{get_memory_operator, CountingReads, Versioned};
     use axum_test::TestServer;
     use futures_util::stream;
     use tempfile::TempDir;
@@ -885,6 +930,142 @@ mod tests {
 
         response.assert_status(StatusCode::FOUND);
         response.assert_header(header::LOCATION, "/dav/pub/");
+    }
+
+    /// On an object store every stat is a billed request, and anyone may ask
+    /// for a listing: one that stats each entry lets a single request cost as
+    /// many as the folder has files.
+    #[tokio::test]
+    async fn a_listing_costs_no_backend_request_per_entry() {
+        const FILES: usize = 40;
+        let (operator, _dir) = fs_operator().await;
+        for i in 0..FILES {
+            operator
+                .write(&format!("pub/big/{i}.txt"), "four")
+                .await
+                .unwrap();
+        }
+        operator.write("pub/big/sub/x.txt", "x").await.unwrap();
+        let counting = CountingReads::default();
+        let endpoint = DavEndpoint::new(operator.layer(counting.clone()), DavAccess::ReadOnly);
+        let server = TestServer::new(router(serve).with_state(endpoint));
+
+        let response = server
+            .method(propfind(), "/dav/pub/big/")
+            .add_header(DEPTH_HEADER, "1")
+            .await;
+
+        response.assert_status(StatusCode::MULTI_STATUS);
+        let listing = response.text();
+        // The folder itself, its files and its subfolder, each with what the
+        // list response said about it.
+        assert_eq!(
+            listing.matches("<D:response>").count(),
+            FILES + 2,
+            "{listing}"
+        );
+        assert_eq!(
+            listing
+                .matches("<D:getcontentlength>4</D:getcontentlength>")
+                .count(),
+            FILES,
+            "{listing}"
+        );
+        assert_eq!(
+            listing.matches("<D:getlastmodified>").count(),
+            FILES + 2,
+            "{listing}"
+        );
+        assert!(listing.contains("/dav/pub/big/sub/</D:href>"), "{listing}");
+        // dav-server asks about the folder itself a few times over.
+        assert!(
+            counting.stats() < 5,
+            "{} stats to list {FILES} files",
+            counting.stats()
+        );
+    }
+
+    /// The in-memory backend's own list response names entries and nothing
+    /// more. A listing built from it alone would give every file a length of
+    /// zero.
+    #[tokio::test]
+    async fn a_backend_that_lists_names_alone_still_lists_lengths() {
+        let operator = get_memory_operator();
+        operator.write("pub/a.txt", "hello").await.unwrap();
+        operator.write("pub/sub/b.txt", "b").await.unwrap();
+        let endpoint = DavEndpoint::new(operator, DavAccess::ReadOnly);
+        let server = TestServer::new(router(serve).with_state(endpoint));
+
+        let response = server
+            .method(propfind(), "/dav/pub/")
+            .add_header(DEPTH_HEADER, "1")
+            .await;
+
+        response.assert_status(StatusCode::MULTI_STATUS);
+        let listing = response.text();
+        assert!(
+            listing.contains("<D:getcontentlength>5</D:getcontentlength>"),
+            "{listing}"
+        );
+        assert!(listing.contains("/dav/pub/sub/</D:href>"), "{listing}");
+    }
+
+    /// dav-server would answer a listing it cut short as a complete one, and
+    /// a sync client would delete what is missing from it.
+    #[tokio::test]
+    async fn a_folder_over_the_listing_cap_is_refused_not_cut_short() {
+        let (operator, _dir) = fs_operator().await;
+        for i in 0..=LISTING_CAP {
+            // A name that is percent-encoded in a URL: the folder counted
+            // has to be the folder dav-server lists.
+            operator
+                .write(&format!("pub/big dir/{i}"), "")
+                .await
+                .unwrap();
+        }
+        operator.write("pub/full/sub/x", "").await.unwrap();
+        for i in 1..LISTING_CAP {
+            operator.write(&format!("pub/full/{i}"), "").await.unwrap();
+        }
+        let admin = DavEndpoint::new(operator.clone(), DavAccess::ReadWrite);
+        let admin = TestServer::new(router(serve).with_state(admin));
+        let endpoint = DavEndpoint::new(operator, DavAccess::ReadOnly);
+        let server = TestServer::new(router(serve).with_state(endpoint));
+        let list = |path: &'static str, depth: &'static str| {
+            server
+                .method(propfind(), path)
+                .add_header(DEPTH_HEADER, depth)
+        };
+
+        list("/dav/pub/big%20dir/", "1")
+            .await
+            .assert_status(StatusCode::INSUFFICIENT_STORAGE);
+        // dav-server lists the children when `Depth` is sent twice.
+        list("/dav/pub/big%20dir/", "0")
+            .add_header(DEPTH_HEADER, "0")
+            .await
+            .assert_status(StatusCode::INSUFFICIENT_STORAGE);
+        // Its files are still served, and so is the folder asked about alone.
+        server.get("/dav/pub/big%20dir/7").await.assert_status_ok();
+        list("/dav/pub/big%20dir/", "0")
+            .await
+            .assert_status(StatusCode::MULTI_STATUS);
+        list("/dav/pub/big%20dir/7", "1")
+            .await
+            .assert_status(StatusCode::MULTI_STATUS);
+
+        // A folder holding exactly the cap is listed whole.
+        let full = list("/dav/pub/full/", "1").await;
+        full.assert_status(StatusCode::MULTI_STATUS);
+        assert_eq!(full.text().matches("<D:response>").count(), LISTING_CAP + 1);
+
+        // The admin share is not anonymous and lists everything.
+        let all = admin
+            .method(propfind(), "/dav/pub/big%20dir/")
+            .add_header(DEPTH_HEADER, "1")
+            .await;
+        all.assert_status(StatusCode::MULTI_STATUS);
+        assert_eq!(all.text().matches("<D:response>").count(), LISTING_CAP + 2);
     }
 
     #[tokio::test]

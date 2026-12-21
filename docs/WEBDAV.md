@@ -14,8 +14,9 @@ The share is off by default. Turn it on with `[drive] webdav = true`.
 `/info` doesn't list it, so a client can't discover whether a homeserver
 serves it.
 
-The share is experimental. The cost of listing a large folder isn't bounded
-yet, and of the common WebDAV clients only rclone has been tested.
+The share is experimental. It can't list a folder with more than 1,000
+entries, it hasn't been run against a Google Cloud Storage bucket yet, and of
+the common WebDAV clients only rclone has been tested.
 
 The admin server has a separate, read-write `/dav` share of every drive behind
 the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
@@ -47,6 +48,8 @@ the admin password. See the [Admin API](../pubky-homeserver/openapi-admin.yml).
   `Allow: OPTIONS, PROPFIND`.
 - `PROPFIND` lists one level. A request without `Depth` is treated as
   `Depth: 1`, and `Depth: infinity` returns `501`.
+- `PROPFIND` on a folder with more than 1,000 entries returns `507` and lists
+  nothing. See [Limitations](#limitations).
 - A request body is limited to 8 KiB (`413` beyond that) and must arrive within
   30 seconds (`408` after that). A `PROPFIND` body returns `400`
   if it contains a `DOCTYPE`, nests elements more than 8 deep, holds more than
@@ -115,13 +118,22 @@ download, set `unauthenticated_ip_rate_read` in `[default_quotas]`.
 
 ## Limitations
 
-- Folder listings aren't capped or paginated, and each entry costs one request
-  to the storage backend. **Don't turn the share on with a Google Cloud Storage
-  backend yet.** Every one of those requests is billed, and anyone can send a
-  `PROPFIND`: at the default rate limit, one IP address listing a folder of
-  10,000 files causes about 1.2 million requests a minute.
+- A folder with more than 1,000 entries can't be listed: `PROPFIND` on it
+  returns `507`. Its files are still served by name, and `/storage` lists it
+  in pages. Listings aren't paginated, and anyone can ask for one, so the
+  limit keeps the cost of a listing to a few requests to the storage backend,
+  however large the folder. The listing is refused whole, not cut short,
+  because a sync client deletes its copies of files a listing leaves out.
+  If the storage backend fails while the folder is counted, the answer is
+  `500`.
   [Issue #656](https://github.com/pubky/pubky-homeserver/issues/656) tracks
-  bounding this.
+  lifting the limit.
+- A listing can still come back short or empty with a `207`: when the storage
+  backend fails partway through it, or when a folder grows past 1,000 entries
+  while it is being listed.
+- The share hasn't been run against a Google Cloud Storage bucket yet. Check
+  what a listing costs there before you rely on it: every request to the
+  bucket is billed.
 - A folder listing comes from the storage backend. After a failed delete it
   can still name a file or an empty folder that is gone; reading that entry
   returns `404`.
