@@ -985,6 +985,70 @@ mod tests {
         );
     }
 
+    /// The same on the backend the cost matters for, where a list response
+    /// has to carry each file's length, date and ETag for this to hold, and
+    /// where a folder is only a key prefix with no date of its own.
+    // Multi-threaded for the bucket cleaner, which blocks on its async drop.
+    #[cfg(feature = "storage-gcs")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GCS_BUCKET and GOOGLE_APPLICATION_CREDENTIALS"]
+    #[pubky_test_utils::test]
+    async fn gcs_lists_a_folder_without_a_request_per_entry() {
+        use crate::persistence::files::test_support::TestStorage;
+
+        const FILES: usize = 20;
+        let storage = TestStorage::gcs().await;
+        for i in 0..FILES {
+            let file = storage.path(&format!("/pub/big/{i}.txt"));
+            storage.service.write(&file, "four").await.unwrap();
+        }
+        let nested = storage.path("/pub/big/sub/x.txt");
+        storage.service.write(&nested, "x").await.unwrap();
+        let user = nested.pubkey();
+        let counting = CountingReads::default();
+        let operator = storage
+            .service
+            .public_folder_operator(user)
+            .layer(counting.clone());
+        let endpoint = DavEndpoint::new(operator, DavAccess::ReadOnly);
+        let server = TestServer::new(router(serve).with_state(endpoint));
+        let folder = format!("/dav/{}/pub/big/", user.z32());
+
+        let response = server
+            .method(propfind(), &folder)
+            .add_header(DEPTH_HEADER, "1")
+            .await;
+
+        response.assert_status(StatusCode::MULTI_STATUS);
+        let listing = response.text();
+        let entries: Vec<&str> = listing.split("<D:response>").skip(1).collect();
+        assert_eq!(entries.len(), FILES + 2, "{listing}");
+        let files: Vec<&&str> = entries
+            .iter()
+            .filter(|entry| entry.contains(".txt</D:href>"))
+            .collect();
+        assert_eq!(files.len(), FILES, "{listing}");
+        for file in files {
+            assert!(
+                file.contains("<D:getcontentlength>4</D:getcontentlength>"),
+                "{file}"
+            );
+            assert!(file.contains("<D:getlastmodified>"), "{file}");
+            assert!(file.contains("<D:getetag>"), "{file}");
+        }
+        let subfolder = entries
+            .iter()
+            .find(|entry| entry.contains("/pub/big/sub/</D:href>"))
+            .unwrap_or_else(|| panic!("the subfolder is not listed: {listing}"));
+        assert!(subfolder.contains("<D:collection"), "{subfolder}");
+        // dav-server asks about the folder itself a few times over.
+        assert!(
+            counting.stats() < 5,
+            "{} stats to list {FILES} files",
+            counting.stats()
+        );
+    }
+
     /// The in-memory backend's own list response names entries and nothing
     /// more. A listing built from it alone would give every file a length of
     /// zero.
