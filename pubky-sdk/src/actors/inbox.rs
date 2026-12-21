@@ -279,7 +279,9 @@ fn check_read_timeout_allows(wait: Duration, read_timeout: Option<Duration>) -> 
         Some(read_timeout) if !wait.is_zero() && read_timeout < needed => {
             Err(RequestError::Validation {
                 message: format!(
-                    "an inbox fetch that waits {wait:?} needs a client read timeout of at least                      {needed:?}, and this client's is {read_timeout:?}: wait less, or raise the                      read timeout"
+                    "an inbox fetch that waits {wait:?} needs a client read timeout of at least \
+                     {needed:?}, and this client's is {read_timeout:?}: wait less, or raise the \
+                     read timeout"
                 ),
             }
             .into())
