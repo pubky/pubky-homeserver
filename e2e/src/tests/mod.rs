@@ -3,6 +3,7 @@ mod auth;
 mod cli;
 mod events;
 mod http;
+mod inbox;
 mod metrics;
 mod private_data;
 mod rate_limiting;

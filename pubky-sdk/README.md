@@ -261,6 +261,52 @@ let response = client.request_async(Method::GET, url).await?.send().await?;
 
 The high-level Rust storage APIs and JavaScript `Client.fetch` do this automatically, so their storage requests remain compatible with older homeservers. Other HTTP clients can send the canonical `/storage/{owner}/...` URL only to homeservers that advertise `path-addressed-storage`.
 
+## Inbox
+
+Send small pings to other users, and receive your own. An app creates an inbox
+in a directory of its user's storage, and senders ping that directory.
+Sending and acknowledging need write capability on the inbox, fetching read
+capability. `Inbox::send` finds the recipient's homeserver and sends the ping
+there, signed with your grant. See [the inbox guide](../docs/INBOX.md).
+
+A ping says that something is new; it isn't a message queue. A sender's newer
+ping to an inbox replaces their pending one, and an inbox stays, with its
+pings, until you delete it.
+
+> [!WARNING]
+> The inbox is experimental. Expect breaking changes in any release.
+
+```rust no_run
+use pubky::{InboxFetchOptions, MAX_INBOX_FETCH_WAIT, OutgoingPing, PubkySession, PublicKey};
+# async fn run(session: PubkySession, recipient: PublicKey) -> pubky::Result<()> {
+// Create an inbox once, so others can ping you there. It stays until you
+// delete it.
+session.inbox().create("/pub/my-app/chat/").await?;
+
+// Send to another user's inbox. This replaces your pending ping there.
+session
+    .inbox()
+    .send(&OutgoingPing {
+        recipient,
+        inbox: "/pub/my-app/chat/".into(),
+        payload: Some("<your payload>".into()),
+        ttl: None,
+    })
+    .await?;
+
+// Receive from that inbox: wait for a ping as long as the homeserver allows,
+// handle the pings, then acknowledge them, which deletes them.
+let pings = session
+    .inbox()
+    .fetch(
+        "/pub/my-app/chat/",
+        InboxFetchOptions { wait: Some(MAX_INBOX_FETCH_WAIT), ..InboxFetchOptions::default() },
+    )
+    .await?;
+session.inbox().acknowledge(&pings).await?;
+# Ok(()) }
+```
+
 ## PKDNS (Pkarr)
 
 Resolve another user’s homeserver (`_pubky` record), or publish your own via the signer.

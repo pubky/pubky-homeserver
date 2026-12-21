@@ -1,5 +1,6 @@
 pub(crate) mod auth;
 pub mod event_stream;
+pub mod inbox;
 pub mod pkdns;
 mod session;
 mod signer;

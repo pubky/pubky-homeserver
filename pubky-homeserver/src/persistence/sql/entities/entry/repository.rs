@@ -160,6 +160,10 @@ impl EntryRepository {
 
     /// Delete an entry by its id.
     /// The executor can either be db.pool() or a transaction.
+    ///
+    /// Deleting an inbox's `.inbox` marker file also deletes the inbox's
+    /// pending pings, through a trigger on this table; see the migration
+    /// `m20261201_create_inbox`.
     pub async fn delete<'a>(
         id: i64,
         executor: &mut UnifiedExecutor<'a>,

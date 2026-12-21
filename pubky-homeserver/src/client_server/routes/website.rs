@@ -35,6 +35,7 @@ const API_SEGMENTS: &[&str] = &[
     "auth",
     "events",
     "events-stream",
+    "inbox",
     "info",
     "priv",
     "pub",

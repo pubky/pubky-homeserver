@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::auth::jws::{GrantId, PopNonce};
+
 /// Domain separator for custom proofs, distinct from homeserver `PoP` tokens.
 pub const CUSTOM_POP_JWS_TYP: &str = "pubky-custom-pop-v1";
 
@@ -21,12 +23,13 @@ impl std::fmt::Debug for CustomPop {
 /// Signed proof payload. SDK-owned metadata sits beside, never inside, application data.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CustomPopClaims {
+pub struct CustomPopClaims {
     /// Grant ID of the root-signed grant.
-    pub gid: crate::GrantId,
+    pub gid: GrantId,
     /// Unix seconds at which the client signed the proof.
     pub iat: u64,
     /// Random per-proof value applications can record for replay detection.
-    pub nonce: crate::PopNonce,
+    pub nonce: PopNonce,
+    /// Application-defined data.
     pub data: serde_json::Value,
 }
