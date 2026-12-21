@@ -269,8 +269,9 @@ fn base() -> Router<AppState> {
         .route(
             "/account",
             get(account::get)
-                .head(reject_allow([Method::GET]))
-                .fallback(reject_allow([Method::GET])),
+                .delete(account::delete)
+                .head(reject_allow([Method::GET, Method::DELETE]))
+                .fallback(reject_allow([Method::GET, Method::DELETE])),
         )
         .route(
             "/signup_tokens/{token}",
@@ -691,7 +692,7 @@ mod tests {
         let router = ClientServer::create_router(context).unwrap();
         let server = TestServer::new(router);
 
-        for path in ["/signup_tokens/invalid", "/events-stream", "/account"] {
+        for path in ["/signup_tokens/invalid", "/events-stream"] {
             for method in [Method::HEAD, Method::DELETE] {
                 let response = server
                     .method(method, path)
@@ -702,6 +703,18 @@ mod tests {
                 assert_eq!(response.headers()[header::ALLOW], "GET");
                 assert!(response.as_bytes().is_empty());
             }
+        }
+
+        // `/account` also answers `DELETE`.
+        for method in [Method::HEAD, Method::PUT, Method::POST, Method::PATCH] {
+            let response = server
+                .method(method, "/account")
+                .add_header("host", "localhost")
+                .await;
+
+            response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[header::ALLOW], "GET, DELETE");
+            assert!(response.as_bytes().is_empty());
         }
     }
 
@@ -773,7 +786,7 @@ mod tests {
         response.assert_header(header::CONTENT_TYPE, "application/json");
         response.assert_header(header::CACHE_CONTROL, "no-store");
         response.assert_json(&serde_json::json!({
-            "features": ["path-addressed-storage", "grant-proof-logout", "grant-delegation", "webdav-locks", "websites"]
+            "features": ["path-addressed-storage", "grant-proof-logout", "grant-delegation", "webdav-locks", "account-deletion", "websites"]
         }));
     }
 

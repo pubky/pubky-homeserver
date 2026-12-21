@@ -5,6 +5,8 @@
 
 use pubky_common::crypto::PublicKey;
 
+use crate::persistence::sql::entities::entry_lock::EntryLockRepository;
+use crate::persistence::sql::entry::EntryRepository;
 use crate::persistence::sql::user::{
     UserEntity, UserListPage, UserListQuery, UserOverview, UserRepository,
 };
@@ -254,6 +256,52 @@ impl UserService {
 
         Ok(updated)
     }
+
+    // ── Account deletion ───────────────────────────────────────────
+
+    /// Delete the account of `pubkey` if it holds no files.
+    ///
+    /// The server never purges files on the user's behalf: the client deletes
+    /// them one by one first, so every request stays bounded. The user row is
+    /// locked `FOR UPDATE`, which waits for any write or delete finalizing on
+    /// it (they hold `FOR NO KEY UPDATE`) and blocks any that starts later, so
+    /// no entry can appear between the check and the delete.
+    ///
+    /// Deleting the row cascades to sessions, grants, grant sessions, events
+    /// and every other table that references the user. WebDAV lock rows hold
+    /// the key only as a path prefix, so they are removed here explicitly.
+    pub async fn delete_account(&self, pubkey: &PublicKey) -> Result<(), DeleteAccountError> {
+        let mut tx = self.sql_db.pool().begin().await?;
+        let user = match UserRepository::get_for_update(pubkey, uexecutor!(tx)).await {
+            Ok(user) => user,
+            Err(sqlx::Error::RowNotFound) => return Err(DeleteAccountError::NotFound),
+            Err(e) => return Err(e.into()),
+        };
+        if EntryRepository::user_has_entries(user.id, uexecutor!(tx)).await? {
+            return Err(DeleteAccountError::HasFiles);
+        }
+        EntryLockRepository::delete_for_user(pubkey, uexecutor!(tx)).await?;
+        UserRepository::delete(user.id, uexecutor!(tx)).await?;
+        tx.commit().await?;
+
+        // A cached quota would otherwise outlive the account, and be served to
+        // a new signup with the same key until it expires.
+        self.quota_cache.remove(pubkey);
+        Ok(())
+    }
+}
+
+/// Why [`UserService::delete_account`] refused.
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteAccountError {
+    /// No user with this key, for example after a racing delete.
+    #[error("User not found")]
+    NotFound,
+    /// The account still holds at least one file, under any path.
+    #[error("The account still has files; delete them first")]
+    HasFiles,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
 }
 
 #[cfg(test)]
@@ -480,5 +528,112 @@ mod tests {
         // Cache should be invalidated — next resolve must return the new value
         let after = svc.resolve_quota(&pubkey).await.unwrap().unwrap();
         assert_eq!(after.storage_quota_mb, QuotaOverride::Value(42));
+    }
+
+    /// Wait until some connection of `db` is blocked on a row lock.
+    async fn wait_for_lock_waiter(db: &SqlDb) {
+        for _ in 0..500 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no connection ever waited on the user row");
+    }
+
+    /// A write finalizing while the delete starts: the delete waits for the
+    /// write's user lock, then sees its entry and refuses.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn delete_account_waits_for_a_finalizing_write() {
+        let context = crate::AppContext::test().await;
+        let db = context.sql_db.clone();
+        let pubkey = Keypair::random().public_key();
+        let user = context.user_service.create(&pubkey).await.unwrap();
+
+        let mut holder = db.pool().begin().await.unwrap();
+        context
+            .user_service
+            .get_for_no_key_update(&pubkey, uexecutor!(holder))
+            .await
+            .unwrap();
+
+        let svc = context.user_service.clone();
+        let key = pubkey.clone();
+        let delete = tokio::spawn(async move { svc.delete_account(&key).await });
+        wait_for_lock_waiter(&db).await;
+
+        let path = crate::shared::webdav::StoragePath::new("/pub/late.txt").unwrap();
+        EntryRepository::create(
+            user.id,
+            &path,
+            &pubky_common::crypto::Hash::from_bytes([0; 32]),
+            1,
+            "text/plain",
+            uexecutor!(holder),
+        )
+        .await
+        .unwrap();
+        holder.commit().await.unwrap();
+
+        let result = delete.await.unwrap();
+        assert!(
+            matches!(result, Err(DeleteAccountError::HasFiles)),
+            "got {result:?}"
+        );
+        assert!(context.user_service.get(&pubkey).await.is_ok());
+    }
+
+    /// A write finalizing after the delete took the user lock: it waits, then
+    /// finds no user and fails before publication, so no entry and no blob.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn write_after_delete_finds_no_user() {
+        let context = crate::AppContext::test().await;
+        let db = context.sql_db.clone();
+        let pubkey = Keypair::random().public_key();
+        let user = context.user_service.create(&pubkey).await.unwrap();
+
+        // The same steps as `delete_account`, held open across the write.
+        let mut holder = db.pool().begin().await.unwrap();
+        UserRepository::get_for_update(&pubkey, uexecutor!(holder))
+            .await
+            .unwrap();
+
+        let ctx = context.clone();
+        let entry_path = crate::shared::webdav::EntryPath::new(
+            pubkey.clone(),
+            crate::shared::webdav::StoragePath::new("/pub/late.txt").unwrap(),
+        );
+        let path = entry_path.clone();
+        let write = tokio::spawn(async move {
+            ctx.file_service
+                .write(&path, opendal::Buffer::from(vec![1u8; 10]))
+                .await
+        });
+        wait_for_lock_waiter(&db).await;
+
+        UserRepository::delete(user.id, uexecutor!(holder))
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+
+        assert!(write.await.unwrap().is_err());
+        let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM entries")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(entries, 0);
+        assert!(
+            context.file_service.blob_length(&entry_path).await.is_err(),
+            "the staged upload must not be published"
+        );
     }
 }

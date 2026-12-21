@@ -144,3 +144,188 @@ async fn account_reads_both_path_lists_from_a_near_limit_quota_patch() {
     assert!(quota.effective.allowed_write_paths.as_ref() == Some(&expected_paths));
     assert!(quota.overrides.allowed_write_paths.as_ref() == Some(&expected_paths));
 }
+
+/// `DELETE /account` on the homeserver's ICANN URL with an optional bearer.
+async fn delete_account(
+    client: &PubkyHttpClient,
+    url: &str,
+    bearer: Option<&str>,
+) -> reqwest::Response {
+    let mut rb = client.request(Method::DELETE, &url);
+    if let Some(bearer) = bearer {
+        rb = rb.header("Authorization", format!("Bearer {bearer}"));
+    }
+    rb.send().await.unwrap()
+}
+
+fn assert_status(err: &Error, expected: StatusCode) {
+    assert!(
+        matches!(err, Error::Request(RequestError::Server { status, .. }) if *status == expected),
+        "expected {expected}, got {err:?}"
+    );
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn delete_empty_account_ends_every_session() {
+    let testnet = build_full_testnet().await;
+    let server = testnet.homeserver_app();
+    let pubky = testnet.sdk().unwrap();
+    let signer = pubky.signer(Keypair::random());
+    signer.signup(&server.public_key(), None).await.unwrap();
+    let session = signer
+        .signin(ClientId::new("app.root").unwrap())
+        .await
+        .unwrap();
+    let other = signer
+        .signin(ClientId::new("app.other").unwrap())
+        .await
+        .unwrap();
+    let bearer = session.as_grant().unwrap().current_bearer().await;
+    let url = format!("{}account", server.icann_http_url());
+
+    session.as_grant().unwrap().delete_account().await.unwrap();
+
+    let response = delete_account(pubky.client(), &url, Some(&bearer)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = get_account(pubky.client(), &url, Some(&bearer)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // The other session's bearer is gone too, and refreshing it finds no user.
+    let err = other.as_grant().unwrap().account().await.unwrap_err();
+    assert!(
+        matches!(err, Error::CredentialRefresh(_)),
+        "expected a failed refresh, got {err:?}"
+    );
+    signer
+        .signin(ClientId::new("app.root").unwrap())
+        .await
+        .expect_err("signin must fail once the account is gone");
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn delete_account_needs_every_file_gone() {
+    let testnet = build_full_testnet().await;
+    let server = testnet.homeserver_app();
+    let pubky = testnet.sdk().unwrap();
+    let signer = pubky.signer(Keypair::random());
+    signer.signup(&server.public_key(), None).await.unwrap();
+    let session = signer
+        .signin(ClientId::new("app.root").unwrap())
+        .await
+        .unwrap();
+    let scoped_caps = Capabilities::builder()
+        .read_write("/pub/scoped.app/")
+        .unwrap()
+        .finish();
+    let scoped = grant_session(&testnet, &signer, scoped_caps, "scoped.app").await;
+
+    let paths = ["/pub/app/a.txt", "/pub/app/nested/b.txt", "/priv/app/c.txt"];
+    for path in paths {
+        session.storage().put(path, b"data".to_vec()).await.unwrap();
+    }
+
+    let err = scoped
+        .as_grant()
+        .unwrap()
+        .delete_account()
+        .await
+        .unwrap_err();
+    assert_status(&err, StatusCode::FORBIDDEN);
+
+    for path in &paths[..2] {
+        session.storage().delete(*path).await.unwrap();
+    }
+    // One private file left: refused, and the account is unchanged.
+    let err = session
+        .as_grant()
+        .unwrap()
+        .delete_account()
+        .await
+        .unwrap_err();
+    assert_status(&err, StatusCode::CONFLICT);
+    let account = session.as_grant().unwrap().account().await.unwrap();
+    assert!(account.used_bytes > 0);
+    session.storage().get(paths[2]).await.unwrap();
+
+    session.storage().delete(paths[2]).await.unwrap();
+    session.as_grant().unwrap().delete_account().await.unwrap();
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn signup_after_delete_starts_a_fresh_account() {
+    let testnet = build_full_testnet().await;
+    let server = testnet.homeserver_app();
+    let pubky = testnet.sdk().unwrap();
+    let signer = pubky.signer(Keypair::random());
+    signer.signup(&server.public_key(), None).await.unwrap();
+    let session = signer
+        .signin(ClientId::new("app.root").unwrap())
+        .await
+        .unwrap();
+    let fresh_default = session.as_grant().unwrap().account().await.unwrap().quota;
+    let old = grant_session(
+        &testnet,
+        &signer,
+        Capabilities::builder().cap(Capability::root()).finish(),
+        "old.app",
+    )
+    .await;
+
+    // A quota override that must not survive into the next account.
+    let admin_socket = server.admin_server().unwrap().listen_socket();
+    let response = pubky
+        .client()
+        .request(
+            Method::PATCH,
+            &format!(
+                "http://{admin_socket}/users/{}/quota",
+                signer.public_key().z32()
+            ),
+        )
+        .header("X-Admin-Password", "admin")
+        .header("Content-Type", "application/json")
+        .body(r#"{"storage_quota_mb": 1}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_ne!(
+        session.as_grant().unwrap().account().await.unwrap().quota,
+        fresh_default
+    );
+
+    session.as_grant().unwrap().delete_account().await.unwrap();
+    signer.signup(&server.public_key(), None).await.unwrap();
+    let renewed = signer
+        .signin(ClientId::new("app.root").unwrap())
+        .await
+        .unwrap();
+
+    let account = renewed.as_grant().unwrap().account().await.unwrap();
+    assert_eq!(account.used_bytes, 0);
+    assert_eq!(account.quota, fresh_default);
+    let err = old.as_grant().unwrap().account().await.unwrap_err();
+    assert_status(&err, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn info_advertises_account_deletion() {
+    let testnet = build_full_testnet().await;
+    let server = testnet.homeserver_app();
+    let info: serde_json::Value = PubkyHttpClient::new()
+        .unwrap()
+        .request(Method::GET, &format!("{}info", server.icann_http_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(info["features"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("account-deletion")));
+}

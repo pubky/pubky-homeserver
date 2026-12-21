@@ -246,6 +246,39 @@ test("Session: grant-only view exposes metadata; GrantManager manages grants", a
   t.end();
 });
 
+test("Session: grant.deleteAccount refuses while files remain, then deletes", async (t) => {
+  const sdk = Pubky.testnet();
+  const signer = sdk.signer(Keypair.random());
+
+  await signer.signup(HOMESERVER_PUBLICKEY);
+  const session = await signer.signin("delete-account-js.test");
+  const grant = session.grant!;
+  const path = "/priv/delete-account-js.test/file.txt";
+  await session.storage.putText(path, "left behind");
+
+  try {
+    await grant.deleteAccount();
+    t.fail("deleteAccount with a file left should fail");
+  } catch (error) {
+    assertPubkyError(t, error, "deleteAccount with files throws PubkyError");
+    t.equal(getStatusCode(error), 409, "deleteAccount status code is 409");
+  }
+  const account = await grant.account();
+  t.equal(account.disabled, false, "a refused delete leaves the account in place");
+
+  await session.storage.delete(path);
+  await grant.deleteAccount();
+
+  try {
+    await grant.account();
+    t.fail("a deleted account's session should be dead");
+  } catch (error) {
+    assertPubkyError(t, error, "dead session throws PubkyError");
+  }
+
+  t.end();
+});
+
 test("Session: cookie sessions expose cookie-only view", async (t) => {
   const sdk = Pubky.testnet();
   const signer = sdk.signer(Keypair.random());

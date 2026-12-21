@@ -98,6 +98,22 @@ impl GrantSession {
         Ok(AccountInfo(self.as_grant()?.account().await?))
     }
 
+    /// Delete this user's account on the homeserver.
+    ///
+    /// Requires write permission on the root scope (`/:rw`). The account must
+    /// hold no files: delete every file under `/pub/` and `/priv/` first. If
+    /// any remain, the promise rejects with HTTP `409` and nothing changes.
+    ///
+    /// On success every session of the account is gone, this one included:
+    /// further calls with it fail with `401`. Drop it and any persisted copy.
+    ///
+    /// @returns {Promise<void>}
+    #[wasm_bindgen(js_name = "deleteAccount")]
+    pub async fn delete_account(&self) -> JsResult<()> {
+        self.as_grant()?.delete_account().await?;
+        Ok(())
+    }
+
     /// Current grant id (`jti`) backing this session.
     ///
     /// @returns {Promise<string>}
