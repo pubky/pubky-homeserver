@@ -1,6 +1,15 @@
 use axum::{body::Body, http::StatusCode, response::Response};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use pubky_common::crypto::Hash;
 
 use crate::constants::{DEFAULT_LIST_LIMIT, DEFAULT_MAX_LIST_LIMIT};
+
+/// A content hash as responses give it: in the event stream, in a batch read
+/// and, quoted, as a file's `ETag`. They share this encoding so a client can
+/// compare one with another.
+pub(crate) fn content_hash_base64(hash: &Hash) -> String {
+    STANDARD.encode(hash.as_bytes())
+}
 
 /// Apply the default list limit and cap it at the maximum, preserving explicit zero.
 pub(crate) fn effective_list_limit(limit: Option<u16>) -> u16 {

@@ -766,7 +766,11 @@ mod tests {
         // One PROPFIND lists a whole folder, so the default configuration
         // limits them per client. Send well past the limit: tokens refill
         // while the loop runs, so the exact request that is refused varies.
-        let share = Share::new().await;
+        // The test config has no rate limits, so put the built-in ones back.
+        let share = Share::with_config(|c| {
+            c.drive.rate_limits = ConfigToml::default().drive.rate_limits;
+        })
+        .await;
         let path = share.dav("/pub/");
 
         let mut statuses = Vec::new();

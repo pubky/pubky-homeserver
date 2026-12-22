@@ -39,8 +39,11 @@ Each listener has its own client identity setting:
 `drive.pubky_client_identity` for Pubky TLS. Both default to `direct`.
 The modes determine which client IP is used for IP-based rate limits:
 
-- `direct` uses the TCP peer address. Behind a proxy, visitors share that
-  proxy's IP-based limits.
+- `direct` uses the TCP peer address. Behind a proxy, all visitors count as
+  one client and share every IP-based limit, including the built-in limit on
+  all requests. The homeserver logs at startup which listeners use this mode,
+  and each of them warns the first time it rate limits a client on the same
+  machine (a loopback address).
 - `proxy_protocol` requires a PROXY v1/v2 preface from a trusted proxy.
   The Caddy guides above use the
   [`reverse_proxy` transport option][caddy-proxy] to send it. For Pubky TLS,
@@ -78,9 +81,9 @@ values receive `400 Bad Request`, even on routes without IP limits.
 Address lists such as `X-Forwarded-For` chains are unsupported, and no other
 header is used as a fallback.
 
-For Cloudflare Tunnel, use `CF-Connecting-IP` as the header and trust only
-the local connector's source address. Keeping `direct` mode continues to
-share IP-based limits across visitors. See the
+Cloudflare Tunnel requires this mode, with `CF-Connecting-IP` as the header
+and only the local connector's source address trusted. In `direct` mode, one
+visitor can use up the sign-ins for everyone. See the
 [Cloudflare Tunnel guide](deploy/cloudflare-tunnel.md).
 
 Restart the homeserver after changing `config.toml`. See

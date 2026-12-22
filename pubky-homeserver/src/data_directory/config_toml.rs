@@ -56,6 +56,7 @@ pub struct PkdnsToml {
     pub public_ip: IpAddr,
     pub public_pubky_tls_port: Option<u16>,
     pub public_icann_http_port: Option<u16>,
+    /// Host browsers connect to. Its last label must not be a PKARR public key.
     pub icann_domain: Option<Domain>,
     pub user_keys_republisher_interval: u64,
     pub dht_bootstrap_nodes: Option<Vec<DomainPort>>,
@@ -64,6 +65,32 @@ pub struct PkdnsToml {
     pub dht_request_timeout_ms: Option<NonZeroU64>,
     /// Timeout for relay HTTP requests; omitted uses Pkarr's default.
     pub relay_request_timeout_ms: Option<NonZeroU64>,
+}
+
+impl PkdnsToml {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        let Some(Domain(host)) = &self.icann_domain else {
+            return Ok(());
+        };
+
+        // PKARR treats a public key in the last label as another lookup.
+        if pkarr::PublicKey::try_from(host.to_ascii_lowercase()).is_ok() {
+            anyhow::bail!(
+                "pkdns.icann_domain cannot be a PKARR public key or a subdomain of one. \
+                 Use your HTTPS hostname or IPv4 address."
+            );
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_pkdns<'de, D>(deserializer: D) -> Result<PkdnsToml, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pkdns = PkdnsToml::deserialize(deserializer)?;
+    pkdns.validate().map_err(serde::de::Error::custom)?;
+    Ok(pkdns)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -85,6 +112,35 @@ pub struct DriveToml {
     /// when a reverse proxy handles CORS, so browsers don't receive the
     /// headers twice.
     pub cors_headers: bool,
+    /// Limits of the batch read, `QUERY /storage`.
+    pub batch_read: BatchReadToml,
+}
+
+/// Limits of one batch read. An item over a limit is reported, not served.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct BatchReadToml {
+    /// How many files one request looks up.
+    #[serde(deserialize_with = "deserialize_batch_read_max_items")]
+    pub max_items: usize,
+    /// The largest file a batch returns, in bytes.
+    pub max_item_bytes: u64,
+}
+
+/// The entries of a batch are looked up in one query that binds two
+/// parameters per file, and Postgres takes at most 65535.
+const MAX_BATCH_READ_ITEMS: usize = 65_535 / 2;
+
+fn deserialize_batch_read_max_items<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let max_items = usize::deserialize(deserializer)?;
+    if !(1..=MAX_BATCH_READ_ITEMS).contains(&max_items) {
+        return Err(serde::de::Error::custom(format!(
+            "batch_read max_items must be between 1 and {MAX_BATCH_READ_ITEMS}"
+        )));
+    }
+    Ok(max_items)
 }
 
 fn deserialize_path_limits<'de, D>(deserializer: D) -> Result<Vec<PathLimit>, D::Error>
@@ -249,6 +305,7 @@ pub struct ConfigToml {
     /// Metrics server configuration.
     pub metrics: MetricsToml,
     /// Peer‐to‐peer DHT / PKDNS settings (public endpoints, bootstrap, relays).
+    #[serde(deserialize_with = "deserialize_pkdns")]
     pub pkdns: PkdnsToml,
     /// Inbox settings: whether it runs, ping expiry, and its limits.
     /// Validated during deserialization.
@@ -341,13 +398,16 @@ impl ConfigToml {
     }
 
     /// Returns a default config tuned for unit tests with full features enabled.
-    /// Note: Admin server is enabled, Metrics server is disabled.
+    /// Note: Admin server is enabled, Metrics server is disabled, and there are
+    /// no rate limits.
     /// Use this for backward compatibility with external codebases using `EphemeralTestnet::start()`.
     #[cfg(any(test, feature = "testing"))]
     pub fn default_test_config() -> Self {
         let mut config = Self::default();
         config.general.database_url = None; // Ephemeral mode does not read it; see `AppContext::new_ephemeral`.
         config.general.signup_mode = SignupMode::Open;
+        // Tests send every request from one address, which the built-in limits would throttle.
+        config.drive.rate_limits.clear();
         // Use ephemeral ports (0) so parallel tests don't collide.
         config.drive.icann_listen_socket = SocketAddr::from(([127, 0, 0, 1], 0));
         config.drive.pubky_listen_socket = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -426,7 +486,6 @@ mod tests {
     use crate::shared::quota::{LimitKey, LimitKeyType};
 
     use super::*;
-    use axum::http::Method;
     use pubky_common::crypto::Keypair;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -523,12 +582,50 @@ mod tests {
         }
     }
 
+    fn config_with_icann_domain(host: &str) -> Result<ConfigToml, ConfigReadError> {
+        ConfigToml::from_str_with_defaults(&format!("[pkdns]\nicann_domain = '{host}'"))
+    }
+
+    #[test]
+    fn icann_domain_rejects_pkarr_keys_and_their_subdomains() {
+        let key = Keypair::random().public_key().z32();
+        for host in [&key, &key.to_ascii_uppercase(), &format!("hs.{key}")] {
+            let error = config_with_icann_domain(host).unwrap_err();
+            assert!(error.to_string().contains("pkdns.icann_domain"), "{error}");
+        }
+    }
+
+    #[test]
+    fn icann_domain_accepts_hostnames_and_ipv4_addresses() {
+        let key = Keypair::random().public_key().z32();
+        for host in [
+            "localhost",
+            "203.0.113.1",
+            "hs.example.com",
+            &format!("{key}.example.com"),
+        ] {
+            let config = config_with_icann_domain(host).unwrap();
+            assert_eq!(config.pkdns.icann_domain, Some(Domain(host.to_owned())));
+        }
+    }
+
     #[test]
     fn pkarr_request_timeouts_reject_zero() {
         for setting in ["dht_request_timeout_ms", "relay_request_timeout_ms"] {
             let raw = format!("[pkdns]\n{setting} = 0");
             assert!(ConfigToml::from_str_with_defaults(&raw).is_err());
         }
+    }
+
+    #[test]
+    fn batch_read_max_items_is_bounded() {
+        for max_items in [0, MAX_BATCH_READ_ITEMS + 1] {
+            let raw = format!("[drive.batch_read]\nmax_items = {max_items}");
+            let error = ConfigToml::from_str_with_defaults(&raw).unwrap_err();
+            assert!(error.to_string().contains("max_items must be between"));
+        }
+        let raw = format!("[drive.batch_read]\nmax_items = {MAX_BATCH_READ_ITEMS}");
+        assert!(ConfigToml::from_str_with_defaults(&raw).is_ok());
     }
 
     #[test]
@@ -567,12 +664,18 @@ mod tests {
         assert_eq!(c.pkdns.dht_request_timeout_ms, None);
         assert_eq!(c.pkdns.relay_request_timeout_ms, None);
         assert!(!c.drive.webdav);
-        assert_eq!(c.drive.rate_limits.len(), 3);
-        assert_eq!(c.drive.rate_limits[0].path.0, "/signup_tokens/*");
-        assert_eq!(c.drive.rate_limits[1].path.0, "/account");
-        assert_eq!(c.drive.rate_limits[1].method.0, Method::GET);
-        assert_eq!(c.drive.rate_limits[2].path.0, "/pub/**");
-        assert_eq!(c.drive.rate_limits[2].method.0.as_str(), "PROPFIND");
+        assert!(c
+            .drive
+            .rate_limits
+            .iter()
+            .all(|limit| limit.key == LimitKeyType::Ip));
+        assert_eq!(
+            c.drive.batch_read,
+            BatchReadToml {
+                max_items: 100,
+                max_item_bytes: 4096,
+            }
+        );
         assert_eq!(c.default_quotas, DefaultQuotasToml::default());
         assert_eq!(c.storage.default_quota_mb, None);
         assert_eq!(c.storage.backend, StorageConfigToml::FileSystem);
@@ -586,6 +689,17 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[test]
+    fn last_built_in_rate_limit_covers_every_request() {
+        let limits = ConfigToml::default().drive.rate_limits;
+        let catch_all = limits.last().unwrap();
+        for path in ["/", "/signup", "/events-stream", "/pub/app/file.txt"] {
+            assert!(catch_all.path.is_match(path), "{path}");
+        }
+        assert_eq!(catch_all.method.to_string(), "*");
+        assert_eq!(catch_all.burst.map(|burst| burst.get()), Some(1000));
     }
 
     #[test]
@@ -720,8 +834,10 @@ trusted_proxies = ["127.0.0.1/32"]"#,
         let s = "[logging]\nlevel=\"trace\"\nmodule_levels = [ ]";
         let merged: ConfigToml = ConfigToml::from_str_with_defaults(s).unwrap();
         // Default rate limits should be preserved from defaults
-        assert_eq!(merged.drive.rate_limits.len(), 3);
-        assert_eq!(merged.drive.rate_limits[0].path.0, "/signup_tokens/*");
+        assert_eq!(
+            merged.drive.rate_limits,
+            ConfigToml::default().drive.rate_limits
+        );
         let expected_logging = Some(LoggingToml {
             level: LogLevel::from_str("trace").unwrap(),
             module_levels: vec![],
@@ -751,23 +867,36 @@ trusted_proxies = ["127.0.0.1/32"]"#,
     }
 
     #[test]
-    fn added_rate_limit_keeps_the_built_in_ones() {
-        let raw = r#"
-            [[drive.rate_limits]]
-            path = "/session"
-            method = "POST"
-            quota = "20r/m"
-            key = "ip"
-            "#;
+    fn built_in_rate_limits() {
         assert_eq!(
-            merged_rate_limits(raw),
+            merged_rate_limits(""),
             [
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
                 rate_limit("GET", "/account", "60r/m"),
                 rate_limit("PROPFIND", "/pub/**", "120r/m"),
+                rate_limit("QUERY", "/storage", "10r/s"),
+                rate_limit("POST", "/signup", "10r/m"),
+                rate_limit("POST", "/auth/grant/signup", "10r/m"),
                 rate_limit("POST", "/session", "20r/m"),
+                rate_limit("POST", "/auth/grant/session", "20r/m"),
+                rate_limit("POST", "/auth/grant/reconnect", "20r/m"),
+                rate_limit("*", "/**", "6000r/m"),
             ]
         );
+    }
+
+    #[test]
+    fn added_rate_limit_keeps_the_built_in_ones() {
+        let raw = r#"
+            [[drive.rate_limits]]
+            path = "/pub/**"
+            method = "PUT"
+            quota = "30r/m"
+            key = "ip"
+            "#;
+        let mut expected = merged_rate_limits("");
+        expected.push(rate_limit("PUT", "/pub/**", "30r/m"));
+        assert_eq!(merged_rate_limits(raw), expected);
     }
 
     #[test]
@@ -792,16 +921,14 @@ trusted_proxies = ["127.0.0.1/32"]"#,
             quota = "1r/m"
             key = "ip"
             "#;
-        assert_eq!(
-            merged_rate_limits(raw),
-            [
-                rate_limit("GET", "/signup_tokens/*", "10r/m"),
-                rate_limit("PROPFIND", "/pub/**", "120r/m"),
-                rate_limit("GET", "/account", "120r/m"),
-                rate_limit("GET", "/account", "5r/s"),
-                rate_limit("DELETE", "/account", "1r/m"),
-            ]
-        );
+        let mut expected = merged_rate_limits("");
+        expected.retain(|limit| *limit != rate_limit("GET", "/account", "60r/m"));
+        expected.extend([
+            rate_limit("GET", "/account", "120r/m"),
+            rate_limit("GET", "/account", "5r/s"),
+            rate_limit("DELETE", "/account", "1r/m"),
+        ]);
+        assert_eq!(merged_rate_limits(raw), expected);
     }
 
     #[test]
@@ -829,10 +956,13 @@ trusted_proxies = ["127.0.0.1/32"]"#,
                 limit.method.to_string(),
                 limit.path.0.clone(),
                 limit.quota.to_string(),
+                limit
+                    .burst
+                    .map_or("-".to_owned(), |burst| burst.to_string()),
                 limit.key.to_string(),
             ];
             let is_listed = SAMPLE_CONFIG.lines().any(|line| {
-                line.starts_with('#') && line.split_whitespace().skip(1).take(4).eq(row.iter())
+                line.starts_with('#') && line.split_whitespace().skip(1).take(5).eq(row.iter())
             });
             assert!(is_listed, "config.sample.toml does not list {limit}");
         }

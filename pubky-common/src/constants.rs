@@ -37,6 +37,9 @@ pub mod features {
     /// each ping with a custom grant proof, recipients use their grant
     /// session. See [`crate::inbox`].
     pub const INBOX: &str = "inbox";
+    /// Homeserver returns many small public files in one `QUERY /storage`
+    /// request.
+    pub const BATCH_READ: &str = "batch-read";
 }
 
 /// Local test network's hardcoded port numbers for local development.

@@ -10,9 +10,10 @@ use axum::{
 };
 use futures_util::future::BoxFuture;
 use governor::clock::Clock;
-use std::{convert::Infallible, task::Poll, time::Duration};
+use std::{convert::Infallible, sync::atomic::Ordering, task::Poll, time::Duration};
 use tower::{Layer, Service};
 
+use crate::client_server::client_identity::DirectClientIdentity;
 use crate::shared::quota::{LimitKey, PathLimit};
 use crate::shared::HttpError;
 
@@ -138,11 +139,12 @@ fn check_request_count_limits(limits: &[LimitTuple], req: &Request<Body>) -> Res
         };
         if let Err(e) = limit.limiter.check_key(bucket_key) {
             let retry_after = e.wait_time_from(limit.limiter.clock().now());
-            let retry_after_secs = retry_after.as_secs().max(1);
+            let retry_after_secs = whole_seconds_rounded_up(retry_after);
             tracing::debug!(
                 "Rate limit of {} exceeded for {key}: {e}. Retry after {retry_after_secs}s",
                 limit.limit.quota,
             );
+            warn_if_local_proxy_is_limited(req, &key);
 
             return Err(
                 HttpError::too_many_requests("Rate limit exceeded", retry_after_secs)
@@ -153,10 +155,42 @@ fn check_request_count_limits(limits: &[LimitTuple], req: &Request<Body>) -> Res
     Ok(())
 }
 
+/// The `Retry-After` value for a wait: whole seconds, rounded up so that a
+/// client retrying after exactly that long is not rejected again, and at least 1.
+fn whole_seconds_rounded_up(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+}
+
+/// Warn, once per listener, when an IP limit rejects a loopback client on a
+/// `direct` listener.
+///
+/// Such a client is almost always a reverse proxy on this machine. Its
+/// visitors then share every per-IP limit, which the operator fixes by
+/// configuring the listener's client identity.
+fn warn_if_local_proxy_is_limited(req: &Request<Body>, key: &LimitKey) {
+    let Some(identity) = req.extensions().get::<DirectClientIdentity>() else {
+        return;
+    };
+    if !matches!(key, LimitKey::Ip(ip) if ip.is_loopback()) {
+        return;
+    }
+    if identity.proxy_warned.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::warn!(
+        listener = identity.listener,
+        "Rate limited a client on this machine. If it is a reverse proxy, all its visitors \
+         share one per-IP rate limit: set `drive.icann_client_identity` or \
+         `drive.pubky_client_identity` for this listener (see docs/DEPLOY.md, \
+         \"Client addresses and rate limits\")."
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{atomic::AtomicUsize, Arc},
         time::Duration,
     };
 
@@ -175,9 +209,11 @@ mod tests {
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
     use tower_cookies::CookieManagerLayer;
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
 
     use crate::client_server::client_identity::{
-        with_http_header_identity, ClientIdentityAcceptor,
+        with_http_header_identity, ClientIdentityAcceptor, HeaderClientIp,
     };
     use crate::client_server::middleware::request_tenant::RequestTenant;
     use crate::client_server::routes::tenants::LEGACY_STORAGE_ROUTE;
@@ -189,6 +225,51 @@ mod tests {
     use crate::shared::test_service::ReadinessRequiredService;
 
     use super::*;
+
+    /// Counts the warnings logged while it is the subscriber.
+    struct WarningCounter(Arc<AtomicUsize>);
+
+    impl<S: Subscriber> tracing_subscriber::Layer<S> for WarningCounter {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() == Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The number of warnings logged when two `direct` listeners each reject a
+    /// client at `ip` several times.
+    fn warnings_from_two_direct_listeners(ip: &str) -> usize {
+        let layer = RequestRateLimitLayer::from_path_limits(vec![ip_limit()]).unwrap();
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(WarningCounter(warnings.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            for listener in ["first", "second"] {
+                let identity = DirectClientIdentity::new(listener);
+                let rejections = (0..4)
+                    .filter(|_| {
+                        let mut request = Request::post("/upload").body(Body::empty()).unwrap();
+                        request
+                            .extensions_mut()
+                            .insert(HeaderClientIp(ip.parse().unwrap()));
+                        request.extensions_mut().insert(identity.clone());
+                        check_request_count_limits(&layer.limits, &request).is_err()
+                    })
+                    .count();
+                assert!(rejections > 1, "{listener}: {rejections}");
+            }
+        });
+        warnings.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn warns_once_per_direct_listener_that_limits_a_loopback_client() {
+        assert_eq!(warnings_from_two_direct_listeners("127.0.0.1"), 2);
+        assert_eq!(warnings_from_two_direct_listeners("::1"), 2);
+        // A remote client is itself, not a proxy on this machine.
+        assert_eq!(warnings_from_two_direct_listeners("203.0.113.1"), 0);
+    }
 
     #[tokio::test]
     async fn calls_the_service_instance_that_was_polled_ready() {
@@ -417,6 +498,34 @@ mod tests {
         let response = check_request_count_limits(&[limit], &request).unwrap_err();
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn limit_on_all_paths_covers_targets_that_are_not_paths() {
+        let mut path_limit = ip_limit();
+        path_limit.path = GlobPattern::new("/**");
+        path_limit.method = "*".parse().unwrap();
+        let limits = [LimitTuple::new(path_limit).unwrap()];
+
+        let request = |method: Method, target: &str| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(target)
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(HeaderClientIp("203.0.113.1".parse().unwrap()));
+            request
+        };
+        // Use up the limit of one request per minute.
+        check_request_count_limits(&limits, &request(Method::GET, "/")).unwrap();
+
+        for (method, target) in [(Method::OPTIONS, "*"), (Method::CONNECT, "example.com:443")] {
+            let response =
+                check_request_count_limits(&limits, &request(method, target)).expect_err(target);
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{target}");
+        }
     }
 
     async fn proxy_request(socket: SocketAddr, source_ip: &str) -> String {
@@ -750,6 +859,14 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(raw_get(socket, "/%70ub/file", &whitelisted).await.0, 200);
         }
+    }
+
+    #[test]
+    fn retry_after_rounds_up_to_whole_seconds() {
+        assert_eq!(whole_seconds_rounded_up(Duration::ZERO), 1);
+        assert_eq!(whole_seconds_rounded_up(Duration::from_millis(400)), 1);
+        assert_eq!(whole_seconds_rounded_up(Duration::from_secs(2)), 2);
+        assert_eq!(whole_seconds_rounded_up(Duration::from_millis(2001)), 3);
     }
 
     /// A `429 Too Many Requests` response must carry a `Retry-After: <seconds>` header whose value

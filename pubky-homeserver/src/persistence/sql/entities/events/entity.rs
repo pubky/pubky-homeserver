@@ -9,7 +9,7 @@ use time::PlainDateTime;
 use crate::{
     persistence::sql::{events::EventIden, user::UserIden},
     shared::{
-        timestamp,
+        content_hash_base64, timestamp,
         webdav::{EntryPath, StoragePath},
     },
 };
@@ -31,7 +31,7 @@ impl EventEntity {
 
     /// Full `pubky://` URI of this event's resource, e.g. `pubky://<z32>/pub/file.txt`.
     pub(crate) fn pubky_uri(&self) -> String {
-        format!("pubky://{}{}", self.user_pubkey.z32(), self.path.path())
+        self.path.pubky_uri()
     }
 
     /// SSE message shared by the public and admin event streams: the event type as the `event:`
@@ -47,9 +47,7 @@ impl EventEntity {
     fn to_sse_data(&self) -> String {
         let mut lines = vec![self.pubky_uri(), format!("cursor: {}", self.cursor())];
         if let Some(hash) = self.event_type.content_hash() {
-            let hash_base64 =
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, hash.as_bytes());
-            lines.push(format!("content_hash: {hash_base64}"));
+            lines.push(format!("content_hash: {}", content_hash_base64(hash)));
         }
         // Appended last, so clients that read the earlier lines by position keep working.
         match timestamp::to_rfc3339_utc(&self.created_at) {
