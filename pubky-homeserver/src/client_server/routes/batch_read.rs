@@ -246,12 +246,7 @@ mod tests {
 
     impl Environment {
         async fn new(configure: impl FnOnce(&mut ConfigToml)) -> Self {
-            let context = AppContext::test_with_config(|config| {
-                // The test server gives requests no client address to limit by.
-                config.drive.rate_limits.clear();
-                configure(config);
-            })
-            .await;
+            let context = AppContext::test_with_config(configure).await;
             let server = TestServer::new(ClientServer::create_router(context.clone()).unwrap());
             let keypair = Keypair::random();
             let cookie = signup_cookie(&server, &keypair, vec![Capability::root()]).await;
@@ -696,7 +691,12 @@ mod tests {
     #[tokio::test]
     #[pubky_test_utils::test]
     async fn the_default_rate_limit_applies_to_the_batch_read_only() {
-        let server = ClientServer::start(AppContext::test().await).await.unwrap();
+        // The test config has no rate limits, so put the built-in ones back.
+        let context = AppContext::test_with_config(|config| {
+            config.drive.rate_limits = ConfigToml::default().drive.rate_limits;
+        })
+        .await;
+        let server = ClientServer::start(context).await.unwrap();
         let base = server.icann_http_url_string();
         let client = reqwest::Client::new();
         let file = format!(
