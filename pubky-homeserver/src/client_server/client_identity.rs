@@ -1,6 +1,10 @@
 //! Identify TCP connections and resolve trusted HTTP client headers per request.
 
-use std::{io, net::IpAddr};
+use std::{
+    io,
+    net::IpAddr,
+    sync::{atomic::AtomicBool, Arc},
+};
 
 use axum::{
     extract::{Request, State},
@@ -87,6 +91,25 @@ where
             let service = Extension(address).layer(service);
             Ok((stream, service))
         })
+    }
+}
+
+/// Marks requests from a listener in `direct` mode, where the client address
+/// is the TCP peer and a reverse proxy would hide its visitors behind its own.
+#[derive(Clone)]
+pub(crate) struct DirectClientIdentity {
+    /// The listener's name, for log messages.
+    pub(crate) listener: &'static str,
+    /// Set once the listener has warned that a local proxy was rate limited.
+    pub(crate) proxy_warned: Arc<AtomicBool>,
+}
+
+impl DirectClientIdentity {
+    pub(crate) fn new(listener: &'static str) -> Self {
+        Self {
+            listener,
+            proxy_warned: Arc::default(),
+        }
     }
 }
 
