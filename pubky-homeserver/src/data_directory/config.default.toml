@@ -31,6 +31,13 @@ quota = "120r/m"
 key = "ip"
 
 [[drive.rate_limits]]
+path = "/storage"
+method = "QUERY"
+quota = "10r/s"
+key = "ip"
+burst = 20
+
+[[drive.rate_limits]]
 path = "/signup"
 method = "POST"
 quota = "10r/m"
@@ -72,6 +79,10 @@ method = "*"
 quota = "6000r/m"
 burst = 1000
 key = "ip"
+
+[drive.batch_read]
+max_items = 100
+max_item_bytes = 4096
 
 [default_quotas]
 

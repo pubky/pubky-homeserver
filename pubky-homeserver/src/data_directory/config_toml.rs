@@ -112,6 +112,35 @@ pub struct DriveToml {
     /// when a reverse proxy handles CORS, so browsers don't receive the
     /// headers twice.
     pub cors_headers: bool,
+    /// Limits of the batch read, `QUERY /storage`.
+    pub batch_read: BatchReadToml,
+}
+
+/// Limits of one batch read. An item over a limit is reported, not served.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct BatchReadToml {
+    /// How many files one request looks up.
+    #[serde(deserialize_with = "deserialize_batch_read_max_items")]
+    pub max_items: usize,
+    /// The largest file a batch returns, in bytes.
+    pub max_item_bytes: u64,
+}
+
+/// The entries of a batch are looked up in one query that binds two
+/// parameters per file, and Postgres takes at most 65535.
+const MAX_BATCH_READ_ITEMS: usize = 65_535 / 2;
+
+fn deserialize_batch_read_max_items<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let max_items = usize::deserialize(deserializer)?;
+    if !(1..=MAX_BATCH_READ_ITEMS).contains(&max_items) {
+        return Err(serde::de::Error::custom(format!(
+            "batch_read max_items must be between 1 and {MAX_BATCH_READ_ITEMS}"
+        )));
+    }
+    Ok(max_items)
 }
 
 fn deserialize_path_limits<'de, D>(deserializer: D) -> Result<Vec<PathLimit>, D::Error>
@@ -589,6 +618,17 @@ mod tests {
     }
 
     #[test]
+    fn batch_read_max_items_is_bounded() {
+        for max_items in [0, MAX_BATCH_READ_ITEMS + 1] {
+            let raw = format!("[drive.batch_read]\nmax_items = {max_items}");
+            let error = ConfigToml::from_str_with_defaults(&raw).unwrap_err();
+            assert!(error.to_string().contains("max_items must be between"));
+        }
+        let raw = format!("[drive.batch_read]\nmax_items = {MAX_BATCH_READ_ITEMS}");
+        assert!(ConfigToml::from_str_with_defaults(&raw).is_ok());
+    }
+
+    #[test]
     fn test_default_config() {
         let c = ConfigToml::default();
         assert_eq!(c.general.signup_mode, SignupMode::TokenRequired);
@@ -629,6 +669,13 @@ mod tests {
             .rate_limits
             .iter()
             .all(|limit| limit.key == LimitKeyType::Ip));
+        assert_eq!(
+            c.drive.batch_read,
+            BatchReadToml {
+                max_items: 100,
+                max_item_bytes: 4096,
+            }
+        );
         assert_eq!(c.default_quotas, DefaultQuotasToml::default());
         assert_eq!(c.storage.default_quota_mb, None);
         assert_eq!(c.storage.backend, StorageConfigToml::FileSystem);
@@ -827,6 +874,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
                 rate_limit("GET", "/account", "60r/m"),
                 rate_limit("PROPFIND", "/pub/**", "120r/m"),
+                rate_limit("QUERY", "/storage", "10r/s"),
                 rate_limit("POST", "/signup", "10r/m"),
                 rate_limit("POST", "/auth/grant/signup", "10r/m"),
                 rate_limit("POST", "/session", "20r/m"),

@@ -19,7 +19,7 @@ use bytes::Bytes;
 use futures_util::{stream::StreamExt, Stream};
 #[cfg(test)]
 use opendal::Buffer;
-use opendal::{Operator, Writer};
+use opendal::{ErrorKind, Operator, Reader, Writer};
 use pubky_common::crypto::PublicKey;
 
 use crate::persistence::files::tenant_scope_layer::TenantScopeLayer;
@@ -186,6 +186,26 @@ pub struct OpendalService {
     pub(crate) admin_operator: Operator,
 }
 
+/// What [`OpendalService::read_up_to`] found.
+#[derive(Debug)]
+pub enum BoundedRead {
+    Content(Bytes),
+    /// The blob is longer than the limit and was not read.
+    TooLarge {
+        length: u64,
+    },
+}
+
+/// Whether the blob behind `reader` has no byte at `length`.
+async fn ends_at(reader: &Reader, length: u64) -> Result<bool, opendal::Error> {
+    match reader.read(length..length + 1).await {
+        Ok(next) => Ok(next.is_empty()),
+        // A bounded read that starts at the end of the blob is refused.
+        Err(error) if error.kind() == ErrorKind::RangeNotSatisfied => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 impl OpendalService {
     /// The operator a public WebDAV share is served from: the app-facing
     /// operator confined to `owner`'s public folder, so nothing outside it is
@@ -274,6 +294,55 @@ impl OpendalService {
         }
         let stream = reader.await?.into_bytes_stream(0..length).await?;
         Ok((length, Box::new(stream)))
+    }
+
+    /// The whole stored blob, unless it is longer than `max_length`.
+    ///
+    /// As [`get_sized_stream`](Self::get_sized_stream) does, a `stat` gives
+    /// the length and the read is of exactly that many bytes. A blob over
+    /// `max_length` is not read at all, and the backend sizes its buffer to
+    /// the blob, not to a default that suits large files.
+    pub async fn read_up_to(
+        &self,
+        path: &EntryPath,
+        max_length: u64,
+    ) -> Result<BoundedRead, FileIoError> {
+        let metadata = self.operator.stat(path.as_str()).await?;
+        let length = metadata.content_length();
+        if length > max_length {
+            return Ok(BoundedRead::TooLarge { length });
+        }
+        let content = self.read_whole(path, length, metadata.etag()).await?;
+        Ok(BoundedRead::Content(content))
+    }
+
+    /// The blob a `stat` found to be `length` bytes long, or an error when it
+    /// has been overwritten since.
+    ///
+    /// With an ETag the backend refuses the read of another version. Without
+    /// one, as on the filesystem backend, an overwrite by a longer blob would
+    /// pass for the first `length` bytes of it, so the read also checks that
+    /// the blob ends there. Both reads are of one open file.
+    async fn read_whole(
+        &self,
+        path: &EntryPath,
+        length: u64,
+        etag: Option<&str>,
+    ) -> Result<Bytes, FileIoError> {
+        let mut reader = self.operator.reader_with(path.as_str());
+        if let Some(etag) = etag {
+            reader = reader.if_match(etag);
+        }
+        let reader = reader.await?;
+        let content = reader.read(0..length).await?.to_bytes();
+        if etag.is_none() && !ends_at(&reader, length).await? {
+            return Err(opendal::Error::new(
+                ErrorKind::ConditionNotMatch,
+                "the blob was overwritten while it was read",
+            )
+            .into());
+        }
+        Ok(content)
     }
 
     /// The size of the stored blob.
@@ -401,6 +470,27 @@ mod tests {
             .await
             .unwrap()
             .expect_err("a read of another version of the blob is refused");
+    }
+
+    /// A backend without ETags cannot refuse the read of a blob that was
+    /// overwritten after its `stat`. A longer blob is caught by where it
+    /// ends, so its beginning is not taken for the file the `stat` saw.
+    #[tokio::test]
+    async fn a_blob_longer_than_its_stat_is_not_read_as_whole() {
+        let (fs_operator, _tmp_dir) = get_fs_operator();
+        for operator in [fs_operator, get_memory_operator()] {
+            let service = OpendalService::new_from_operator(operator);
+            let path = EntryPath::new(
+                pubky_common::crypto::Keypair::random().public_key(),
+                StoragePath::new("/pub/grown.txt").unwrap(),
+            );
+            service.write(&path, b"abcdef".to_vec()).await.unwrap();
+
+            let whole = service.read_whole(&path, 6, None).await.unwrap();
+            assert_eq!(whole.to_vec(), b"abcdef");
+            let overwritten = service.read_whole(&path, 3, None).await;
+            assert!(overwritten.is_err(), "{overwritten:?}");
+        }
     }
 
     /// A download is one read of the backend, whatever the blob's size. On

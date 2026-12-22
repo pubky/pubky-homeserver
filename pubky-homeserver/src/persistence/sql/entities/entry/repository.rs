@@ -12,6 +12,7 @@ use crate::{
 use sea_query::{Alias, Expr, ExprTrait, Iden, Order, PostgresQueryBuilder, Query, SimpleExpr};
 use sea_query_sqlx::SqlxBinder;
 use sqlx::{postgres::PgRow, Row};
+use std::collections::{HashMap, HashSet};
 
 pub const ENTRY_TABLE: &str = "entries";
 
@@ -87,6 +88,82 @@ impl EntryRepository {
         let con = executor.get_con().await?;
         let entry: EntryEntity = sqlx::query_as_with(&query, values).fetch_one(con).await?;
         Ok(entry)
+    }
+
+    /// Get the entries at `paths`, in no particular order. A path without an
+    /// entry is left out.
+    /// The executor can either be db.pool() or a transaction.
+    pub async fn get_many_by_paths<'a>(
+        paths: &[EntryPath],
+        executor: &mut UnifiedExecutor<'a>,
+    ) -> Result<Vec<EntryEntity>, sqlx::Error> {
+        // The owners' ids are looked up first, so the entries are filtered on
+        // their own columns and each path is one search of the unique
+        // (user, path) index. Filtered on the owners' keys, across the join,
+        // Postgres can instead scan a path's entries of every user.
+        let user_ids = Self::user_ids_by_public_key(paths, executor).await?;
+        let user_and_path: Vec<(i32, &str)> = paths
+            .iter()
+            .filter_map(|path| {
+                let user_id = user_ids.get(&path.pubkey().z32())?;
+                Some((*user_id, path.path().as_str()))
+            })
+            .collect();
+        // `IN ()` is not valid SQL.
+        if user_and_path.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entry_user_and_path = Expr::tuple([
+            Expr::col((ENTRY_TABLE, EntryIden::User)),
+            Expr::col((ENTRY_TABLE, EntryIden::Path)),
+        ]);
+        let statement = Query::select()
+            .from(ENTRY_TABLE)
+            .columns([
+                (ENTRY_TABLE, EntryIden::Id),
+                (ENTRY_TABLE, EntryIden::User),
+                (ENTRY_TABLE, EntryIden::Path),
+                (ENTRY_TABLE, EntryIden::ContentHash),
+                (ENTRY_TABLE, EntryIden::ContentLength),
+                (ENTRY_TABLE, EntryIden::ContentType),
+                (ENTRY_TABLE, EntryIden::ModifiedAt),
+                (ENTRY_TABLE, EntryIden::CreatedAt),
+            ])
+            .column((USER_TABLE, UserIden::PublicKey))
+            .left_join(
+                USER_TABLE,
+                Expr::col((ENTRY_TABLE, EntryIden::User)).eq(Expr::col((USER_TABLE, UserIden::Id))),
+            )
+            .and_where(entry_user_and_path.in_tuples(user_and_path))
+            .to_owned();
+        let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
+        let con = executor.get_con().await?;
+        let entries: Vec<EntryEntity> = sqlx::query_as_with(&query, values).fetch_all(con).await?;
+        Ok(entries)
+    }
+
+    /// The ids of the users that own `paths`, by public key. An owner who is
+    /// not a user here is left out.
+    async fn user_ids_by_public_key<'a>(
+        paths: &[EntryPath],
+        executor: &mut UnifiedExecutor<'a>,
+    ) -> Result<HashMap<String, i32>, sqlx::Error> {
+        let public_keys: HashSet<String> = paths.iter().map(|path| path.pubkey().z32()).collect();
+        if public_keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let statement = Query::select()
+            .from(USER_TABLE)
+            .columns([UserIden::Id, UserIden::PublicKey])
+            .and_where(Expr::col(UserIden::PublicKey).is_in(public_keys))
+            .to_owned();
+        let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
+        let con = executor.get_con().await?;
+        let rows: Vec<(i32, String)> = sqlx::query_as_with(&query, values).fetch_all(con).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, public_key)| (public_key, id))
+            .collect())
     }
 
     /// List the entries whose path matches the PostgreSQL regular expression

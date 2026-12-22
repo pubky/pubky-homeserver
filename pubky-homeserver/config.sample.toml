@@ -94,6 +94,7 @@ cors_headers = true
 #   GET       /signup_tokens/*       10r/m    -      ip   slows brute-forcing of invite codes
 #   GET       /account               60r/m    -      ip   each read costs a database lookup
 #   PROPFIND  /pub/**                120r/m   -      ip   one WebDAV listing reads a whole folder
+#   QUERY     /storage               10r/s    20     ip   one batch does the work of many file reads
 #   POST      /signup                10r/m    -      ip   account creation
 #   POST      /auth/grant/signup     10r/m    -      ip   account creation
 #   POST      /session               20r/m    -      ip   sign-in
@@ -102,6 +103,9 @@ cors_headers = true
 #   *         /**                    6000r/m  1000   ip   every request, including storage
 #
 # The PROPFIND limit only matters with `webdav = true`.
+#
+# A batch read matches the path "/storage" only: a limit on a storage path,
+# such as GET "/pub/**", does not count the files read through a batch.
 #
 # Your entries are added to the built-in limits. An entry with the same
 # `method` and `path` as a built-in limit replaces it; write the whole rule,
@@ -122,6 +126,16 @@ key = "ip"
 whitelist = [
     "203.0.113.7"
 ]
+
+# Limits of the batch read, `QUERY /storage`, which returns many small
+# public files in one response.
+[drive.batch_read]
+# How many files one request looks up, from 1 to 32767. The rest are reported
+# as `deferred`, and the client asks for them again.
+max_items = 100
+# The largest file a batch returns, in bytes. A larger file is reported as
+# `too_large`, and the client reads it with a plain GET.
+max_item_bytes = 4096
 
 [default_quotas]
 # Default bandwidth limits for the rate limiter.
