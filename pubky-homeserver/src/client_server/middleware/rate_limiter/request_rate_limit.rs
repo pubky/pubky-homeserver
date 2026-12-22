@@ -139,7 +139,7 @@ fn check_request_count_limits(limits: &[LimitTuple], req: &Request<Body>) -> Res
         };
         if let Err(e) = limit.limiter.check_key(bucket_key) {
             let retry_after = e.wait_time_from(limit.limiter.clock().now());
-            let retry_after_secs = retry_after.as_secs().max(1);
+            let retry_after_secs = whole_seconds_rounded_up(retry_after);
             tracing::debug!(
                 "Rate limit of {} exceeded for {key}: {e}. Retry after {retry_after_secs}s",
                 limit.limit.quota,
@@ -153,6 +153,12 @@ fn check_request_count_limits(limits: &[LimitTuple], req: &Request<Body>) -> Res
         }
     }
     Ok(())
+}
+
+/// The `Retry-After` value for a wait: whole seconds, rounded up so that a
+/// client retrying after exactly that long is not rejected again, and at least 1.
+fn whole_seconds_rounded_up(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
 }
 
 /// Warn, once per listener, when an IP limit rejects a loopback client on a
@@ -853,6 +859,14 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(raw_get(socket, "/%70ub/file", &whitelisted).await.0, 200);
         }
+    }
+
+    #[test]
+    fn retry_after_rounds_up_to_whole_seconds() {
+        assert_eq!(whole_seconds_rounded_up(Duration::ZERO), 1);
+        assert_eq!(whole_seconds_rounded_up(Duration::from_millis(400)), 1);
+        assert_eq!(whole_seconds_rounded_up(Duration::from_secs(2)), 2);
+        assert_eq!(whole_seconds_rounded_up(Duration::from_millis(2001)), 3);
     }
 
     /// A `429 Too Many Requests` response must carry a `Retry-After: <seconds>` header whose value
