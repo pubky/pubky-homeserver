@@ -105,7 +105,8 @@ impl GrantSession {
     /// any remain, the promise rejects with HTTP `409` and nothing changes.
     ///
     /// On success every session of the account is gone, this one included:
-    /// further calls with it fail with `401`. Drop it and any persisted copy.
+    /// further calls with it reject, because its token can no longer be
+    /// refreshed. Drop it and any persisted copy.
     ///
     /// Grants are signed by the key, not the account. If the key signs up
     /// again on the same homeserver, any unexpired grant issued before the

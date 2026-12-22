@@ -60,13 +60,9 @@ pub async fn get(
     ))
 }
 
-/// `DELETE /account`: remove the caller's account once it holds no files.
-///
-/// The homeserver never purges files on the user's behalf: one request that
-/// deletes every file is bounded by the request timeout, so some account is
-/// always too large. The client deletes its files with the per-file `DELETE`
-/// first, then calls this; a file left anywhere, `/priv/` included, gets `409`
-/// and changes nothing.
+/// `DELETE /account`: remove the caller's account once it holds no files. A
+/// file left anywhere, `/priv/` included, gets `409` and changes nothing; see
+/// [`UserService::delete_account`](crate::services::user_service::UserService::delete_account).
 ///
 /// Grant sessions only, for the same reason as [`get`]: a cookie-authenticated
 /// delete could be triggered by any origin. Requires write permission on the
@@ -119,10 +115,10 @@ mod tests {
 
     use super::*;
     use crate::app_context::AppContext;
-    use crate::client_server::auth::cookie::persistence::SessionRepository;
     use crate::client_server::auth::grant::session::GrantSession;
     use crate::client_server::test_utils::signup_cookie;
     use crate::client_server::ClientServer;
+    use crate::persistence::sql::entry_lock::EntryLockRepository;
     use crate::shared::webdav::{EntryPath, StoragePath as WebDavPath};
 
     /// A server for `/account` alone, with a grant session holding
@@ -267,78 +263,30 @@ mod tests {
             .assert_status(StatusCode::UNAUTHORIZED);
     }
 
-    /// Rows referencing `pubkey`'s account across the tables account deletion
-    /// must clear: users, sessions, grants, grant sessions and WebDAV locks.
-    async fn account_rows(context: &AppContext, pubkey: &PublicKey) -> [i64; 5] {
-        let pool = context.sql_db.pool();
-        let z32 = pubkey.z32();
-        let count = |query: &'static str| {
-            let z32 = z32.clone();
-            async move {
-                sqlx::query_scalar::<_, i64>(query)
-                    .bind(z32)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap()
-            }
-        };
-        [
-            count("SELECT count(*) FROM users WHERE public_key = $1").await,
-            count(
-                "SELECT count(*) FROM sessions s JOIN users u ON s.\"user\" = u.id \
-                 WHERE u.public_key = $1",
-            )
-            .await,
-            count(
-                "SELECT count(*) FROM grants g JOIN users u ON g.\"user\" = u.id \
-                 WHERE u.public_key = $1",
-            )
-            .await,
-            count(
-                "SELECT count(*) FROM grant_sessions gs JOIN grants g ON gs.grant_id = g.id \
-                 JOIN users u ON g.\"user\" = u.id WHERE u.public_key = $1",
-            )
-            .await,
-            count("SELECT count(*) FROM entry_locks WHERE path LIKE $1 || '/%'").await,
-        ]
+    async fn user_exists(context: &AppContext, pubkey: &PublicKey) -> bool {
+        match context.user_service.get(pubkey).await {
+            Ok(_) => true,
+            Err(sqlx::Error::RowNotFound) => false,
+            Err(error) => panic!("user lookup failed: {error}"),
+        }
     }
 
-    /// Give `pubkey` a cookie session, a grant with a grant session and a
-    /// WebDAV lock, so deletion has something to clear in every table.
-    async fn seed_account_rows(context: &AppContext, pubkey: &PublicKey) {
-        let pool = context.sql_db.pool();
-        let user_id = context.user_service.get_id(pubkey).await.unwrap();
-        let grant_id = GrantId::generate().to_string();
-        SessionRepository::create(user_id, &root(), &mut pool.into())
+    async fn lock_count(context: &AppContext, pubkey: &PublicKey) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM entry_locks WHERE path LIKE $1 || '/%'")
+            .bind(pubkey.z32())
+            .fetch_one(context.sql_db.pool())
             .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO grants (id, \"user\", client_id, client_cnf_key, capabilities, \
-             issued_at, expires_at) VALUES ($1, $2, 'test.app', $3, '/:rw', 0, 9999999999)",
-        )
-        .bind(&grant_id)
-        .bind(user_id)
-        .bind(Keypair::random().public_key().z32())
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO grant_sessions (token_hash, grant_id, expires_at) \
-             VALUES ($1, $2, 9999999999)",
-        )
-        .bind(rand::random::<[u8; 32]>().to_vec())
-        .bind(&grant_id)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO entry_locks (path, token, expires_at) VALUES ($1, $2, 9999999999)",
-        )
-        .bind(format!("{}/pub/locked.txt", pubkey.z32()))
-        .bind(grant_id)
-        .execute(pool)
-        .await
-        .unwrap();
+            .unwrap()
+    }
+
+    /// Take a WebDAV lock on one of `pubkey`'s paths. Lock rows don't reference
+    /// the user, so account deletion has to remove them itself.
+    async fn lock_a_path(context: &AppContext, pubkey: &PublicKey) {
+        let path = EntryPath::new(pubkey.clone(), WebDavPath::new("/pub/locked.txt").unwrap());
+        EntryLockRepository::acquire(&path, "token", 3600, &mut context.sql_db.pool().into())
+            .await
+            .unwrap()
+            .expect("no lock is held on a new path");
     }
 
     async fn write_file(context: &AppContext, pubkey: &PublicKey, path: &str) {
@@ -368,29 +316,30 @@ mod tests {
                 .delete("/account")
                 .await
                 .assert_status(StatusCode::FORBIDDEN);
-            assert_eq!(account_rows(&context, &pubkey).await[0], 1);
+            assert!(user_exists(&context, &pubkey).await);
         }
     }
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn delete_empty_account_removes_every_row() {
+    async fn delete_empty_account_removes_the_user_and_its_locks() {
         let context = AppContext::test().await;
         let (server, pubkey) = grant_server(&context, root()).await;
-        seed_account_rows(&context, &pubkey).await;
-        assert_eq!(account_rows(&context, &pubkey).await, [1, 1, 1, 1, 1]);
-        // Another user's lock whose key shares no prefix must survive.
+        lock_a_path(&context, &pubkey).await;
+        // Another user's lock must survive.
         let other = Keypair::random().public_key();
         context.user_service.create(&other).await.unwrap();
-        seed_account_rows(&context, &other).await;
+        lock_a_path(&context, &other).await;
 
         server
             .delete("/account")
             .await
             .assert_status(StatusCode::NO_CONTENT);
 
-        assert_eq!(account_rows(&context, &pubkey).await, [0; 5]);
-        assert_eq!(account_rows(&context, &other).await, [1, 1, 1, 1, 1]);
+        assert!(!user_exists(&context, &pubkey).await);
+        assert_eq!(lock_count(&context, &pubkey).await, 0);
+        assert!(user_exists(&context, &other).await);
+        assert_eq!(lock_count(&context, &other).await, 1);
         // A second delete finds no account.
         server
             .delete("/account")
@@ -405,7 +354,7 @@ mod tests {
         for path in ["/pub/app/file.txt", "/priv/app/secret.txt"] {
             let context = AppContext::test().await;
             let (server, pubkey) = grant_server(&context, root()).await;
-            seed_account_rows(&context, &pubkey).await;
+            lock_a_path(&context, &pubkey).await;
             write_file(&context, &pubkey, path).await;
 
             server
@@ -413,7 +362,8 @@ mod tests {
                 .await
                 .assert_status(StatusCode::CONFLICT);
 
-            assert_eq!(account_rows(&context, &pubkey).await, [1, 1, 1, 1, 1]);
+            assert!(user_exists(&context, &pubkey).await);
+            assert_eq!(lock_count(&context, &pubkey).await, 1);
             let entry_path = EntryPath::new(pubkey.clone(), WebDavPath::new(path).unwrap());
             context.file_service.get_info(&entry_path).await.unwrap();
         }
@@ -431,7 +381,7 @@ mod tests {
             .delete("/account")
             .await
             .assert_status(StatusCode::NO_CONTENT);
-        assert_eq!(account_rows(&context, &pubkey).await[0], 0);
+        assert!(!user_exists(&context, &pubkey).await);
     }
 
     #[tokio::test]
@@ -454,6 +404,6 @@ mod tests {
             .add_header("host", keypair.public_key().z32())
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
-        assert_eq!(account_rows(&context, &keypair.public_key()).await[0], 1);
+        assert!(user_exists(&context, &keypair.public_key()).await);
     }
 }

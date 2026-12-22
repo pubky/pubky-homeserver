@@ -166,8 +166,10 @@ impl<'a> GrantSessionView<'a> {
     /// every file under `/pub/` and `/priv/` first (for example with
     /// [`SessionStorage::delete`](crate::SessionStorage::delete)).
     ///
-    /// On success the user row, every session, grant and grant session are gone:
-    /// this [`PubkySession`] is dead and every request with it fails with `401`.
+    /// On success the user row, every session, grant and grant session are gone.
+    /// This [`PubkySession`] is dead: the homeserver rejects its bearer and the
+    /// refresh that follows, so requests with it fail with
+    /// [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh).
     /// Drop it, and any persisted copy. Signing up again with the same key
     /// creates a fresh, empty account.
     ///

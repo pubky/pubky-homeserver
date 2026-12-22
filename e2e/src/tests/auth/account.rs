@@ -3,12 +3,13 @@ use pubky_testnet::pubky::StoragePath;
 use pubky_testnet::pubky_common::storage_path::MAX_STORAGE_PATH_SEGMENT_LENGTH;
 
 /// `GET /account` on the homeserver's ICANN URL with an optional bearer.
-async fn get_account(
+async fn account_request(
     client: &PubkyHttpClient,
+    method: Method,
     url: &str,
     bearer: Option<&str>,
 ) -> reqwest::Response {
-    let mut rb = client.request(Method::GET, &url);
+    let mut rb = client.request(method, &url);
     if let Some(bearer) = bearer {
         rb = rb.header("Authorization", format!("Bearer {bearer}"));
     }
@@ -42,7 +43,7 @@ async fn account_requires_root_read_grant_and_survives_disable() {
 
     // Root grant session: the caller's own account.
     let root_bearer = root_session.as_grant().unwrap().current_bearer().await;
-    let response = get_account(pubky.client(), &url, Some(&root_bearer)).await;
+    let response = account_request(pubky.client(), Method::GET, &url, Some(&root_bearer)).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["pubky"], keypair.public_key().z32());
@@ -80,16 +81,16 @@ async fn account_requires_root_read_grant_and_survives_disable() {
 
     // Scoped grant session: forbidden.
     let scoped_bearer = scoped_session.as_grant().unwrap().current_bearer().await;
-    let response = get_account(pubky.client(), &url, Some(&scoped_bearer)).await;
+    let response = account_request(pubky.client(), Method::GET, &url, Some(&scoped_bearer)).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     // No session: unauthorized.
-    let response = get_account(pubky.client(), &url, None).await;
+    let response = account_request(pubky.client(), Method::GET, &url, None).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     // A disabled user can still read their account, and sees why writes fail.
     admin_disable_user(server, &keypair.public_key()).await;
-    let response = get_account(pubky.client(), &url, Some(&root_bearer)).await;
+    let response = account_request(pubky.client(), Method::GET, &url, Some(&root_bearer)).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["disabled"], true);
@@ -145,19 +146,6 @@ async fn account_reads_both_path_lists_from_a_near_limit_quota_patch() {
     assert!(quota.overrides.allowed_write_paths.as_ref() == Some(&expected_paths));
 }
 
-/// `DELETE /account` on the homeserver's ICANN URL with an optional bearer.
-async fn delete_account(
-    client: &PubkyHttpClient,
-    url: &str,
-    bearer: Option<&str>,
-) -> reqwest::Response {
-    let mut rb = client.request(Method::DELETE, &url);
-    if let Some(bearer) = bearer {
-        rb = rb.header("Authorization", format!("Bearer {bearer}"));
-    }
-    rb.send().await.unwrap()
-}
-
 fn assert_status(err: &Error, expected: StatusCode) {
     assert!(
         matches!(err, Error::Request(RequestError::Server { status, .. }) if *status == expected),
@@ -186,9 +174,9 @@ async fn delete_empty_account_ends_every_session() {
 
     session.as_grant().unwrap().delete_account().await.unwrap();
 
-    let response = delete_account(pubky.client(), &url, Some(&bearer)).await;
+    let response = account_request(pubky.client(), Method::DELETE, &url, Some(&bearer)).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let response = get_account(pubky.client(), &url, Some(&bearer)).await;
+    let response = account_request(pubky.client(), Method::GET, &url, Some(&bearer)).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     // The other session's bearer is gone too, and refreshing it finds no user.
     let err = other.as_grant().unwrap().account().await.unwrap_err();

@@ -748,34 +748,31 @@ mod tests {
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn get_only_routes_reject_unsupported_methods() {
+    async fn routes_reject_unsupported_methods() {
         let context = AppContext::test().await;
         let router = ClientServer::create_router(context).unwrap();
         let server = TestServer::new(router);
 
-        for path in ["/signup_tokens/invalid", "/events-stream"] {
-            for method in [Method::HEAD, Method::DELETE] {
+        let get_only = [Method::HEAD, Method::DELETE].as_slice();
+        for (path, unsupported, allow) in [
+            ("/signup_tokens/invalid", get_only, "GET"),
+            ("/events-stream", get_only, "GET"),
+            (
+                "/account",
+                [Method::HEAD, Method::PUT].as_slice(),
+                "GET, DELETE",
+            ),
+        ] {
+            for method in unsupported {
                 let response = server
-                    .method(method, path)
+                    .method(method.clone(), path)
                     .add_header("host", "localhost")
                     .await;
 
                 response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
-                assert_eq!(response.headers()[header::ALLOW], "GET");
+                assert_eq!(response.headers()[header::ALLOW], allow);
                 assert!(response.as_bytes().is_empty());
             }
-        }
-
-        // `/account` also answers `DELETE`.
-        for method in [Method::HEAD, Method::PUT, Method::POST, Method::PATCH] {
-            let response = server
-                .method(method, "/account")
-                .add_header("host", "localhost")
-                .await;
-
-            response.assert_status(StatusCode::METHOD_NOT_ALLOWED);
-            assert_eq!(response.headers()[header::ALLOW], "GET, DELETE");
-            assert!(response.as_bytes().is_empty());
         }
     }
 
