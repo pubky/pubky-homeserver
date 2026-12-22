@@ -623,8 +623,7 @@ paths:
 
         Requires a grant (bearer) session with write permission (`w`) on the
         root scope (`/`), such as `/:rw`; cookie sessions get `401`. Disabled
-        users may delete their account. Rate limited to 10 requests per minute
-        per IP by default.
+        users may delete their account.
       operationId: deleteAccount
       security:
       - bearerAuth: []
@@ -639,13 +638,6 @@ paths:
           description: The account no longer exists, for example after a concurrent delete
         '409':
           description: The account still has files. Delete them first.
-        '429':
-          description: Rate limited.
-          headers:
-            Retry-After:
-              description: Seconds to wait before retrying.
-              schema:
-                type: integer
   "/signup":
     post:
       tags:

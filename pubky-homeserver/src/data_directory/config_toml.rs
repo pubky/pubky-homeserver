@@ -567,14 +567,12 @@ mod tests {
         assert_eq!(c.pkdns.dht_request_timeout_ms, None);
         assert_eq!(c.pkdns.relay_request_timeout_ms, None);
         assert!(!c.drive.webdav);
-        assert_eq!(c.drive.rate_limits.len(), 4);
+        assert_eq!(c.drive.rate_limits.len(), 3);
         assert_eq!(c.drive.rate_limits[0].path.0, "/signup_tokens/*");
         assert_eq!(c.drive.rate_limits[1].path.0, "/account");
         assert_eq!(c.drive.rate_limits[1].method.0, Method::GET);
-        assert_eq!(c.drive.rate_limits[2].path.0, "/account");
-        assert_eq!(c.drive.rate_limits[2].method.0, Method::DELETE);
-        assert_eq!(c.drive.rate_limits[3].path.0, "/pub/**");
-        assert_eq!(c.drive.rate_limits[3].method.0.as_str(), "PROPFIND");
+        assert_eq!(c.drive.rate_limits[2].path.0, "/pub/**");
+        assert_eq!(c.drive.rate_limits[2].method.0.as_str(), "PROPFIND");
         assert_eq!(c.default_quotas, DefaultQuotasToml::default());
         assert_eq!(c.storage.default_quota_mb, None);
         assert_eq!(c.storage.backend, StorageConfigToml::FileSystem);
@@ -722,7 +720,7 @@ trusted_proxies = ["127.0.0.1/32"]"#,
         let s = "[logging]\nlevel=\"trace\"\nmodule_levels = [ ]";
         let merged: ConfigToml = ConfigToml::from_str_with_defaults(s).unwrap();
         // Default rate limits should be preserved from defaults
-        assert_eq!(merged.drive.rate_limits.len(), 4);
+        assert_eq!(merged.drive.rate_limits.len(), 3);
         assert_eq!(merged.drive.rate_limits[0].path.0, "/signup_tokens/*");
         let expected_logging = Some(LoggingToml {
             level: LogLevel::from_str("trace").unwrap(),
@@ -766,7 +764,6 @@ trusted_proxies = ["127.0.0.1/32"]"#,
             [
                 rate_limit("GET", "/signup_tokens/*", "10r/m"),
                 rate_limit("GET", "/account", "60r/m"),
-                rate_limit("DELETE", "/account", "10r/m"),
                 rate_limit("PROPFIND", "/pub/**", "120r/m"),
                 rate_limit("POST", "/session", "20r/m"),
             ]
