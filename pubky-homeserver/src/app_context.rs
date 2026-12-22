@@ -233,8 +233,11 @@ impl AppContext {
         keypair: Keypair,
         db_mode: DatabaseMode,
     ) -> Result<Self, AppContextBuildError> {
-        // Parsing a config file validates `[inbox]`, but a config built in
-        // code hasn't been through that.
+        // Configs built in code bypass validation during deserialization.
+        config
+            .pkdns
+            .validate()
+            .map_err(AppContextBuildError::Config)?;
         config
             .inbox
             .validate()
@@ -473,6 +476,20 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("db_server"), "{message}");
         assert!(!message.contains("secret-password"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn icann_domain_rejects_a_pkarr_subdomain_set_in_code() {
+        let keypair = Keypair::random();
+        let mut config = ConfigToml::minimal_test_config();
+        let host = format!("hs.{}", keypair.public_key().z32());
+        config.pkdns.icann_domain = Some(host.parse().unwrap());
+
+        let result = AppContext::new_ephemeral(config, keypair, None).await;
+        let Err(AppContextBuildError::Config(error)) = result else {
+            panic!("expected a configuration error for {host}");
+        };
+        assert!(error.to_string().contains("pkdns.icann_domain"), "{error}");
     }
 
     /// A config built in code skips the validation that parsing a file runs.

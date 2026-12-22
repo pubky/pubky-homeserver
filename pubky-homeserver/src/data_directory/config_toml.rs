@@ -56,6 +56,7 @@ pub struct PkdnsToml {
     pub public_ip: IpAddr,
     pub public_pubky_tls_port: Option<u16>,
     pub public_icann_http_port: Option<u16>,
+    /// Host browsers connect to. Its last label must not be a PKARR public key.
     pub icann_domain: Option<Domain>,
     pub user_keys_republisher_interval: u64,
     pub dht_bootstrap_nodes: Option<Vec<DomainPort>>,
@@ -64,6 +65,32 @@ pub struct PkdnsToml {
     pub dht_request_timeout_ms: Option<NonZeroU64>,
     /// Timeout for relay HTTP requests; omitted uses Pkarr's default.
     pub relay_request_timeout_ms: Option<NonZeroU64>,
+}
+
+impl PkdnsToml {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        let Some(Domain(host)) = &self.icann_domain else {
+            return Ok(());
+        };
+
+        // PKARR treats a public key in the last label as another lookup.
+        if pkarr::PublicKey::try_from(host.to_ascii_lowercase()).is_ok() {
+            anyhow::bail!(
+                "pkdns.icann_domain cannot be a PKARR public key or a subdomain of one. \
+                 Use your HTTPS hostname or IPv4 address."
+            );
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_pkdns<'de, D>(deserializer: D) -> Result<PkdnsToml, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pkdns = PkdnsToml::deserialize(deserializer)?;
+    pkdns.validate().map_err(serde::de::Error::custom)?;
+    Ok(pkdns)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -249,6 +276,7 @@ pub struct ConfigToml {
     /// Metrics server configuration.
     pub metrics: MetricsToml,
     /// Peer‐to‐peer DHT / PKDNS settings (public endpoints, bootstrap, relays).
+    #[serde(deserialize_with = "deserialize_pkdns")]
     pub pkdns: PkdnsToml,
     /// Inbox settings: whether it runs, ping expiry, and its limits.
     /// Validated during deserialization.
@@ -520,6 +548,33 @@ mod tests {
                     .rate_limits,
                 config.drive.rate_limits
             );
+        }
+    }
+
+    fn config_with_icann_domain(host: &str) -> Result<ConfigToml, ConfigReadError> {
+        ConfigToml::from_str_with_defaults(&format!("[pkdns]\nicann_domain = '{host}'"))
+    }
+
+    #[test]
+    fn icann_domain_rejects_pkarr_keys_and_their_subdomains() {
+        let key = Keypair::random().public_key().z32();
+        for host in [&key, &key.to_ascii_uppercase(), &format!("hs.{key}")] {
+            let error = config_with_icann_domain(host).unwrap_err();
+            assert!(error.to_string().contains("pkdns.icann_domain"), "{error}");
+        }
+    }
+
+    #[test]
+    fn icann_domain_accepts_hostnames_and_ipv4_addresses() {
+        let key = Keypair::random().public_key().z32();
+        for host in [
+            "localhost",
+            "203.0.113.1",
+            "hs.example.com",
+            &format!("{key}.example.com"),
+        ] {
+            let config = config_with_icann_domain(host).unwrap();
+            assert_eq!(config.pkdns.icann_domain, Some(Domain(host.to_owned())));
         }
     }
 
