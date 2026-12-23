@@ -49,8 +49,7 @@ impl AppState {
 fn pkarr_pubky_tls_address(config: &ConfigToml) -> Option<String> {
     let port = config
         .pkdns
-        .public_pubky_tls_port
-        .unwrap_or(config.drive.pubky_listen_socket.port());
+        .advertised_pubky_tls_port(config.drive.pubky_listen_socket.port())?;
 
     if port == 0 {
         return None;
@@ -63,8 +62,7 @@ fn pkarr_icann_domain(config: &ConfigToml) -> Option<String> {
     let domain = config.pkdns.icann_domain.as_ref()?;
     let port = config
         .pkdns
-        .public_icann_http_port
-        .unwrap_or(config.drive.icann_listen_socket.port());
+        .icann_port(config.drive.icann_listen_socket.port());
 
     if port == 0 {
         return None;

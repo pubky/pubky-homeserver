@@ -492,6 +492,19 @@ mod tests {
         assert!(error.to_string().contains("pkdns.icann_domain"), "{error}");
     }
 
+    #[tokio::test]
+    async fn domain_only_config_built_in_code_cannot_omit_the_domain() {
+        let mut config = ConfigToml::minimal_test_config();
+        config.pkdns.publish_pubky_tls = false;
+        config.pkdns.icann_domain = None;
+
+        let result = AppContext::new_ephemeral(config, Keypair::random(), None).await;
+        let Err(AppContextBuildError::Config(error)) = result else {
+            panic!("expected a configuration error for the missing domain");
+        };
+        assert!(error.to_string().contains("pkdns.icann_domain"), "{error}");
+    }
+
     /// A config built in code skips the validation that parsing a file runs.
     /// The inbox divides by this rate, so it must not start with it.
     #[tokio::test]

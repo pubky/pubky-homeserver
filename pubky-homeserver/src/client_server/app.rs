@@ -190,6 +190,13 @@ impl ClientServer {
         // Pubky tls server
         let https_listener = TcpListener::bind(context.config_toml.drive.pubky_listen_socket)?;
         let https_socket = https_listener.local_addr()?;
+        if !context.config_toml.pkdns.publish_pubky_tls && !https_socket.ip().is_loopback() {
+            tracing::warn!(
+                "Pubky TLS publication is disabled, but the listener is bound to {https_socket}. \
+                 For a tunnel-only deployment, set drive.pubky_listen_socket to a loopback address."
+            );
+        }
+
         let https_handle = Handle::new();
         let server = axum_server::from_tcp(https_listener)?;
         let tls_config =

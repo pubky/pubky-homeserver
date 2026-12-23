@@ -9,6 +9,7 @@ use pubky_testnet::{
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
+use tokio::net::TcpStream;
 
 #[derive(Deserialize)]
 struct InfoResponse {
@@ -75,6 +76,44 @@ async fn admin_info_includes_metadata() {
     assert_eq!(body.pkarr_pubky_address, Some(expected_pubky_endpoint));
     assert_eq!(body.pkarr_icann_domain, Some(expected_icann_endpoint));
     assert_eq!(body.version, env!("CARGO_PKG_VERSION"));
+}
+
+#[tokio::test]
+#[pubky_testnet::test]
+async fn domain_only_hides_the_direct_address_but_keeps_the_listener() {
+    let mut config = ConfigToml::default_test_config();
+    config.pkdns.publish_pubky_tls = false;
+    config.pkdns.public_pubky_tls_port = Some(9443);
+    config.pkdns.icann_domain = Some("hs.example.com".parse().unwrap());
+    let admin_password = config.admin.admin_password.clone();
+
+    let mut testnet = Testnet::new().await.unwrap();
+    let server = testnet
+        .create_homeserver_with(config, Keypair::random())
+        .await
+        .unwrap();
+    let admin = server.admin_server().unwrap().listen_socket();
+    let info: serde_json::Value = reqwest::Client::new()
+        .get(format!("http://{admin}/info"))
+        .header("X-Admin-Password", admin_password)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        info.get("pkarr_pubky_address"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(info["pkarr_icann_domain"], "hs.example.com:443");
+
+    let tls_url = server.client_server().pubky_tls_ip_url_ring();
+    TcpStream::connect(tls_url.strip_prefix("https://").unwrap())
+        .await
+        .unwrap();
 }
 
 /// Test that per-user quota set via admin API is enforced.

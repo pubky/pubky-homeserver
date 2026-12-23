@@ -733,12 +733,12 @@ components:
           type:
           - string
           - 'null'
-          description: Pubky address from pkarr config.
+          description: Direct Pubky TLS address, or null when publication is disabled or the port is unknown.
         pkarr_icann_domain:
           type:
           - string
           - 'null'
-          description: ICANN domain from pkarr config.
+          description: ICANN host and port. Domain-only deployments default to HTTPS port 443.
         version:
           type: string
           description: Homeserver version.

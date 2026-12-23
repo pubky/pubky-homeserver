@@ -53,10 +53,13 @@ pub enum ConfigReadError {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PkdnsToml {
+    /// Advertise the direct Pubky TLS endpoint independently of its listener.
+    #[serde(default = "PkdnsToml::default_publish_pubky_tls")]
+    pub publish_pubky_tls: bool,
     pub public_ip: IpAddr,
     pub public_pubky_tls_port: Option<u16>,
     pub public_icann_http_port: Option<u16>,
-    /// Host browsers connect to. Its last label must not be a PKARR public key.
+    /// Host for HTTPS clients. Its last label must not be a PKARR public key.
     pub icann_domain: Option<Domain>,
     pub user_keys_republisher_interval: u64,
     pub dht_bootstrap_nodes: Option<Vec<DomainPort>>,
@@ -68,7 +71,42 @@ pub struct PkdnsToml {
 }
 
 impl PkdnsToml {
+    // Older, complete configs can also be deserialized without the TOML overlay.
+    fn default_publish_pubky_tls() -> bool {
+        Self::default().publish_pubky_tls
+    }
+
+    pub(crate) fn advertised_pubky_tls_port(&self, listener_port: u16) -> Option<u16> {
+        if !self.publish_pubky_tls {
+            return None;
+        }
+        Some(self.public_pubky_tls_port.unwrap_or(listener_port))
+    }
+
+    /// A domain-only route terminates HTTPS upstream of the local HTTP listener.
+    pub(crate) fn icann_port(&self, local_http_port: u16) -> u16 {
+        let default_port = if self.publish_pubky_tls {
+            local_http_port
+        } else {
+            443
+        };
+        self.public_icann_http_port.unwrap_or(default_port)
+    }
+
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        if !self.publish_pubky_tls {
+            anyhow::ensure!(
+                self.public_icann_http_port != Some(0),
+                "pkdns.public_icann_http_port must be nonzero when pkdns.publish_pubky_tls = false"
+            );
+            anyhow::ensure!(
+                self.icann_domain.as_ref().is_some_and(is_public_hostname),
+                "pkdns.publish_pubky_tls = false requires a public hostname in \
+                 pkdns.icann_domain (for example hs.example.com). The default localhost \
+                 is only for local use."
+            );
+        }
+
         let Some(Domain(host)) = &self.icann_domain else {
             return Ok(());
         };
@@ -77,11 +115,19 @@ impl PkdnsToml {
         if pkarr::PublicKey::try_from(host.to_ascii_lowercase()).is_ok() {
             anyhow::bail!(
                 "pkdns.icann_domain cannot be a PKARR public key or a subdomain of one. \
-                 Use your HTTPS hostname or IPv4 address."
+                 Use your HTTPS hostname."
             );
         }
         Ok(())
     }
+}
+
+fn is_public_hostname(Domain(name): &Domain) -> bool {
+    // Match the SDK's case normalization and recognition of IPs such as 127.1.
+    let Ok(url::Host::Domain(host)) = url::Host::parse(name) else {
+        return false;
+    };
+    Domain::is_valid_domain(name).is_ok() && host.contains('.') && !host.ends_with(".localhost")
 }
 
 fn deserialize_pkdns<'de, D>(deserializer: D) -> Result<PkdnsToml, D::Error>
@@ -615,6 +661,64 @@ mod tests {
             let raw = format!("[pkdns]\n{setting} = 0");
             assert!(ConfigToml::from_str_with_defaults(&raw).is_err());
         }
+    }
+
+    #[test]
+    fn domain_only_rejects_zero_https_port() {
+        let error = ConfigToml::from_str_with_defaults(
+            r#"[pkdns]
+            publish_pubky_tls = false
+            icann_domain = "hs.example.com"
+            public_icann_http_port = 0"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("pkdns.public_icann_http_port"));
+    }
+
+    #[test]
+    fn domain_only_requires_a_hostname_after_merging_defaults() {
+        let disabled = "[pkdns]\npublish_pubky_tls = false";
+        for domain in [
+            "",
+            "localhost",
+            "LOCALHOST",
+            "hs.localhost",
+            "127.0.0.1",
+            "127.1",
+            "0.0.0.0",
+            &format!("hs.{}", Keypair::random().public_key().z32()),
+        ] {
+            let raw = format!("{disabled}\nicann_domain = \"{domain}\"");
+            assert!(
+                ConfigToml::from_str_with_defaults(&raw).is_err(),
+                "{domain}"
+            );
+        }
+        let error = ConfigToml::from_str_with_defaults(disabled)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pkdns.publish_pubky_tls"));
+        assert!(error.contains("pkdns.icann_domain"));
+
+        let raw = format!("{disabled}\nicann_domain = \"hs.example.com\"");
+        let config = ConfigToml::from_str_with_defaults(&raw).unwrap();
+        assert!(!config.pkdns.publish_pubky_tls);
+        assert_eq!(
+            config.drive.pubky_listen_socket,
+            ConfigToml::default().drive.pubky_listen_socket
+        );
+    }
+
+    #[test]
+    fn older_configs_keep_publishing_pubky_tls() {
+        let raw = DEFAULT_CONFIG.replace("publish_pubky_tls = true", "");
+        assert!(ConfigToml::from_str(&raw).unwrap().pkdns.publish_pubky_tls);
+        assert!(
+            ConfigToml::from_str_with_defaults(&raw)
+                .unwrap()
+                .pkdns
+                .publish_pubky_tls
+        );
     }
 
     #[test]
