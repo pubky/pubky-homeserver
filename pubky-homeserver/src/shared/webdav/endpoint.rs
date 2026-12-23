@@ -1193,6 +1193,66 @@ mod tests {
             .assert_status(StatusCode::NOT_FOUND);
     }
 
+    /// A folder moved on the real bucket, where there is no rename, and a
+    /// folder is a key prefix, or an empty marker object when a file manager
+    /// made it: every file arrives with its entry, and nothing is left at the
+    /// old path.
+    // Multi-threaded for the bucket cleaner, which blocks on its async drop.
+    #[cfg(feature = "storage-gcs")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GCS_BUCKET and GOOGLE_APPLICATION_CREDENTIALS"]
+    #[pubky_test_utils::test]
+    async fn gcs_moves_a_folder_a_file_at_a_time() {
+        use crate::persistence::files::test_support::TestStorage;
+
+        let storage = TestStorage::gcs().await;
+        let old = ["/pub/docs/a.txt", "/pub/docs/sub/b c.txt"].map(|path| storage.path(path));
+        let new = ["/pub/notes/a.txt", "/pub/notes/sub/b c.txt"].map(|path| storage.path(path));
+        for file in &old {
+            storage.service.write(file, "hello").await.unwrap();
+        }
+        let user = old[0].pubkey().z32();
+        let endpoint =
+            DavEndpoint::new(storage.service.admin_operator.clone(), DavAccess::ReadWrite);
+        let server = TestServer::new(router(serve).with_state(endpoint));
+        server
+            .method(
+                Method::from_bytes(b"MKCOL").unwrap(),
+                &format!("/dav/{user}/pub/docs/made/"),
+            )
+            .await
+            .assert_status(StatusCode::CREATED);
+
+        server
+            .method(
+                Method::from_bytes(b"MOVE").unwrap(),
+                &format!("/dav/{user}/pub/docs/"),
+            )
+            .add_header("destination", format!("/dav/{user}/pub/notes/"))
+            .await
+            .assert_status(StatusCode::CREATED);
+
+        server
+            .method(propfind(), &format!("/dav/{user}/pub/notes/made/"))
+            .add_header(DEPTH_HEADER, "0")
+            .await
+            .assert_status(StatusCode::MULTI_STATUS);
+        server
+            .method(propfind(), &format!("/dav/{user}/pub/docs/"))
+            .add_header(DEPTH_HEADER, "0")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        for file in &new {
+            assert_eq!(storage.service.get(file).await.unwrap(), "hello");
+            storage.assert_entry_matches_file(file).await;
+        }
+        for file in &old {
+            assert!(!storage.service.exists(file).await.unwrap());
+            storage.assert_entry_matches_file(file).await;
+        }
+        assert!(storage.staging_is_empty().await);
+    }
+
     // ── Guards around dav-server ────────────────────────────────────────
 
     /// A `PROPFIND` of `pub/a.txt` carrying `body`.

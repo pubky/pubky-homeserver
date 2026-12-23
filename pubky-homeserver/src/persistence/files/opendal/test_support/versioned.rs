@@ -18,8 +18,9 @@ use crate::persistence::files::staged_publish_layer::{ExpectedGeneration, STAGIN
 /// generation condition relies on. Layered over a real backend, which does
 /// the storing without conditions.
 ///
-/// - A stat reports the generation and an ETag. A read whose `If-Match` is
-///   not the current ETag is refused when it is sent.
+/// - A stat of a file reports the generation and an ETag; a folder has
+///   neither. A read whose `If-Match` is not the current ETag is refused
+///   when it is sent.
 /// - Each copy, compose and delete of a real path records its condition in
 ///   `seen`.
 /// - `refuse_copies`, `refuse_composes` and `refuse_deletes` refuse those
@@ -162,10 +163,11 @@ impl Service for VersionedService {
         self.inner.info()
     }
 
-    /// The backend's, with the conditions an object store takes, and a
-    /// compose of one source at a given generation.
+    /// The backend's, with the conditions an object store takes, a compose
+    /// of one source at a given generation, and no rename.
     fn capability(&self) -> Capability {
         let mut capability = self.inner.capability();
+        capability.rename = false;
         capability.read_with_if_match = true;
         capability.copy_with_if_version_match = true;
         capability.delete_with_if_version_match = true;
@@ -188,6 +190,9 @@ impl Service for VersionedService {
     async fn stat(&self, ctx: &OperationContext, path: &str, args: OpStat) -> Result<RpStat> {
         self.backend.stat_stall.hold().await;
         let metadata = self.inner.stat(ctx, path, args).await?.into_metadata();
+        if metadata.is_dir() {
+            return Ok(RpStat::new(metadata));
+        }
         let mut metadata = metadata.into_builder();
         metadata
             .version(self.backend.generation())
@@ -250,12 +255,15 @@ impl Service for VersionedService {
 
     async fn rename(
         &self,
-        ctx: &OperationContext,
-        from: &str,
-        to: &str,
-        args: OpRename,
+        _ctx: &OperationContext,
+        _from: &str,
+        _to: &str,
+        _args: OpRename,
     ) -> Result<RpRename> {
-        self.inner.rename(ctx, from, to, args).await
+        Err(opendal::Error::new(
+            ErrorKind::Unsupported,
+            "an object store has no rename",
+        ))
     }
 
     async fn presign(

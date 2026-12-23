@@ -25,6 +25,10 @@
 //! The price is three more requests per write, a stat, a copy and a delete,
 //! on top of the upload itself.
 //!
+//! A copy of one file to another path is a publish too, and carries the
+//! generation of its destination the same way. The store has no rename: the
+//! finalization renames by such a copy and a delete of the old object.
+//!
 //! Google Cloud Storage takes that condition on a single-request upload, a
 //! copy and a delete, but not on a multipart upload. So the upload itself
 //! goes, whatever its size and with no condition, to a staging object under
@@ -165,20 +169,15 @@ impl Service for StagedPublishService {
     type Writer = StagedWriter;
     type Lister = oio::Lister;
     type Deleter = ConditionalDeleter;
-    type Copier = oio::Copier;
+    type Copier = oio::OneShotCopier;
     type Composer = oio::Composer;
 
     fn info(&self) -> ServiceInfo {
         self.inner.info()
     }
 
-    /// The backend's capability without copy, which is refused, see
-    /// [`Self::copy`].
     fn capability(&self) -> Capability {
-        Capability {
-            copy: false,
-            ..self.inner.capability()
-        }
+        self.inner.capability()
     }
 
     async fn create_dir(
@@ -220,20 +219,30 @@ impl Service for StagedPublishService {
         self.inner.list(ctx, path, args)
     }
 
-    /// Refused: a copy would land on the real path unconditionally, past the
-    /// generation condition, and create no entry. Files are published by
-    /// writes only.
+    /// Copy `from` to `to` under the generation the task provides for `to`,
+    /// as a write is published. Refused without one, and when the copy
+    /// carries a condition of its own.
     fn copy(
         &self,
-        _ctx: &OperationContext,
-        _from: &str,
-        _to: &str,
-        _args: OpCopy,
+        ctx: &OperationContext,
+        from: &str,
+        to: &str,
+        args: OpCopy,
     ) -> Result<Self::Copier> {
-        Err(opendal::Error::new(
-            ErrorKind::Unsupported,
-            "Copy is not supported: files are published by writes only",
-        ))
+        if args.is_conditional() {
+            return Err(condition_of_its_own("copy", to));
+        }
+        let Some(expected) = expected_generation() else {
+            return Err(no_generation(to));
+        };
+        let (backend, from, to) = (self.backend(ctx), from.to_string(), to.to_string());
+        Ok(oio::OneShotCopier::new(async move {
+            let copied = backend
+                .copy_with(&from, &to)
+                .if_version_match(&expected.version_condition())
+                .await;
+            refused_as_conflict(copied, &to, expected)
+        }))
     }
 
     async fn rename(
@@ -363,7 +372,14 @@ impl oio::Delete for ConditionalDeleter {
     /// refused path to resend it with the next.
     async fn delete(&mut self, path: &str, args: OpDelete) -> Result<()> {
         if carries_condition(&args) {
-            return Err(condition_of_its_own(path));
+            return Err(condition_of_its_own("delete", path));
+        }
+        // A folder is an empty marker object, not a published file. A stat
+        // reports no generation for one, and none is needed: nobody writes
+        // to a key that ends in a slash, so a removal executed late has
+        // nothing to replace. Never with what is beneath it.
+        if path.ends_with('/') && !args.recursive() {
+            return self.backend.delete(path).await;
         }
         let Some(expected) = expected_generation() else {
             return Err(no_generation(path));
@@ -431,13 +447,13 @@ fn no_generation(path: &str) -> opendal::Error {
     )
 }
 
-/// The delete carries a condition of its own. It can't be combined with the
-/// generation condition: a request takes one version condition, as GCS
-/// takes one `ifGenerationMatch`.
-fn condition_of_its_own(path: &str) -> opendal::Error {
+/// The copy or delete carries a condition of its own. It can't be combined
+/// with the generation condition: a request takes one version condition, as
+/// GCS takes one `ifGenerationMatch`.
+fn condition_of_its_own(request: &str, path: &str) -> opendal::Error {
     opendal::Error::new(
         ErrorKind::Unsupported,
-        format!("The delete of {path} carries a condition, but the staged publish sets its own"),
+        format!("The {request} of {path} carries a condition, but the staged publish sets its own"),
     )
 }
 
@@ -558,28 +574,111 @@ mod tests {
         assert_eq!(versioned.seen.lock().unwrap().len(), 1);
     }
 
-    /// A copy is refused: it would land without the generation condition.
-    /// The layer does not offer it either, though the backend supports it.
+    /// A folder marker is removed without a generation: a stat reports none
+    /// for it. Emptying the folder with it is still refused.
     #[tokio::test]
-    async fn copy_is_refused() {
+    async fn folder_marker_is_deleted_without_a_generation() {
         let (operator, versioned, _tmp_dir) = staged_fs();
-        assert!(plain_fs().0.info().capability().copy);
-        assert!(!operator.info().capability().copy);
+        operator.create_dir("pk/pub/folder/").await.unwrap();
+        under_7(operator.write("pk/pub/kept/a.txt", b"a".to_vec()))
+            .await
+            .unwrap();
 
+        operator.delete("pk/pub/folder/").await.unwrap();
+        let refused = operator
+            .delete_with("pk/pub/kept/")
+            .recursive(true)
+            .await
+            .expect_err("a folder's files are not removed without a generation");
+
+        assert!(!operator.exists("pk/pub/folder/").await.unwrap());
+        assert_eq!(refused.kind(), ErrorKind::Unsupported);
+        assert!(operator.exists("pk/pub/kept/a.txt").await.unwrap());
+        assert_eq!(
+            *versioned.seen.lock().unwrap(),
+            vec![Some(ExpectedGeneration::Known(7)), None],
+            "the write's publish under its generation, the marker's removal under none"
+        );
+    }
+
+    /// A copy lands under the generation it was given for its destination,
+    /// like a publish.
+    #[tokio::test]
+    async fn copy_carries_the_generation_of_its_destination() {
+        let (operator, versioned, _tmp_dir) = staged_fs();
         under_7(operator.write("pk/pub/a.txt", b"a".to_vec()))
             .await
             .unwrap();
 
-        let refused = under_7(operator.copy("pk/pub/a.txt", "pk/pub/b.txt"))
+        under_expected_generation(
+            ExpectedGeneration::Absent,
+            operator.copy("pk/pub/a.txt", "pk/pub/b.txt"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(operator.read("pk/pub/b.txt").await.unwrap().to_vec(), b"a");
+        assert_eq!(
+            *versioned.seen.lock().unwrap(),
+            vec![
+                Some(ExpectedGeneration::Known(7)),
+                Some(ExpectedGeneration::Absent)
+            ],
+            "the write's publish, then the copy"
+        );
+    }
+
+    /// Without a generation, or with a condition of its own that the
+    /// generation would replace, a copy sends nothing.
+    #[tokio::test]
+    async fn copy_is_refused_without_a_generation_or_with_its_own_condition() {
+        let (operator, versioned, _tmp_dir) = staged_fs();
+        under_7(operator.write("pk/pub/a.txt", b"a".to_vec()))
             .await
-            .expect_err("a copy is refused");
-        assert_eq!(refused.kind(), ErrorKind::Unsupported);
+            .unwrap();
+
+        let unconditional = operator
+            .copy("pk/pub/a.txt", "pk/pub/b.txt")
+            .await
+            .expect_err("a copy without a generation is refused");
+        let conditional = under_7(async {
+            operator
+                .copy_with("pk/pub/a.txt", "pk/pub/b.txt")
+                .if_not_exists(true)
+                .await
+        })
+        .await
+        .expect_err("a copy with its own condition is refused");
+
+        assert_eq!(unconditional.kind(), ErrorKind::Unsupported);
+        assert_eq!(conditional.kind(), ErrorKind::Unsupported);
         assert!(!operator.exists("pk/pub/b.txt").await.unwrap());
         assert_eq!(
             versioned.seen.lock().unwrap().len(),
             1,
             "only the write's publish"
         );
+    }
+
+    /// A copy the backend refuses found another object at its destination
+    /// than it was prepared against: a publish conflict.
+    #[tokio::test]
+    async fn refused_copy_is_a_publish_conflict() {
+        let (operator, versioned, _tmp_dir) = staged_fs();
+        under_7(operator.write("pk/pub/a.txt", b"a".to_vec()))
+            .await
+            .unwrap();
+        versioned.refuse_copies.store(true, Ordering::SeqCst);
+
+        let refused = under_7(operator.copy("pk/pub/a.txt", "pk/pub/b.txt"))
+            .await
+            .expect_err("the backend refuses the copy");
+
+        assert!(matches!(
+            FileIoError::from(refused),
+            FileIoError::PublishConflict
+        ));
+        assert!(!operator.exists("pk/pub/b.txt").await.unwrap());
     }
 
     #[tokio::test]

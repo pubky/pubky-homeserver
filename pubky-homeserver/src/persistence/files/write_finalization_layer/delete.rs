@@ -8,7 +8,7 @@ use crate::persistence::sql::{
 };
 use crate::services::user_service::FILE_METADATA_SIZE;
 use crate::shared::webdav::EntryPath;
-use opendal::raw::{oio, OpDelete};
+use opendal::raw::{oio, OpDelete, Service as _};
 use opendal::{Error, Operator, Result};
 
 use super::layer::{
@@ -272,6 +272,23 @@ impl Finalizer {
         }
 
         self.remove_blob_under_its_generation(backend_deleter, backend, pending, executor)
+            .await
+    }
+
+    /// Remove the blob a rename by copy left at `entry_path`, whose entry row
+    /// the rename has removed. The same removal as a delete's, with the same
+    /// guards.
+    pub(super) async fn remove_blob_left_at(
+        &self,
+        backend: &Operator,
+        entry_path: &EntryPath,
+    ) -> Result<()> {
+        let mut backend_deleter = backend.service().delete(backend.context())?;
+        let pending = PendingDelete {
+            entry_path: entry_path.clone(),
+            args: OpDelete::new(),
+        };
+        self.remove_blob_if_unreferenced(&mut backend_deleter, backend, &pending)
             .await
     }
 

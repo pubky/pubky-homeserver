@@ -23,6 +23,8 @@ storage_contract_tests!(
     streams_a_multipart_sized_write,
     broken_stream_keeps_the_old_file,
     overwrite_mid_download_does_not_mix_versions,
+    copy_stores_a_second_file_with_its_entry,
+    rename_moves_the_file_with_its_entry,
 );
 
 /// Above the 5 MiB from which GCS uploads in parts.
@@ -177,6 +179,52 @@ async fn broken_stream_keeps_the_old_file(storage: &TestStorage) {
         Bytes::from_static(b"old")
     );
     storage.assert_entry_matches_file(&path).await;
+    assert!(storage.staging_is_empty().await);
+}
+
+/// A copy, as the admin share makes one, is a second file with an entry of
+/// its own, and leaves the original as it was.
+async fn copy_stores_a_second_file_with_its_entry(storage: &TestStorage) {
+    let original = storage.path("/pub/a b.txt");
+    let copy = storage.path("/pub/copies/a b.txt");
+    storage
+        .service
+        .write(&original, vec![1u8; 10])
+        .await
+        .unwrap();
+
+    storage
+        .service
+        .admin_operator
+        .copy(original.as_str(), copy.as_str())
+        .await
+        .unwrap();
+
+    for path in [&original, &copy] {
+        assert_eq!(storage.service.get(path).await.unwrap().to_vec(), [1u8; 10]);
+        storage.assert_entry_matches_file(path).await;
+    }
+    assert!(storage.staging_is_empty().await);
+}
+
+/// A rename, as the admin share makes one, moves the file and its entry:
+/// nothing is left at the old path.
+async fn rename_moves_the_file_with_its_entry(storage: &TestStorage) {
+    let old = storage.path("/pub/a b.txt");
+    let new = storage.path("/pub/renamed/a b.txt");
+    storage.service.write(&old, vec![1u8; 10]).await.unwrap();
+
+    storage
+        .service
+        .admin_operator
+        .rename(old.as_str(), new.as_str())
+        .await
+        .unwrap();
+
+    assert_eq!(storage.service.get(&new).await.unwrap().to_vec(), [1u8; 10]);
+    storage.assert_entry_matches_file(&new).await;
+    assert!(!storage.service.exists(&old).await.unwrap());
+    storage.assert_entry_matches_file(&old).await;
     assert!(storage.staging_is_empty().await);
 }
 

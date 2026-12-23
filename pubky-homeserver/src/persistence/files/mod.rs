@@ -5,10 +5,12 @@
 //!
 //! 1. **[`write_path_layer`]** — enforces per-user allowed write paths (outermost, runs first).
 //! 2. **[`write_finalization_layer`]** — atomically finalizes collision checks,
-//!    entry metadata, events, and quota accounting around backend writes.
+//!    entry metadata, events, and quota accounting around backend writes,
+//!    deletes, copies and renames.
 //! 3. **[`staged_publish_layer`]** (object store backends only) — stages the
 //!    upload and publishes it by a copy conditional on the object's
-//!    generation, so a stale publish or delete is refused by the backend.
+//!    generation, so a stale publish, copy or delete is refused by the
+//!    backend.
 //! 4. **OpenDAL base** — physical storage I/O.
 //!
 //! # Write lifecycle
@@ -49,6 +51,40 @@
 //!
 //! One limit of that task: a runtime shutdown that cancels it leaves the
 //! staged upload neither published nor aborted.
+//!
+//! # Copy and rename
+//!
+//! Only WebDAV copies and renames, through the admin share. Both take one
+//! file: a folder is copied or moved a file at a time by its caller. They
+//! follow the write's ordering, on a task of their own like it: lock the
+//! users, check the paths and the quota, change the blob store, then commit
+//! the entries, events and usage of both paths in one transaction. A copy is
+//! a `PUT` in the event feed, and a rename a `PUT` of the new path followed by
+//! a `DEL` of the old. A rename within a drive changes no usage, so a user
+//! over their quota can still rename. Like every change made through the
+//! admin share, they run under no lock and are not refused by one.
+//!
+//! The entry is what is transferred, with its hash and content type, so a
+//! file the database does not know is refused rather than copied into a
+//! second untracked file. The destination must have no file: WebDAV's
+//! `Overwrite` deletes one first, as a delete of its own. That delete stands
+//! when the transfer is then refused, for an untracked source or the quota:
+//! the destination is gone and the source has not moved.
+//!
+//! How the blob gets there depends on the backend. The filesystem renames,
+//! which is atomic. An object store has no rename, and copies on its side:
+//! under the generation of the destination, as a write is published, with
+//! the old blob of a rename removed once the entries are committed, as a
+//! delete removes one. Elsewhere, and for a copy on the filesystem, whose
+//! own copy writes straight onto its destination, the blob is read into a
+//! staged upload and published whole, as a write is. That copy runs with
+//! the user row held, so the user's other writes wait for it.
+//!
+//! They can diverge from the database as a write can: a commit that fails
+//! after the blob store was changed leaves a blob without an entry at the
+//! destination, and after a filesystem rename also the old entry without its
+//! blob. One more is their own: an old blob the object store would not
+//! remove stays, unreferenced, until the next write or delete on its path.
 //!
 //! [`file`] provides the high-level [`FileService`](file::file_service::FileService)
 //! used by route handlers.

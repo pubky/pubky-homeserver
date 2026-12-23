@@ -1,5 +1,5 @@
 //! The filesystem `dav-server` reads and writes through: [`OpendalFs`], with
-//! file reads and folder listings of its own.
+//! file reads, folder listings and folder moves of its own.
 //!
 //! `OpendalFs` lists a folder and then asks the backend about every entry in
 //! it, one request each. On an object store each of those is billed, and a
@@ -24,6 +24,10 @@
 //! [`SizedFile`] reads the version it was sized from or fails, as `/storage`
 //! does: see `OpendalService::get_sized_stream`. Without them it can only
 //! refuse to make up bytes that are missing.
+//!
+//! `OpendalFs` moves a folder only when it is empty, and no backend takes a
+//! folder rename through opendal. So a folder is moved a file at a time, see
+//! [`rename_folder`], as `dav-server` itself copies and deletes one.
 
 use std::io::SeekFrom;
 use std::time::SystemTime;
@@ -180,7 +184,11 @@ impl DavFileSystem for DavFs {
     }
 
     fn rename<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
-        self.inner.rename(from, to)
+        if !from.is_collection() {
+            return self.inner.rename(from, to);
+        }
+        async move { rename_folder(&self.inner.op, &folder_key(from)?, &folder_key(to)?).await }
+            .boxed()
     }
 
     fn copy<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
@@ -198,9 +206,67 @@ fn folder_key(path: &DavPath) -> Result<String, FsError> {
     Ok(key)
 }
 
+/// Move the folder `from` to `to`, which must be free, a file at a time.
+/// Both are folder keys, ending in a slash.
+///
+/// Each file is renamed on its own, so each move is finalized with its
+/// entry, on any backend. The price is that the move is not atomic: one that
+/// fails partway has moved some files and left the rest, every one of them
+/// still where its entry says. A file storage holds without an entry is not
+/// renamed, so a folder with one in it stops there.
+async fn rename_folder(operator: &Operator, from: &str, to: &str) -> FsResult<()> {
+    // Into itself, the folder would be listed while it grows.
+    if to.starts_with(from) {
+        return Err(FsError::Forbidden);
+    }
+    if operator
+        .exists(to)
+        .await
+        .map_err(|error| fs_error(&error))?
+    {
+        return Err(FsError::Exists);
+    }
+    let entries = operator
+        .list_with(from)
+        .recursive(true)
+        .await
+        .map_err(|error| fs_error(&error))?;
+    if entries.is_empty() {
+        return Err(FsError::NotFound);
+    }
+    let destination = |entry: &Entry| format!("{to}{}", &entry.path()[from.len()..]);
+    let (mut folders, files): (Vec<&Entry>, Vec<&Entry>) =
+        entries.iter().partition(|entry| entry.metadata().is_dir());
+
+    // Folders are made first, so that one with no files in it arrives too.
+    for folder in &folders {
+        operator
+            .create_dir(&destination(folder))
+            .await
+            .map_err(|error| fs_error(&error))?;
+    }
+    for file in files {
+        operator
+            .rename(file.path(), &destination(file))
+            .await
+            .map_err(|error| fs_error(&error))?;
+    }
+    // Only the folders that were listed are removed, deepest first, and not
+    // their contents: a file written into one meanwhile keeps it in place.
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.path().len()));
+    for folder in folders {
+        operator
+            .delete(folder.path())
+            .await
+            .map_err(|error| fs_error(&error))?;
+    }
+    Ok(())
+}
+
 fn fs_error(error: &opendal::Error) -> FsError {
     match error.kind() {
         ErrorKind::NotFound => FsError::NotFound,
+        ErrorKind::AlreadyExists => FsError::Exists,
         ErrorKind::PermissionDenied => FsError::Forbidden,
         _ => FsError::GeneralFailure,
     }
@@ -345,6 +411,52 @@ impl DavFile for SizedFile {
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    use crate::persistence::files::write_finalization_layer::test_support::{
+        create_user, staged_operator,
+    };
+    use crate::persistence::sql::{entry::EntryRepository, SqlDb};
+    use crate::shared::webdav::{EntryPath, StoragePath};
+
+    /// A folder moved on a backend that behaves like an object store: no
+    /// rename, every file published under a generation, and a folder made by
+    /// a client is a marker with no generation at all.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_folder_is_moved_on_a_backend_without_rename() {
+        let db = SqlDb::test().await;
+        let (operator, backend, _versioned, _tmp_dir) = staged_operator(&db);
+        let user = create_user(&db).await;
+        let key = |path: &str| format!("{}{path}", user.z32());
+        for file in ["/pub/docs/a.txt", "/pub/docs/sub/b.txt"] {
+            operator.write(&key(file), "hello").await.unwrap();
+        }
+        operator.create_dir(&key("/pub/docs/made/")).await.unwrap();
+
+        rename_folder(&operator, &key("/pub/docs/"), &key("/pub/notes/"))
+            .await
+            .unwrap();
+
+        let has_entry = |path: &str| {
+            let path = EntryPath::new(user.clone(), StoragePath::new(path).unwrap());
+            let db = db.clone();
+            async move {
+                EntryRepository::get_by_path(&path, &mut db.pool().into())
+                    .await
+                    .is_ok()
+            }
+        };
+        for (old, new) in [
+            ("/pub/docs/a.txt", "/pub/notes/a.txt"),
+            ("/pub/docs/sub/b.txt", "/pub/notes/sub/b.txt"),
+        ] {
+            assert_eq!(operator.read(&key(new)).await.unwrap().to_vec(), b"hello");
+            assert!(has_entry(new).await, "{new}");
+            assert!(!has_entry(old).await, "{old}");
+        }
+        assert!(backend.exists(&key("/pub/notes/made/")).await.unwrap());
+        assert!(!backend.exists(&key("/pub/docs/")).await.unwrap());
+    }
 
     #[tokio::test]
     async fn a_folder_that_cannot_be_counted_is_not_taken_to_fit_the_cap() {
