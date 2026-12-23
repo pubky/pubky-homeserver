@@ -88,8 +88,9 @@ pub enum Error {
 ///
 /// This deliberately omits request URLs, response bodies, grants, proofs, and
 /// bearer values from both [`std::fmt::Display`] and [`std::fmt::Debug`]. A
-/// request status is retained when the refresh server returned one, except
-/// for [`Self::Oversized`], which reports the exceeded limit instead.
+/// request status, and the wait a `Retry-After` header asked for, are retained
+/// when the refresh server returned them, except for [`Self::Oversized`],
+/// which reports the exceeded limit instead.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CredentialRefreshError {
@@ -98,6 +99,9 @@ pub enum CredentialRefreshError {
     Request {
         /// HTTP status returned by the refresh endpoint, when available.
         status: Option<reqwest::StatusCode>,
+        /// How long the refresh endpoint asked the client to wait before
+        /// retrying, as in [`RequestError::Server`].
+        retry_after: Option<Duration>,
     },
 
     /// The refresh response body exceeded the client's limit.
@@ -106,6 +110,17 @@ pub enum CredentialRefreshError {
         /// The byte limit, inclusive, that the response exceeded.
         limit: usize,
     },
+}
+
+impl CredentialRefreshError {
+    /// The wait before retrying that a [`Self::Request`] error carries. The SDK
+    /// never retries on its own; the caller decides whether to wait.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Request { retry_after, .. } => *retry_after,
+            Self::Oversized { .. } => None,
+        }
+    }
 }
 
 // --- Pkarr Operational Errors ---

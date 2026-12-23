@@ -95,7 +95,7 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
 
 /// Repeated `Retry-After` headers are ambiguous, so they count as none, as in
 /// a browser, which joins them into one unparseable value.
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let mut values = headers.get_all(RETRY_AFTER).iter();
     let value = values.next()?;
     if values.next().is_some() {

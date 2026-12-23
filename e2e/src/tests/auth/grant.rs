@@ -804,7 +804,8 @@ async fn native_session_recovers_after_same_grant_is_restored_elsewhere() {
     assert!(matches!(
         error,
         Error::CredentialRefresh(CredentialRefreshError::Request {
-            status: Some(StatusCode::UNAUTHORIZED)
+            status: Some(StatusCode::UNAUTHORIZED),
+            ..
         })
     ));
     assert!(session.revalidate().await.unwrap().is_none());
@@ -894,7 +895,8 @@ async fn signout_is_idempotent() {
         matches!(
             err,
             Error::CredentialRefresh(CredentialRefreshError::Request {
-                status: Some(StatusCode::UNAUTHORIZED)
+                status: Some(StatusCode::UNAUTHORIZED),
+                ..
             })
         ),
         "a signed-out grant must reject bearer recovery, got {err:?}"
@@ -1104,7 +1106,8 @@ async fn root_session_can_list_and_revoke_scoped_grant() {
         matches!(
             err,
             Error::CredentialRefresh(CredentialRefreshError::Request {
-                status: Some(StatusCode::UNAUTHORIZED)
+                status: Some(StatusCode::UNAUTHORIZED),
+                ..
             })
         ),
         "a revoked grant must reject bearer recovery, got {err:?}"
@@ -1126,7 +1129,8 @@ async fn root_session_can_list_and_revoke_scoped_grant() {
         matches!(
             err,
             Error::CredentialRefresh(CredentialRefreshError::Request {
-                status: Some(StatusCode::UNAUTHORIZED)
+                status: Some(StatusCode::UNAUTHORIZED),
+                ..
             })
         ),
         "revoked grant must fail to refresh with 401, got {err:?}"
