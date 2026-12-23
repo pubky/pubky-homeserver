@@ -41,6 +41,7 @@ use super::middleware::{
     rate_limiter::{BandwidthQuotaLimitLayer, RequestRateLimitLayer},
     request_tenant::RequestTenant,
     trace::with_trace_layer,
+    unread_body::with_close_after_unread_body,
     upload_idle_timeout,
 };
 use super::routes::{
@@ -402,7 +403,8 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
     };
 
     if !state.context.config_toml.drive.webdav {
-        return Ok(app);
+        // Outermost, as below.
+        return Ok(with_close_after_unread_body(app));
     }
 
     // WebDAV brings its own CORS and is merged beside the CORS-wrapped routes,
@@ -423,7 +425,9 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
         dav_app
     };
 
-    Ok(app.merge(dav_app))
+    // Outermost, so it also sees the responses of the layers above, such as a
+    // rate limit's.
+    Ok(with_close_after_unread_body(app.merge(dav_app)))
 }
 
 /// Allows browser apps on every origin to call the homeserver.
@@ -667,6 +671,68 @@ mod tests {
                 .await
                 .expect("the connection should close");
         assert!(response.is_empty());
+    }
+
+    /// Send `request` on a new connection to `socket` and return the
+    /// lower-cased response head.
+    async fn response_head(socket: SocketAddr, request: &str) -> String {
+        let mut connection = TcpStream::connect(socket).await.unwrap();
+        connection.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(connection.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap().to_lowercase()
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn only_a_response_sent_before_the_upload_is_read_closes_the_connection() {
+        // With and without the WebDAV routes, which are merged in separately.
+        for webdav in [false, true] {
+            let context = AppContext::test_with_config(|c| c.drive.webdav = webdav).await;
+            let server = ClientServer::start(context).await.unwrap();
+            let socket = server.icann_http_socket;
+            only_an_unread_upload_closes_the_connection(socket).await;
+            if webdav {
+                // The read-only share refuses the upload without reading it.
+                let refused = format!(
+                    "PUT /dav/{}/pub/file.txt HTTP/1.1\r\nhost: localhost\r\n\
+                     content-length: 1048576\r\n\r\n",
+                    Keypair::random().public_key().z32()
+                );
+                let head = response_head(socket, &refused).await;
+                assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+            }
+        }
+    }
+
+    async fn only_an_unread_upload_closes_the_connection(socket: SocketAddr) {
+        let user = Keypair::random();
+        let cookie = signup_cookie_over_http(socket, &user).await;
+        let host = user.public_key().z32();
+
+        // No session, so the upload is rejected before it is read. The client
+        // hasn't even sent it yet.
+        let rejected = format!(
+            "PUT /pub/file.txt HTTP/1.1\r\npubky-host: {host}\r\ncontent-length: 1048576\r\n\r\n"
+        );
+        let head = response_head(socket, &rejected).await;
+        assert!(head.starts_with("http/1.1 401 "), "{head}");
+        assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+
+        let stored = format!(
+            "PUT /pub/file.txt HTTP/1.1\r\npubky-host: {host}\r\ncookie: {cookie}\r\n\
+             content-length: 5\r\n\r\nhello"
+        );
+        let head = response_head(socket, &stored).await;
+        assert!(head.starts_with("http/1.1 201 "), "{head}");
+        assert!(!head.contains("\r\nconnection:"), "{head}");
+
+        let bodyless = format!("GET /pub/file.txt HTTP/1.1\r\npubky-host: {host}\r\n\r\n");
+        let head = response_head(socket, &bodyless).await;
+        assert!(head.starts_with("http/1.1 200 "), "{head}");
+        assert!(!head.contains("\r\nconnection:"), "{head}");
     }
 
     async fn proxied_tls_status(
@@ -916,6 +982,22 @@ mod tests {
 
         server.get("/info").await.assert_status(StatusCode::OK);
         server.get("/info").await.assert_status(StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn rate_limited_upload_closes_the_connection() {
+        let server = server_with_built_in_rate_limits("1r/m").await;
+        let response = server.get("/").add_header("host", "localhost").await;
+        assert_ne!(response.status_code(), StatusCode::TOO_MANY_REQUESTS);
+
+        let response = server
+            .put("/pub/file.txt")
+            .add_header("host", Keypair::random().public_key().z32())
+            .bytes("hello".into())
+            .await;
+        response.assert_status(StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.header(header::CONNECTION), "close");
     }
 
     #[tokio::test]
