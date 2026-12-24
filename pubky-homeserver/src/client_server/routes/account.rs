@@ -2,7 +2,7 @@
 
 use axum::{
     extract::State,
-    http::{header, HeaderValue},
+    http::{header, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -13,6 +13,7 @@ use pubky_common::StoragePath;
 use crate::client_server::auth::AuthSession;
 use crate::client_server::cache_policy::CACHE_CONTROL_NO_STORE;
 use crate::client_server::AppState;
+use crate::services::user_service::DeleteAccountError;
 use crate::shared::{HttpError, HttpResult, UserItem};
 
 /// The response depends on the bearer alone: cookie sessions are rejected.
@@ -59,6 +60,45 @@ pub async fn get(
     ))
 }
 
+/// `DELETE /account`: remove the caller's account once it holds no files. A
+/// file left anywhere, `/priv/` included, gets `409` and changes nothing; see
+/// [`UserService::delete_account`](crate::services::user_service::UserService::delete_account).
+///
+/// Grant sessions only, for the same reason as [`get`]: a cookie-authenticated
+/// delete could be triggered by any origin. Requires write permission on the
+/// root scope (`/:rw`), since it ends every app's access to the account.
+/// Disabled users may delete their account: they can already delete files, and
+/// an operator must not be able to block a user's exit.
+pub async fn delete(
+    State(state): State<AppState>,
+    auth: AuthSession,
+) -> HttpResult<impl IntoResponse> {
+    let AuthSession::Grant(_) = &auth else {
+        return Err(HttpError::unauthorized());
+    };
+    if !auth
+        .capabilities()
+        .permits(&StoragePath::root(), Action::Write)
+    {
+        return Err(HttpError::forbidden_with_message(
+            "Write access to all storage required",
+        ));
+    }
+    match state
+        .context
+        .user_service
+        .delete_account(auth.user_key())
+        .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(DeleteAccountError::NotFound) => Err(HttpError::not_found()),
+        Err(DeleteAccountError::HasFiles) => Err(HttpError::conflict(
+            "The account still has files. Delete them first.",
+        )),
+        Err(DeleteAccountError::Database(e)) => Err(e.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -78,6 +118,8 @@ mod tests {
     use crate::client_server::auth::grant::session::GrantSession;
     use crate::client_server::test_utils::signup_cookie;
     use crate::client_server::ClientServer;
+    use crate::persistence::sql::entry_lock::EntryLockRepository;
+    use crate::shared::webdav::{EntryPath, StoragePath as WebDavPath};
 
     /// A server for `/account` alone, with a grant session holding
     /// `capabilities` already resolved, as the auth middleware would leave it.
@@ -95,7 +137,7 @@ mod tests {
             expires_at,
         ));
         let router = Router::new()
-            .route("/account", get(super::get))
+            .route("/account", get(super::get).delete(super::delete))
             .layer(from_fn(move |mut request: Request, next: Next| {
                 let session = session.clone();
                 async move {
@@ -219,5 +261,149 @@ mod tests {
             .add_header("host", Keypair::random().public_key().z32())
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    async fn user_exists(context: &AppContext, pubkey: &PublicKey) -> bool {
+        match context.user_service.get(pubkey).await {
+            Ok(_) => true,
+            Err(sqlx::Error::RowNotFound) => false,
+            Err(error) => panic!("user lookup failed: {error}"),
+        }
+    }
+
+    async fn lock_count(context: &AppContext, pubkey: &PublicKey) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM entry_locks WHERE path LIKE $1 || '/%'")
+            .bind(pubkey.z32())
+            .fetch_one(context.sql_db.pool())
+            .await
+            .unwrap()
+    }
+
+    /// Take a WebDAV lock on one of `pubkey`'s paths. Lock rows don't reference
+    /// the user, so account deletion has to remove them itself.
+    async fn lock_a_path(context: &AppContext, pubkey: &PublicKey) {
+        let path = EntryPath::new(pubkey.clone(), WebDavPath::new("/pub/locked.txt").unwrap());
+        EntryLockRepository::acquire(&path, "token", 3600, &mut context.sql_db.pool().into())
+            .await
+            .unwrap()
+            .expect("no lock is held on a new path");
+    }
+
+    async fn write_file(context: &AppContext, pubkey: &PublicKey, path: &str) {
+        let entry_path = EntryPath::new(pubkey.clone(), WebDavPath::new(path).unwrap());
+        context
+            .file_service
+            .write(&entry_path, opendal::Buffer::from(vec![1u8; 10]))
+            .await
+            .unwrap();
+    }
+
+    /// Deletion ends every app's access, so it needs write access to all
+    /// storage: a path-scoped session and a read-only root session are refused.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn delete_without_root_write_is_forbidden() {
+        let context = AppContext::test().await;
+        let scoped = Capabilities::builder()
+            .read_write("/pub/x/")
+            .unwrap()
+            .finish();
+        let read_only = Capabilities::builder().read("/").unwrap().finish();
+
+        for capabilities in [scoped, read_only] {
+            let (server, pubkey) = grant_server(&context, capabilities).await;
+            server
+                .delete("/account")
+                .await
+                .assert_status(StatusCode::FORBIDDEN);
+            assert!(user_exists(&context, &pubkey).await);
+        }
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn delete_empty_account_removes_the_user_and_its_locks() {
+        let context = AppContext::test().await;
+        let (server, pubkey) = grant_server(&context, root()).await;
+        lock_a_path(&context, &pubkey).await;
+        // Another user's lock must survive.
+        let other = Keypair::random().public_key();
+        context.user_service.create(&other).await.unwrap();
+        lock_a_path(&context, &other).await;
+
+        server
+            .delete("/account")
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+
+        assert!(!user_exists(&context, &pubkey).await);
+        assert_eq!(lock_count(&context, &pubkey).await, 0);
+        assert!(user_exists(&context, &other).await);
+        assert_eq!(lock_count(&context, &other).await, 1);
+        // A second delete finds no account.
+        server
+            .delete("/account")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+
+    /// A file anywhere, `/priv/` included, blocks deletion and changes nothing.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn delete_with_files_is_conflict() {
+        for path in ["/pub/app/file.txt", "/priv/app/secret.txt"] {
+            let context = AppContext::test().await;
+            let (server, pubkey) = grant_server(&context, root()).await;
+            lock_a_path(&context, &pubkey).await;
+            write_file(&context, &pubkey, path).await;
+
+            server
+                .delete("/account")
+                .await
+                .assert_status(StatusCode::CONFLICT);
+
+            assert!(user_exists(&context, &pubkey).await);
+            assert_eq!(lock_count(&context, &pubkey).await, 1);
+            let entry_path = EntryPath::new(pubkey.clone(), WebDavPath::new(path).unwrap());
+            context.file_service.get_info(&entry_path).await.unwrap();
+        }
+    }
+
+    /// An operator's disable must not block a user's exit.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn disabled_user_can_delete_empty_account() {
+        let context = AppContext::test().await;
+        let (server, pubkey) = grant_server(&context, root()).await;
+        context.user_service.admin_disable(&pubkey).await.unwrap();
+
+        server
+            .delete("/account")
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert!(!user_exists(&context, &pubkey).await);
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn delete_with_cookie_or_no_session_is_unauthorized() {
+        let context = full_router_context().await;
+        let router = ClientServer::create_router(Arc::clone(&context)).unwrap();
+        let server = TestServer::new(router);
+        let keypair = Keypair::random();
+        let cookie = signup_cookie(&server, &keypair, vec![Capability::root()]).await;
+
+        server
+            .delete("/account")
+            .add_header("host", keypair.public_key().z32())
+            .add_header(header::COOKIE, cookie)
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+        server
+            .delete("/account")
+            .add_header("host", keypair.public_key().z32())
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+        assert!(user_exists(&context, &keypair.public_key()).await);
     }
 }

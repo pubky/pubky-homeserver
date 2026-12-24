@@ -13,7 +13,12 @@ use sea_query::{Expr, ExprTrait, Func, Iden, OnConflict, PostgresQueryBuilder, Q
 use sea_query_sqlx::SqlxBinder;
 use sqlx::{postgres::PgRow, FromRow, Row};
 
-use crate::{persistence::sql::UnifiedExecutor, shared::webdav::EntryPath};
+use pubky_common::crypto::PublicKey;
+
+use crate::{
+    persistence::sql::{like_pattern, UnifiedExecutor},
+    shared::webdav::EntryPath,
+};
 
 pub const ENTRY_LOCK_TABLE: &str = "entry_locks";
 
@@ -251,6 +256,26 @@ impl EntryLockRepository {
         let con = executor.get_con().await?;
         let result = sqlx::query_with(&query, values).execute(con).await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Remove every lock on `user`'s paths, live or not. The table holds the
+    /// owner only as the key prefix of [`EntryLockIden::Path`], so deleting the
+    /// user does not cascade here.
+    pub async fn delete_for_user<'a>(
+        user: &PublicKey,
+        executor: &mut UnifiedExecutor<'a>,
+    ) -> Result<u64, sqlx::Error> {
+        // The key is `<z32>/<path>`: the trailing slash keeps the match on this
+        // user's key alone.
+        let prefix = format!("{}/", user.z32());
+        let statement = Query::delete()
+            .from_table(ENTRY_LOCK_TABLE)
+            .and_where(Expr::col(EntryLockIden::Path).like(like_pattern::starts_with(&prefix)))
+            .to_owned();
+        let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
+        let con = executor.get_con().await?;
+        let result = sqlx::query_with(&query, values).execute(con).await?;
+        Ok(result.rows_affected())
     }
 
     /// Sweep every expired lock.

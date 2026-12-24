@@ -285,6 +285,22 @@ impl EntryRepository {
         Ok(())
     }
 
+    /// Whether the user holds at least one entry, under any path.
+    pub async fn user_has_entries<'a>(
+        user_id: i32,
+        executor: &mut UnifiedExecutor<'a>,
+    ) -> Result<bool, sqlx::Error> {
+        let any_entry = Query::select()
+            .expr(Expr::val(1))
+            .from(ENTRY_TABLE)
+            .and_where(Expr::col(EntryIden::User).eq(user_id))
+            .to_owned();
+        let statement = Query::select().expr(Expr::exists(any_entry)).to_owned();
+        let (query, values) = statement.build_sqlx(PostgresQueryBuilder);
+        let con = executor.get_con().await?;
+        sqlx::query_scalar_with(&query, values).fetch_one(con).await
+    }
+
     /// Check if a directory exists.
     /// Path is the path to the folder.
     pub async fn contains_directory<'a>(

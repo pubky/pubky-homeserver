@@ -385,9 +385,8 @@ impl UserRepository {
         Ok(user)
     }
 
-    /// Delete a user by their public key.
+    /// Delete a user by id. Every table that references the user cascades.
     /// The executor can either be db.pool() or a transaction.
-    #[cfg(test)]
     pub async fn delete<'a>(
         user_id: i32,
         executor: &mut UnifiedExecutor<'a>,

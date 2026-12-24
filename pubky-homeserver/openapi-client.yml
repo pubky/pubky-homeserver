@@ -557,7 +557,7 @@ paths:
           description: Session lacks root capability or grant does not belong to authenticated
             user
   "/account":
-    description: Only GET is supported. Unsupported methods return 405 with Allow set to GET.
+    description: GET and DELETE are supported. Other methods return 405 with Allow set to GET, DELETE.
     get:
       tags:
       - Account
@@ -608,6 +608,42 @@ paths:
           description: No valid grant session (cookie sessions are rejected)
         '403':
           description: Session lacks read permission on the root scope
+    delete:
+      tags:
+      - Account
+      summary: Delete own account
+      description: |-
+        Deletes the caller's account once it holds no files. The homeserver
+        never deletes files on the caller's behalf: delete every file under
+        `/pub/` and `/priv/` with the per-file `DELETE` first, then call this.
+        While any file remains the request returns `409` and changes nothing.
+
+        On success the account and everything tied to it are gone: sessions,
+        grants, grant sessions, events and WebDAV locks. Every session of the
+        account, the calling one included, then gets `401`. Signing up again
+        with the same key creates a new, empty account with default quota.
+        Grants are signed by the key, not the account: an unexpired grant
+        issued before the delete, including one that was revoked, is accepted
+        again by the new account on first use. To end an app's access for
+        good, let its grant expire or revoke it again after signing up.
+
+        Requires a grant (bearer) session with write permission (`w`) on the
+        root scope (`/`), such as `/:rw`; cookie sessions get `401`. Disabled
+        users may delete their account.
+      operationId: deleteAccount
+      security:
+      - bearerAuth: []
+      responses:
+        '204':
+          description: Account deleted
+        '401':
+          description: No valid grant session (cookie sessions are rejected)
+        '403':
+          description: Session lacks write permission on the root scope
+        '404':
+          description: The account no longer exists, for example after a concurrent delete
+        '409':
+          description: The account still has files. Delete them first.
   "/signup":
     post:
       tags:

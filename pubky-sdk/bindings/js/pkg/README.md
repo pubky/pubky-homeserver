@@ -203,6 +203,11 @@ const storage = session.storage; // -> This User's storage API (absolute paths)
 // storage used and the quota that applies.
 const account = await session.grant.account();
 console.log(account.usedBytes, account.quota.effective.storageQuotaMb);
+
+// With a `/:rw` grant session: delete the account once it holds no files.
+// Rejects with HTTP 409 while any file remains under /pub/ or /priv/.
+// On success every session of the account, this one included, stops working.
+await session.grant.deleteAccount();
 ```
 
 **Persist a grant session**

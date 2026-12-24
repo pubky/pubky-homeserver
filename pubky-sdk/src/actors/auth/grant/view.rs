@@ -33,7 +33,7 @@ pub struct GrantSessionView<'a> {
 impl PubkySession {
     /// Returns a [`GrantSessionView`] if this session is grant-backed.
     ///
-    /// grant-only operations (`session_info`, `account`, `export_secret`,
+    /// grant-only operations (`session_info`, `account`, `delete_account`, `export_secret`,
     /// `current_bearer`, `force_refresh`, `grant_id`) live on the view.
     /// Cookie-backed sessions return `None`.
     #[must_use]
@@ -156,6 +156,38 @@ impl<'a> GrantSessionView<'a> {
             .send_account_request(Method::GET, "/account")
             .await?;
         read_json_body(resp, MAX_ACCOUNT_RESPONSE_BYTES, "/account response").await
+    }
+
+    /// Delete this user's account on the homeserver.
+    ///
+    /// Calls `DELETE /account`, which accepts grant sessions only and requires
+    /// **write permission on the root scope** (`/:rw`). The account must hold no
+    /// files: the homeserver never purges them on the user's behalf, so delete
+    /// every file under `/pub/` and `/priv/` first (for example with
+    /// [`SessionStorage::delete`](crate::SessionStorage::delete)).
+    ///
+    /// On success the user row, every session, grant and grant session are gone.
+    /// This [`PubkySession`] is dead: the homeserver rejects its bearer and the
+    /// refresh that follows, so requests with it fail with
+    /// [`Error::CredentialRefresh`](crate::errors::Error::CredentialRefresh).
+    /// Drop it, and any persisted copy. Signing up again with the same key
+    /// creates a fresh, empty account.
+    ///
+    /// Grants are signed by the key, not the account. If the key signs up
+    /// again on the same homeserver, any unexpired grant issued before the
+    /// delete, including a revoked one, is accepted on first use and its app
+    /// signs back in. Revoke such grants again after signing up if that matters.
+    ///
+    /// # Errors
+    /// - `401` for invalid auth, `403` without write permission on the root scope.
+    /// - `409 Conflict` if files remain; the account is unchanged. Delete them
+    ///   and retry.
+    /// - `404` if the account no longer exists, for example after a racing delete.
+    pub async fn delete_account(&self) -> Result<()> {
+        self.session
+            .send_account_request(Method::DELETE, "/account")
+            .await?;
+        Ok(())
     }
 
     /// Export the portable local secret material needed to restore this session.
