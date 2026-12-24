@@ -342,6 +342,9 @@ impl PubkyHttpClient {
 }
 
 #[cfg(test)]
+mod domain_only;
+
+#[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
 

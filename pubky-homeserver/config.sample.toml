@@ -205,8 +205,13 @@ enabled = true
 listen_socket = "127.0.0.1:6289"
 
 [pkdns]
-# The public IP address of the homeserver pubky_drive_api to be advertised on the DHT.
-# Must be set to be reachable from the outside.
+# Advertise the direct Pubky TLS endpoint. For an HTTPS-only tunnel, set
+# this to false, icann_domain to the tunnel hostname and public_icann_http_port
+# to 443. The Pubky TLS listener stays active.
+publish_pubky_tls = true
+
+# The public IP address and Pubky TLS port are ignored when publication is off.
+# Set the address for direct connections from outside the local network.
 public_ip = "127.0.0.1"
 
 # The pubky tls port in case it differs from the pubky_listen_socket port.
@@ -214,7 +219,7 @@ public_ip = "127.0.0.1"
 public_pubky_tls_port = 6287
 
 # The icann http port in case it differs from the icann_listen_socket port.
-# If not set defaults to the icann_listen_socket port.
+# If omitted, defaults to the listener port or 443 for HTTPS-only tunnels.
 public_icann_http_port = 80
 
 # Set this to the hostname or IPv4 address of your HTTPS reverse proxy.

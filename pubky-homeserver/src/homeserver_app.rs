@@ -188,3 +188,65 @@ impl HomeserverApp {
         url::Url::parse(&self.client_server.icann_http_url_string()).expect("valid url")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConfigToml;
+    use pubky_common::crypto::Keypair;
+    use std::fs;
+    use std::net::{SocketAddr, TcpListener};
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn warns_only_for_unpublished_pubky_tls_on_non_loopback_addresses() {
+        let dht = mainline::Testnet::builder(2).build().unwrap();
+        let mut config = ConfigToml::minimal_test_config();
+        config.pkdns.dht_bootstrap_nodes = Some(
+            dht.bootstrap
+                .iter()
+                .map(|node| node.parse().unwrap())
+                .collect(),
+        );
+        config.pkdns.icann_domain = Some("hs.example.com".parse().unwrap());
+
+        for (publish, socket, expect_warning) in [
+            (false, "0.0.0.0:0", true),
+            (false, "[::]:0", true),
+            (false, "127.0.0.1:0", false),
+            (false, "[::1]:0", false),
+            (true, "0.0.0.0:0", false),
+        ] {
+            let socket: SocketAddr = socket.parse().unwrap();
+            if socket.is_ipv6() && TcpListener::bind(socket).is_err() {
+                continue;
+            }
+            config.pkdns.publish_pubky_tls = publish;
+            config.drive.pubky_listen_socket = socket;
+
+            let context = AppContext::new_ephemeral(config.clone(), Keypair::random(), None)
+                .await
+                .unwrap();
+
+            // Persistent startup builds the context before it initializes tracing.
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(log.reopen().unwrap())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let app = HomeserverApp::start(context).await.unwrap();
+
+            let warnings = fs::read_to_string(log.path()).unwrap();
+            assert_eq!(
+                warnings.matches("drive.pubky_listen_socket").count(),
+                usize::from(expect_warning),
+                "publish={publish}, socket={socket}, log={warnings}"
+            );
+            if expect_warning {
+                assert!(warnings.contains(&app.client_server().pubky_tls_socket.to_string()));
+            }
+            app.shutdown().await;
+        }
+    }
+}

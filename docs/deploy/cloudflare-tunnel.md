@@ -2,7 +2,9 @@
 
 How to deploy a Pubky homeserver behind a Cloudflare Tunnel — no open ports or static IP needed.
 
-> **Important limitation:** Cloudflare Tunnels only proxy HTTP/HTTPS traffic. **Pubky TLS (the native protocol on port 6287) will not work with this setup.** Your homeserver will be reachable by browsers and the browser-based SDK over HTTPS, but not by native Pubky protocol clients. If you can open ports, consider [deploying with a domain](domain.md) or [deploying with an IP address](ip-only.md) instead — both support full Pubky TLS connectivity.
+Browsers and the native Pubky SDK can use HTTPS through the tunnel. For
+direct Pubky TLS connections, see [deploying with a domain](domain.md) or
+[deploying with an IP address](ip-only.md).
 
 This guide assumes you have already [installed the homeserver](../INSTALL.md) and have it running.
 
@@ -66,24 +68,39 @@ Edit `~/.pubky/config.toml`:
 
 ```toml
 [drive]
+pubky_listen_socket = "127.0.0.1:6287"
+icann_listen_socket = "127.0.0.1:6286"
+
 # Required: take each visitor's address from the header Cloudflare sets.
 # cloudflared connects from this machine, so trust only 127.0.0.1.
 icann_client_identity = { mode = "http_header", header = "CF-Connecting-IP", trusted_proxies = ["127.0.0.1/32"] }
 
 [pkdns]
+publish_pubky_tls = false
+
 # Set to 443 since Cloudflare terminates TLS and browsers connect
 # on the standard HTTPS port.
 public_icann_http_port = 443
 
 # Your domain name — the tunnel makes this reachable via Cloudflare.
 icann_domain = "YOUR_DOMAIN"
-
-# public_ip is not needed — Cloudflare proxies all traffic, so there is
-# no direct IP for Pubky TLS clients to connect to.
-
-# pubky_listen_socket can stay at the default (127.0.0.1:6287) since
-# Pubky TLS is not used with this setup.
 ```
+
+Replace `YOUR_DOMAIN` with your tunnel hostname. With `publish_pubky_tls = false`,
+the homeserver ignores `public_ip` and `public_pubky_tls_port` and rejects
+the default `localhost`.
+
+**Upgrading an existing tunnel?** Install a release that supports
+`publish_pubky_tls`, then add the setting above to `[pkdns]`. Omitting
+`public_ip` alone publishes the default `127.0.0.1` and can cause native
+clients to probe their own machine.
+
+> **The Pubky TLS listener stays active.** For tunnel-only access, bind both
+> listeners to loopback as shown above and remove any firewall rules or port
+> forwarding that allow inbound access to Pubky TLS (port 6287 by default).
+
+If you also want to offer public Pubky TLS alongside the tunnel, keep
+`publish_pubky_tls = true` and your existing public address and listener.
 
 `icann_client_identity` is required. Without it, the homeserver sees every
 visitor as `cloudflared`, so they all share the built-in rate limits and one
@@ -132,7 +149,22 @@ From your local machine:
 curl -I https://YOUR_DOMAIN
 ```
 
-Then follow the [common verification steps](post-setup.md) to find your public key and check your PKARR record. (The Pubky TLS check does not apply to this setup.)
+### Check the signed packet
+
+Follow the [common verification steps](post-setup.md#verification) to find
+your homeserver public key and resolve its PKARR packet. The admin
+`/info` response should show `pkarr_pubky_address` as `null` and
+`pkarr_icann_domain` as your hostname with port 443.
+
+Expect exactly one record at the homeserver key, such as
+`HTTPS 10 hs.example.com.` Port 443 is implicit. For a custom HTTPS port,
+set `public_icann_http_port` and check for a matching parameter such as
+`port=8443`.
+
+Check that there is no `HTTPS 1 .` record, IPv4 or IPv6 hint, or `A` or
+`AAAA` record. If you see the previous route after restarting, repeat the
+lookup with a fresh resolver after the update propagates. Skip the direct
+Pubky TLS check for this deployment.
 
 ## Production Notes
 

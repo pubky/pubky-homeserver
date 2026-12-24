@@ -17,7 +17,9 @@ The response is JSON — look for the `public_key` field.
 
 ### Check PKARR Record
 
-Look up your public key on [pkdns.net](https://pkdns.net/). The record should contain your `icann_domain` value and, if you set `public_ip`, your server's IP address.
+Look up your public key on [pkdns.net](https://pkdns.net/).
+Check for the configured `icann_domain` and, when `publish_pubky_tls` is
+enabled, the server's public IP address.
 
 For a more thorough check, resolve the record from the DHT directly using the `resolve` example from the [pkarr](https://github.com/pubky/pkarr) repository:
 
@@ -25,7 +27,11 @@ For a more thorough check, resolve the record from the DHT directly using the `r
 cargo run --example resolve <homeserver-public-key>
 ```
 
-This performs a cold lookup, a cached lookup, and a network-only lookup, printing the resolved DNS records and timings for each. If your deployment sets `public_ip`, verify that the output contains an `A` record with your server's public IP. You should also see `HTTPS` (SVCB) records — one for the Pubky TLS port (if applicable) and one pointing to your domain or IP address.
+This prints the records and timings for cold, cached and network-only lookups.
+With direct publication enabled, look for a priority-1 `HTTPS` record and
+an `A` or `AAAA` record for the server's public address. A configured domain
+has a priority-10 `HTTPS` record. For a tunnel-only setup, follow the
+[domain-only packet check](cloudflare-tunnel.md#check-the-signed-packet).
 
 ### Check Pubky TLS
 

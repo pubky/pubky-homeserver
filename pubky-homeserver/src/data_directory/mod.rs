@@ -12,6 +12,7 @@ mod persistent_data_dir;
 pub mod storage_config;
 
 mod log_level;
+pub(crate) use config_toml::PkdnsToml;
 pub use config_toml::{
     AdminToml, ClientIdentityToml, ConfigReadError, ConfigToml, LoggingToml, MetricsToml,
 };

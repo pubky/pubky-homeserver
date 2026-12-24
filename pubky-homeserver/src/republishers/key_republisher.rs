@@ -18,6 +18,8 @@ use pkarr::{
 };
 
 use crate::app_context::AppContext;
+use crate::data_directory::PkdnsToml;
+use pubky_common::crypto::Keypair;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, Duration};
 
@@ -40,7 +42,12 @@ impl HomeserverKeyRepublisher {
         icann_http_port: u16,
         pubky_tls_port: u16,
     ) -> Result<Self> {
-        let signed_packet = create_signed_packet(context, icann_http_port, pubky_tls_port)?;
+        let signed_packet = create_signed_packet(
+            &context.config_toml.pkdns,
+            &context.keypair,
+            icann_http_port,
+            pubky_tls_port,
+        )?;
         let join_handle =
             Self::start_periodic_republish(context.pkarr_client.clone(), &signed_packet).await?;
         Ok(Self { join_handle })
@@ -99,8 +106,9 @@ impl Drop for HomeserverKeyRepublisher {
     }
 }
 
-pub fn create_signed_packet(
-    context: &AppContext,
+fn create_signed_packet(
+    pkdns: &PkdnsToml,
+    keypair: &Keypair,
     local_icann_http_port: u16,
     local_pubky_tls_port: u16,
 ) -> Result<SignedPacket> {
@@ -110,65 +118,49 @@ pub fn create_signed_packet(
 
     let mut signed_packet_builder = SignedPacket::builder();
 
-    let public_ip = context.config_toml.pkdns.public_ip;
-    let public_pubky_tls_port = context
-        .config_toml
-        .pkdns
-        .public_pubky_tls_port
-        .unwrap_or(local_pubky_tls_port);
-    let public_icann_http_port = context
-        .config_toml
-        .pkdns
-        .public_icann_http_port
-        .unwrap_or(local_icann_http_port);
-
-    // `SVCB(HTTPS)` record pointing to the pubky tls port and the public ip address
-    // This is what is used in all applications expect for browsers.
-    let mut svcb = SVCB::new(1, root_name.clone());
-    svcb.set_port(public_pubky_tls_port);
-    match &public_ip {
-        IpAddr::V4(ip) => {
-            svcb.set_ipv4hint(&[ip.to_bits()]);
+    let public_ip = pkdns.public_ip;
+    let public_pubky_tls_port = pkdns.advertised_pubky_tls_port(local_pubky_tls_port);
+    if let Some(port) = public_pubky_tls_port {
+        let mut svcb = SVCB::new(1, root_name.clone());
+        svcb.set_port(port);
+        match public_ip {
+            IpAddr::V4(ip) => svcb.set_ipv4hint(&[ip.to_bits()]),
+            IpAddr::V6(ip) => svcb.set_ipv6hint(&[ip.to_bits()]),
         }
-        IpAddr::V6(ip) => {
-            svcb.set_ipv6hint(&[ip.to_bits()]);
-        }
-    };
-    signed_packet_builder = signed_packet_builder.https(root_name.clone(), svcb, 60 * 60);
+        signed_packet_builder = signed_packet_builder.https(root_name.clone(), svcb, 60 * 60);
+    }
 
-    // `SVCB` record pointing to the icann http port and the ICANN domain for browsers support.
-    // Low priority to not override the `SVCB(HTTPS)` record.
-    // Why are we doing this?
-    // The pubky-sdk in the browser can only do regular HTTP(s) requests.
-    // Pubky TLS requests are therefore not possible. Therefore, we need to fallback to the ICANN domain./
-    //
-    // TODO: Is it possible to point the SVCB record to the IP address via a `A` record?
-    // This would remove the ICANN domain dependency.
-    if let Some(domain) = &context.config_toml.pkdns.icann_domain {
+    // Browsers use the domain. Native clients prefer the direct route when available.
+    if let Some(domain) = &pkdns.icann_domain {
         let mut svcb = SVCB::new(10, root_name.clone());
-
+        let public_icann_http_port = pkdns.icann_port(local_icann_http_port);
         let http_port_be_bytes = public_icann_http_port.to_be_bytes();
         if domain.0 == "localhost" {
             svcb.set_param(SVCParam::Unknown(
                 pubky_common::constants::reserved_param_keys::HTTP_PORT,
                 Cow::Borrowed(&http_port_be_bytes),
             ));
+        } else if public_pubky_tls_port.is_none() && public_icann_http_port != 443 {
+            svcb.set_port(public_icann_http_port);
         }
         svcb.target = domain.0.as_str().try_into()?;
         signed_packet_builder = signed_packet_builder.https(root_name.clone(), svcb, 60 * 60);
     }
 
-    // `A` record to the public IP. This is used for regular browser connections.
-    signed_packet_builder = signed_packet_builder.address(root_name.clone(), public_ip, 60 * 60);
+    if public_pubky_tls_port.is_some() {
+        signed_packet_builder = signed_packet_builder.address(root_name, public_ip, 60 * 60);
+    }
 
-    Ok(signed_packet_builder.build(&context.keypair)?)
+    Ok(signed_packet_builder.build(keypair)?)
 }
 
 #[cfg(test)]
 mod tests {
     use futures_lite::StreamExt;
+    use pkarr::dns::rdata::{RData, A, AAAA, HTTPS};
     use pkarr::{extra::endpoints::Endpoint, ResolvePolicy};
-    use std::net::{Ipv4Addr, SocketAddr};
+    use pubky_common::constants::reserved_param_keys::HTTP_PORT;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
 
     use super::*;
@@ -276,5 +268,93 @@ mod tests {
         // port: 0,
         // addrs: [],
         // params: {} }]
+    }
+
+    fn apex_records(packet: &SignedPacket) -> Vec<RData<'_>> {
+        packet
+            .resource_records(".")
+            .map(|record| record.rdata.clone())
+            .collect()
+    }
+
+    fn domain_record(port: Option<u16>) -> RData<'static> {
+        let mut https = SVCB::new(10, Name::new("hs.example.com").unwrap());
+        if let Some(port) = port {
+            https.set_port(port);
+        }
+        RData::HTTPS(HTTPS(https))
+    }
+
+    #[test]
+    fn dual_route_packet_advertises_both_endpoints() {
+        let pkdns = PkdnsToml {
+            icann_domain: Some("hs.example.com".parse().unwrap()),
+            public_pubky_tls_port: Some(9443),
+            ..PkdnsToml::default()
+        };
+        let packet = create_signed_packet(&pkdns, &Keypair::random(), 8080, 8081).unwrap();
+        let records = apex_records(&packet);
+        let ip = Ipv4Addr::LOCALHOST.to_bits();
+        let mut direct = SVCB::new(1, Name::new(".").unwrap());
+        direct.set_port(9443);
+        direct.set_ipv4hint(&[ip]);
+        assert_eq!(records.len(), 3);
+        assert!(records.contains(&RData::A(A { address: ip })));
+        assert!(records.contains(&RData::HTTPS(HTTPS(direct))));
+        assert!(records.contains(&domain_record(None)));
+    }
+
+    #[test]
+    fn localhost_advertises_the_http_listener_port_for_browsers() {
+        let packet =
+            create_signed_packet(&PkdnsToml::default(), &Keypair::random(), 8080, 8081).unwrap();
+        let mut localhost = SVCB::new(10, Name::new("localhost").unwrap());
+        let port = 8080_u16.to_be_bytes();
+        localhost.set_param(SVCParam::Unknown(HTTP_PORT, Cow::Borrowed(&port)));
+        assert!(apex_records(&packet).contains(&RData::HTTPS(HTTPS(localhost))));
+    }
+
+    #[test]
+    fn domain_only_packet_contains_just_the_https_record() {
+        let keypair = Keypair::random();
+        for (ip, configured_port, expected_port) in [
+            ("127.0.0.1", None, None),
+            ("2001:db8::1", Some(443), None),
+            ("127.0.0.1", Some(8443), Some(8443)),
+        ] {
+            let pkdns = PkdnsToml {
+                publish_pubky_tls: false,
+                public_ip: ip.parse().unwrap(),
+                public_pubky_tls_port: Some(9443),
+                icann_domain: Some("hs.example.com".parse().unwrap()),
+                public_icann_http_port: configured_port,
+                ..PkdnsToml::default()
+            };
+            let packet = create_signed_packet(&pkdns, &keypair, 8080, 8081).unwrap();
+            assert_eq!(packet.all_resource_records().count(), 1);
+            let record = packet.resource_records(".").next().unwrap();
+            assert_eq!(record.rdata, domain_record(expected_port));
+            assert_eq!(record.ttl, 3600);
+        }
+    }
+
+    #[test]
+    fn direct_only_packet_uses_listener_port_and_ipv6_address() {
+        let ip = Ipv6Addr::LOCALHOST;
+        let pkdns = PkdnsToml {
+            icann_domain: None,
+            public_ip: ip.into(),
+            ..PkdnsToml::default()
+        };
+        let packet = create_signed_packet(&pkdns, &Keypair::random(), 8080, 8081).unwrap();
+        let records = apex_records(&packet);
+        let mut direct = SVCB::new(1, Name::new(".").unwrap());
+        direct.set_port(8081);
+        direct.set_ipv6hint(&[ip.to_bits()]);
+        assert_eq!(records.len(), 2);
+        assert!(records.contains(&RData::AAAA(AAAA {
+            address: ip.to_bits()
+        })));
+        assert!(records.contains(&RData::HTTPS(HTTPS(direct))));
     }
 }

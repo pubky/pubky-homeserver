@@ -100,6 +100,7 @@ enabled = false
 listen_socket = "127.0.0.1:6289"
 
 [pkdns]
+publish_pubky_tls = true
 public_ip = "127.0.0.1"
 icann_domain = "localhost"
 user_keys_republisher_interval = 14400 # 4 hours in seconds
