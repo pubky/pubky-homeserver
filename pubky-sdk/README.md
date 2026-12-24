@@ -226,6 +226,36 @@ for entry in entries {
 
 See the [Public Storage example](https://github.com/pubky/pubky-homeserver/tree/main/examples/rust/3-storage).
 
+Batch read (many small public files from one homeserver in one request):
+
+```rust no_run
+use pubky::{BatchReadItem, FeatureSupport, Pubky, PublicKey};
+
+# async fn run(homeserver: PublicKey, user_id: PublicKey) -> pubky::Result<()> {
+
+let public = Pubky::new()?.public_storage();
+
+if public.batch_read_support(&homeserver).await == FeatureSupport::Supported {
+    let addresses = [
+        (&user_id, "/pub/example.com/a.json"),
+        (&user_id, "/pub/example.com/b.json"),
+    ];
+    // One item per address, in the same order.
+    for item in public.get_many_from(&homeserver, addresses).await? {
+        match item {
+            BatchReadItem::Found { content, .. } => println!("{} bytes", content.len()),
+            BatchReadItem::NotFound => println!("no such file"),
+            // Too large for a batch, past the homeserver's item limit, not public, or failed.
+            other => println!("not returned: {other:?}"),
+        }
+    }
+}
+
+# Ok(()) }
+```
+
+`get_many_from` sends one request to the homeserver you name, which can differ from the one a user's record points to. It does not split long lists, retry, or fall back to `get`: a refused request, such as a `429` with its `Retry-After`, is returned as an error for the caller to pace.
+
 Path rules:
 
 - Session storage uses **absolute** paths under `/pub/` or `/priv/`.

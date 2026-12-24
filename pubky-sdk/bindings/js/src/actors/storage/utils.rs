@@ -82,13 +82,7 @@ pub(crate) async fn send_blob_put(
     body: &web_sys::Blob,
     if_header: Option<&str>,
 ) -> JsResult<Response> {
-    let headers = Headers::new()?;
-    for (name, value) in request.headers() {
-        let value = value
-            .to_str()
-            .map_err(|error| PubkyError::new(PubkyErrorName::RequestError, error))?;
-        headers.append(name.as_str(), value)?;
-    }
+    let headers = web_headers(request)?;
     if let Some(value) = if_header {
         headers.set("If", value)?;
     }
@@ -99,13 +93,7 @@ pub(crate) async fn send_blob_put(
     init.set_body(body);
     let put_request = Request::new_with_str_and_init(request.url().as_str(), &init)?;
     let fetch_init = RequestInit::new();
-    // The raw fetch bypasses reqwest, so carry over the client's request deadline.
-    if let Some(timeout) = request.timeout() {
-        // `build()` rejects timeouts above `PubkyHttpClientBuilder::MAX_REQUEST_TIMEOUT`
-        // (`i32::MAX` ms), so the fallback is never used.
-        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-        fetch_init.set_signal(Some(&AbortSignal::timeout_with_u32(timeout_ms)));
-    }
+    fetch_init.set_signal(deadline_signal(request).as_ref());
     JsFuture::from(js_fetch_with_init(&put_request, &fetch_init))
         .await
         .map_err(map_fetch_error)?
@@ -113,15 +101,70 @@ pub(crate) async fn send_blob_put(
         .map_err(Into::into)
 }
 
+/// A fetch the binding sends itself bypasses reqwest, so this carries over the
+/// client's request deadline.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn deadline_signal(request: &reqwest::Request) -> Option<AbortSignal> {
+    request.timeout().map(|timeout| {
+        // `build()` rejects timeouts above `PubkyHttpClientBuilder::MAX_REQUEST_TIMEOUT`
+        // (`i32::MAX` ms), so the fallback is never used.
+        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        AbortSignal::timeout_with_u32(timeout_ms)
+    })
+}
+
+/// The headers of a prepared request, for a fetch the binding sends itself.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn web_headers(request: &reqwest::Request) -> JsResult<Headers> {
+    let headers = Headers::new()?;
+    for (name, value) in request.headers() {
+        let value = value
+            .to_str()
+            .map_err(|error| PubkyError::new(PubkyErrorName::RequestError, error))?;
+        headers.append(name.as_str(), value)?;
+    }
+    Ok(headers)
+}
+
+/// Read a whole response of at most `limit` bytes (inclusive). An overflow
+/// reports `RequestError::Oversized`, naming `label`, and cancels the rest.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn read_web_body(
+    response: Response,
+    limit: usize,
+    label: &str,
+) -> JsResult<Vec<u8>> {
+    let Some(body) = response.body() else {
+        return Ok(Vec::new());
+    };
+    let mut chunks = ReadableStream::from_raw(body)
+        .try_into_stream()
+        .map_err(|(error, _)| map_fetch_error(error.into()))?;
+    let mut read = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = Uint8Array::new(&chunk.map_err(map_fetch_error)?);
+        if chunk.length() as usize > limit - read.len() {
+            return Err(pubky::Error::from(pubky::errors::RequestError::Oversized {
+                limit,
+                label: label.to_owned(),
+            })
+            .into());
+        }
+        read.extend_from_slice(&chunk.to_vec());
+    }
+    Ok(read)
+}
+
+/// Returns a successful response, as `PubkyHttpClient::check_http_status` does.
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn check_web_http_status(
     response: web_sys::Response,
     limit: usize,
-) -> JsResult<()> {
+) -> JsResult<Response> {
     let status = reqwest::StatusCode::from_u16(response.status())
         .map_err(|error| PubkyError::new(PubkyErrorName::RequestError, error))?;
     if status.is_success() {
-        return Ok(());
+        return Ok(response);
     }
     // A browser joins repeated headers into one value, which then fails to parse.
     let retry_after = response
