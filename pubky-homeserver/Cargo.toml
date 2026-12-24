@@ -70,6 +70,8 @@ dav-server-opendalfs = "=0.7.11"
 dav-server = "0.11"
 # Names the error by which `DavEndpoint` tells an oversized body from a broken one.
 http-body-util = "0.1"
+# The body types that the request body wrapper in `unread_body` is made of.
+http-body = "1"
 # The parser dav-server reads request bodies with. `DavEndpoint` screens a
 # body through the same one before dav-server sees it.
 xml = "1.4"
