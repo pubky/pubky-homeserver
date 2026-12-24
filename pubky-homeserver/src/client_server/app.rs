@@ -41,7 +41,7 @@ use super::middleware::{
     rate_limiter::{BandwidthQuotaLimitLayer, RequestRateLimitLayer},
     request_tenant::RequestTenant,
     trace::with_trace_layer,
-    unread_body::with_close_after_unread_body,
+    unread_body::with_unread_body_discarded,
     upload_idle_timeout,
 };
 use super::routes::{
@@ -404,7 +404,7 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
 
     if !state.context.config_toml.drive.webdav {
         // Outermost, as below.
-        return Ok(with_close_after_unread_body(app));
+        return Ok(with_unread_body_discarded(app));
     }
 
     // WebDAV brings its own CORS and is merged beside the CORS-wrapped routes,
@@ -427,7 +427,7 @@ pub fn create_app(state: AppState) -> std::result::Result<Router, ClientServerBu
 
     // Outermost, so it also sees the responses of the layers above, such as a
     // rate limit's.
-    Ok(with_close_after_unread_body(app.merge(dav_app)))
+    Ok(with_unread_body_discarded(app.merge(dav_app)))
 }
 
 /// Allows browser apps on every origin to call the homeserver.
@@ -673,64 +673,124 @@ mod tests {
         assert!(response.is_empty());
     }
 
-    /// Send `request` on a new connection to `socket` and return the
-    /// lower-cased response head.
-    async fn response_head(socket: SocketAddr, request: &str) -> String {
-        let mut connection = TcpStream::connect(socket).await.unwrap();
-        connection.write_all(request.as_bytes()).await.unwrap();
+    /// Send `request` on `connection`, read the whole response and return its
+    /// lower-cased head.
+    async fn exchange(connection: &mut TcpStream, request: &[u8]) -> String {
+        connection.write_all(request).await.unwrap();
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
             head.push(connection.read_u8().await.unwrap());
         }
-        String::from_utf8(head).unwrap().to_lowercase()
+        let head = String::from_utf8(head).unwrap().to_lowercase();
+        let body_length = head
+            .split("\r\n")
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map_or(0, |length| length.parse().unwrap());
+        connection
+            .read_exact(&mut vec![0; body_length])
+            .await
+            .unwrap();
+        head
+    }
+
+    /// The head of a `PUT` to `path` without a session, whose body is framed
+    /// by the header lines in `framing`.
+    fn sessionless_put(path: &str, host: &str, framing: &str) -> Vec<u8> {
+        format!("PUT {path} HTTP/1.1\r\nhost: localhost\r\npubky-host: {host}\r\n{framing}\r\n\r\n")
+            .into_bytes()
+    }
+
+    const REFUSED_UPLOAD_LENGTH: usize = 4 * 1024 * 1024;
+
+    /// A whole `PUT` of [`REFUSED_UPLOAD_LENGTH`] bytes to `path` without a session.
+    fn sessionless_upload(path: &str, host: &str) -> Vec<u8> {
+        let framing = format!("content-length: {REFUSED_UPLOAD_LENGTH}");
+        let mut upload = sessionless_put(path, host, &framing);
+        upload.resize(upload.len() + REFUSED_UPLOAD_LENGTH, 0);
+        upload
     }
 
     #[tokio::test]
     #[pubky_test_utils::test]
-    async fn only_a_response_sent_before_the_upload_is_read_closes_the_connection() {
-        // With and without the WebDAV routes, which are merged in separately.
-        for webdav in [false, true] {
-            let context = AppContext::test_with_config(|c| c.drive.webdav = webdav).await;
-            let server = ClientServer::start(context).await.unwrap();
-            let socket = server.icann_http_socket;
-            only_an_unread_upload_closes_the_connection(socket).await;
-            if webdav {
-                // The read-only share refuses the upload without reading it.
-                let refused = format!(
-                    "PUT /dav/{}/pub/file.txt HTTP/1.1\r\nhost: localhost\r\n\
-                     content-length: 1048576\r\n\r\n",
-                    Keypair::random().public_key().z32()
-                );
-                let head = response_head(socket, &refused).await;
-                assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
-            }
+    async fn upload_refused_unread_is_answered_and_keeps_the_connection() {
+        let server = ClientServer::start(AppContext::test().await).await.unwrap();
+        let host = Keypair::random().public_key().z32();
+        let upload = sessionless_upload("/pub/file.txt", &host);
+        let (first_half, second_half) = upload.split_at(upload.len() / 2);
+        let mut connection = TcpStream::connect(server.icann_http_socket).await.unwrap();
+
+        // The answer comes while the upload is still under way.
+        let head = exchange(&mut connection, first_half).await;
+        assert!(head.starts_with("http/1.1 401 "), "{head}");
+        assert!(!head.contains("\r\nconnection:"), "{head}");
+        connection.write_all(second_half).await.unwrap();
+        // The connection still works once the upload has been sent.
+        let head = exchange(&mut connection, &upload).await;
+        assert!(head.starts_with("http/1.1 401 "), "{head}");
+        assert!(!head.contains("\r\nconnection:"), "{head}");
+    }
+
+    /// The WebDAV routes are merged in separately from the others.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn upload_refused_by_webdav_is_answered() {
+        let context = AppContext::test_with_config(|c| c.drive.webdav = true).await;
+        let server = ClientServer::start(context).await.unwrap();
+        let host = Keypair::random().public_key().z32();
+        let upload = sessionless_upload(&format!("/dav/{host}/pub/file.txt"), &host);
+        let mut connection = TcpStream::connect(server.icann_http_socket).await.unwrap();
+
+        // The read-only share refuses every upload, and dav-server closes the
+        // connection after a refusal itself.
+        let head = exchange(&mut connection, &upload).await;
+        assert!(head.starts_with("http/1.1 405 "), "{head}");
+        assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+    }
+
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn upload_refused_unread_and_not_sure_to_be_discarded_closes_the_connection() {
+        let server = ClientServer::start(AppContext::test().await).await.unwrap();
+        let socket = server.icann_http_socket;
+        let host = Keypair::random().public_key().z32();
+        let put = |framing| sessionless_put("/pub/file.txt", &host, framing);
+
+        // Too large to discard whole. The client hasn't sent it yet.
+        let too_large = put("content-length: 17825792");
+        // Reading this body would ask the client to send it.
+        let awaits_continue = put("content-length: 5\r\nexpect: 100-continue");
+        // Of unknown length, so it may turn out too large to discard whole.
+        let mut chunked = put("transfer-encoding: chunked");
+        chunked.extend_from_slice(b"5\r\nhello\r\n0\r\n\r\n");
+
+        for request in [too_large, awaits_continue, chunked] {
+            let mut connection = TcpStream::connect(socket).await.unwrap();
+            let head = exchange(&mut connection, &request).await;
+            assert!(head.starts_with("http/1.1 401 "), "{head}");
+            assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
         }
     }
 
-    async fn only_an_unread_upload_closes_the_connection(socket: SocketAddr) {
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn stored_upload_and_bodyless_request_keep_the_connection() {
+        let server = ClientServer::start(AppContext::test().await).await.unwrap();
+        let socket = server.icann_http_socket;
         let user = Keypair::random();
         let cookie = signup_cookie_over_http(socket, &user).await;
         let host = user.public_key().z32();
-
-        // No session, so the upload is rejected before it is read. The client
-        // hasn't even sent it yet.
-        let rejected = format!(
-            "PUT /pub/file.txt HTTP/1.1\r\npubky-host: {host}\r\ncontent-length: 1048576\r\n\r\n"
-        );
-        let head = response_head(socket, &rejected).await;
-        assert!(head.starts_with("http/1.1 401 "), "{head}");
-        assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+        let mut connection = TcpStream::connect(socket).await.unwrap();
 
         let stored = format!(
             "PUT /pub/file.txt HTTP/1.1\r\npubky-host: {host}\r\ncookie: {cookie}\r\n\
              content-length: 5\r\n\r\nhello"
         );
-        let head = response_head(socket, &stored).await;
+        let head = exchange(&mut connection, stored.as_bytes()).await;
         assert!(head.starts_with("http/1.1 201 "), "{head}");
         assert!(!head.contains("\r\nconnection:"), "{head}");
 
         let bodyless = format!("GET /pub/file.txt HTTP/1.1\r\npubky-host: {host}\r\n\r\n");
-        let head = response_head(socket, &bodyless).await;
+        let head = exchange(&mut connection, bodyless.as_bytes()).await;
         assert!(head.starts_with("http/1.1 200 "), "{head}");
         assert!(!head.contains("\r\nconnection:"), "{head}");
     }

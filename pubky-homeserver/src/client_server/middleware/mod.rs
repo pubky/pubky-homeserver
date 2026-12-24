@@ -6,8 +6,8 @@
 //!   with optional per-user speed overrides resolved from DB.
 //! - [`storage_metrics`]: Records low-cardinality storage migration metrics.
 //! - [`trace`]: Request/response logging via `tracing`.
-//! - [`unread_body`]: Adds `Connection: close` to HTTP/1 responses sent while the request
-//!   body is unread.
+//! - [`unread_body`]: Discards the request body an HTTP/1 response leaves unread, or adds
+//!   `Connection: close` to the response.
 //!
 //! Authentication and authorization middleware live in [`crate::client_server::auth::middleware`].
 
