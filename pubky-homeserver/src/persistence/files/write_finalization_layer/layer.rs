@@ -3,26 +3,30 @@ use std::{future::Future, sync::Arc};
 use crate::persistence::files::{
     layer_domain_error::LayerDomainError,
     staged_publish_layer::{live_generation, under_expected_generation, ExpectedGeneration},
-    write_check::{checked_copier, CheckedWriter, WriteCheck},
+    write_check::{CheckedWriter, WriteCheck},
 };
 use crate::persistence::sql::{entry::EntryRepository, SqlDb, UnifiedExecutor};
 use crate::services::{events_service::EventsService, user_service::UserService};
 use crate::shared::webdav::EntryPath;
 use opendal::raw::*;
-use opendal::{Capability, OperationContext, Operator, Result};
+use opendal::{Capability, MetadataBuilder, OperationContext, Operator, Result};
 use tracing::Instrument;
 
 use super::{
-    upload_limit::UploadLimit, write_lock, WriteFinalizationDeleter, WriteFinalizationWriter,
+    transfer::{Transfer, TransferKind},
+    upload_limit::UploadLimit,
+    write_lock, WriteFinalizationDeleter, WriteFinalizationWriter,
 };
 
-/// Keeps file entries, events, and user quotas in sync with blob writes and deletes.
+/// Keeps file entries, events, and user quotas in sync with blob writes,
+/// deletes, copies and renames.
 ///
 /// The related database changes are committed together in one transaction.
 /// App-facing operators also reject path collisions; admin operators allow them
-/// so they can repair legacy data. A write or copy is checked for a collision
-/// before its first byte, its close, or the copy reaches the layers
-/// underneath, see [`write_check`](crate::persistence::files::write_check).
+/// so they can repair legacy data. A write is checked for a collision before
+/// its first byte or its close reaches the layers underneath, see
+/// [`write_check`](crate::persistence::files::write_check). A copy or rename
+/// is checked in its finalization, before the blob is touched.
 ///
 /// Blob storage cannot be part of the database transaction. The ways the two
 /// can still diverge are described in the [`files`](crate::persistence::files)
@@ -171,6 +175,11 @@ pub(super) async fn under_generation<T>(
     }
 }
 
+pub(super) fn quota_exceeded_error() -> opendal::Error {
+    opendal::Error::new(opendal::ErrorKind::RateLimited, "User quota exceeded")
+        .set_source(LayerDomainError::DiskSpaceQuotaExceeded)
+}
+
 fn path_collision_error(entry_path: &EntryPath) -> opendal::Error {
     opendal::Error::new(
         opendal::ErrorKind::AlreadyExists,
@@ -229,10 +238,43 @@ impl WriteFinalizationService {
             entry_path,
         }
     }
+
+    /// The copy or rename of `from` to `to`, carried out and finalized on a
+    /// task of its own once the returned future is polled. A caller that
+    /// drops the future cannot then leave a transferred blob without its
+    /// entry. Resolves to the length of the file.
+    fn transfer(
+        &self,
+        ctx: &OperationContext,
+        kind: TransferKind,
+        from: &str,
+        to: &str,
+    ) -> Result<impl Future<Output = Result<u64>> + Send + 'static> {
+        let transfer = Transfer {
+            kind,
+            from: EntryPath::parse_opendal(from)?,
+            to: EntryPath::parse_opendal(to)?,
+        };
+        let backend = self.backend(ctx);
+        let finalizer = self.finalizer.clone();
+        Ok(spawn_finalization(async move {
+            finalizer.finalize_transfer(&backend, &transfer).await
+        }))
+    }
 }
 
-/// Rejects a write or copy to `entry_path` early if it would collide with a
-/// file or folder. The finalization checks again under the lock.
+/// Whether a copy carries a condition the finalization would drop on the way
+/// to the backend. Not `if_not_exists`: the destination must be free anyway.
+fn carries_condition_a_transfer_drops(args: &OpCopy) -> bool {
+    args.if_match().is_some()
+        || args.if_none_match().is_some()
+        || args.if_version_match().is_some()
+        || args.if_version_not_match().is_some()
+        || args.source_version().is_some()
+}
+
+/// Rejects a write to `entry_path` early if it would collide with a file or
+/// folder. The finalization checks again under the lock.
 pub(crate) struct CollisionCheck {
     finalizer: Arc<Finalizer>,
     entry_path: EntryPath,
@@ -299,17 +341,17 @@ impl Service for WriteFinalizationService {
         to: &str,
         args: OpCopy,
     ) -> Result<Self::Copier> {
-        let from = EntryPath::parse_opendal(from)?;
-        let to = EntryPath::parse_opendal(to)?;
-        let check = self.collision_check(to.clone());
-        Ok(checked_copier(
-            check,
-            &self.inner,
-            ctx,
-            from.as_str(),
-            to.as_str(),
-            args,
-        ))
+        if carries_condition_a_transfer_drops(&args) {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::Unsupported,
+                format!("A copy to {to} takes no condition but `if_not_exists`"),
+            ));
+        }
+        let transfer = self.transfer(ctx, TransferKind::Copy, from, to)?;
+        Ok(oio::OneShotCopier::new(async move {
+            let length = transfer.await?;
+            Ok(MetadataBuilder::file(length).build())
+        }))
     }
 
     async fn rename(
@@ -317,14 +359,10 @@ impl Service for WriteFinalizationService {
         ctx: &OperationContext,
         from: &str,
         to: &str,
-        args: OpRename,
+        _args: OpRename,
     ) -> Result<RpRename> {
-        let from = EntryPath::parse_opendal(from)?;
-        let to = EntryPath::parse_opendal(to)?;
-        self.finalizer.collision_preflight(&to).await?;
-        self.inner
-            .rename(ctx, from.as_str(), to.as_str(), args)
-            .await
+        self.transfer(ctx, TransferKind::Rename, from, to)?.await?;
+        Ok(RpRename::default())
     }
 
     async fn stat(&self, ctx: &OperationContext, path: &str, args: OpStat) -> Result<RpStat> {
@@ -396,7 +434,10 @@ pub(crate) mod test_support {
     use tempfile::TempDir;
 
     use crate::observability::Metrics;
-    use crate::persistence::files::test_support::{get_fs_operator, get_memory_operator};
+    use crate::persistence::files::staged_publish_layer::StagedPublishLayer;
+    use crate::persistence::files::test_support::{
+        get_fs_operator, get_memory_operator, Versioned,
+    };
     use crate::persistence::sql::{
         events::{EventEntity, EventRepository, EventVisibility},
         SqlDb,
@@ -440,13 +481,40 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn test_operator_over(db: &SqlDb, backend: opendal::Operator) -> opendal::Operator {
-        backend.layer(WriteFinalizationLayer::new(
+        backend.layer(test_layer(db, true))
+    }
+
+    /// Like [`test_fs_operator`], with the admin operator's policy of not
+    /// enforcing path collisions. The admin share is what copies and renames.
+    pub(in super::super) fn test_admin_fs_operator(db: &SqlDb) -> (opendal::Operator, TempDir) {
+        let (backend, tmp_dir) = get_fs_operator();
+        (backend.layer(test_layer(db, false)), tmp_dir)
+    }
+
+    fn test_layer(db: &SqlDb, enforce_path_collisions: bool) -> WriteFinalizationLayer {
+        WriteFinalizationLayer::new(
             UserService::new(db.clone()),
             db.clone(),
             EventsService::new(db.clone(), Metrics::new().unwrap(), 100),
             None,
-            true,
-        ))
+            enforce_path_collisions,
+        )
+    }
+
+    /// The finalization over a staged publish on a versioned backend, which
+    /// is returned to steer it, with the backend's directory.
+    pub(crate) fn staged_operator(
+        db: &SqlDb,
+    ) -> (opendal::Operator, opendal::Operator, Versioned, TempDir) {
+        let (fs, tmp_dir) = get_fs_operator();
+        let versioned = Versioned::new("7");
+        let backend = fs.layer(versioned.clone()).layer(StagedPublishLayer);
+        (
+            test_operator_over(db, backend.clone()),
+            backend,
+            versioned,
+            tmp_dir,
+        )
     }
 
     /// The error of a backend that throttled a mutation, as an object store
@@ -570,31 +638,14 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use crate::persistence::files::staged_publish_layer::StagedPublishLayer;
-    use crate::persistence::files::test_support::{get_fs_operator, Versioned};
     use crate::persistence::sql::events::EventType;
     use crate::persistence::sql::{entry::EntryRepository, SqlDb};
     use crate::services::user_service::FILE_METADATA_SIZE;
     use crate::shared::webdav::{EntryPath, StoragePath};
-    use tempfile::TempDir;
 
     use super::test_support::{
-        all_events, create_user, test_operator, test_operator_over, user_usage,
+        all_events, create_user, staged_operator, test_operator, user_usage,
     };
-
-    /// The finalization over a staged publish on a versioned backend, which
-    /// is returned to steer it, with the backend's directory.
-    fn staged_operator(db: &SqlDb) -> (opendal::Operator, opendal::Operator, Versioned, TempDir) {
-        let (fs, tmp_dir) = get_fs_operator();
-        let versioned = Versioned::new("7");
-        let backend = fs.layer(versioned.clone()).layer(StagedPublishLayer);
-        (
-            test_operator_over(db, backend.clone()),
-            backend,
-            versioned,
-            tmp_dir,
-        )
-    }
 
     /// End every other connection to the test database: the finalization's
     /// transaction among them.
@@ -678,6 +729,35 @@ mod tests {
             "only the publish was sent; no delete under a stale generation"
         );
         assert!(backend.exists(entry_path.as_str()).await.unwrap());
+    }
+
+    /// A condition of the caller's own is refused: the finalization could not
+    /// pass it on.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn a_copy_with_a_condition_of_its_own_is_refused() {
+        let db = SqlDb::test().await;
+        let (operator, _backend, _versioned, _tmp_dir) = staged_operator(&db);
+        let pubkey = create_user(&db).await;
+        let original = EntryPath::new(pubkey.clone(), StoragePath::new("/pub/a.txt").unwrap());
+        let copy = EntryPath::new(pubkey, StoragePath::new("/pub/b.txt").unwrap());
+        operator
+            .write(original.as_str(), vec![1; 10])
+            .await
+            .unwrap();
+
+        let refusal = operator
+            .copy_with(original.as_str(), copy.as_str())
+            .if_version_match("3")
+            .await
+            .expect_err("the condition cannot be honoured");
+
+        assert_eq!(refusal.kind(), opendal::ErrorKind::Unsupported);
+        assert!(!operator.exists(copy.as_str()).await.unwrap());
+        assert!(matches!(
+            EntryRepository::get_by_path(&copy, &mut db.pool().into()).await,
+            Err(sqlx::Error::RowNotFound)
+        ));
     }
 
     #[tokio::test]

@@ -332,6 +332,17 @@ paths:
       `PROPPATCH` or `LOCK` body returns `400` if it contains a `DOCTYPE`, nests elements
       more than 16 deep, holds more than 512 elements, or has more than 32
       namespaces in scope on one element.
+
+      `COPY` and `MOVE` keep the homeserver's record of each file, its events
+      and the owner's storage usage in step, on every storage backend. The
+      event feed reports a copy as a `PUT` of the new path, and a move as that
+      followed by a `DEL` of the old path. A folder is copied or moved one file
+      at a time, so a request that fails partway has done part of the work:
+      each file is then either at its old path or at its new one. A file the
+      homeserver has no record of is not copied or moved (`404`), and a folder
+      that holds one is moved up to that file. With `Overwrite: T`, the
+      default, an existing destination is deleted before the copy or move is
+      attempted, and stays deleted if that is then refused.
     get:
       tags:
       - Admin

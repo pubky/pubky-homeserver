@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use crate::persistence::files::{
-    layer_domain_error::LayerDomainError, FileMetadata, FileMetadataBuilder,
-};
+use crate::persistence::files::{FileMetadata, FileMetadataBuilder};
 use crate::persistence::sql::{
     entry::{EntryEntity, EntryRepository},
     events::EventType,
@@ -16,8 +14,8 @@ use opendal::{Operator, Result};
 use super::upload_limit::UploadSlot;
 use super::{
     layer::{
-        already_closed, check_no_path_collision, generation_under_lock, spawn_finalization,
-        under_generation, unexpected, Finalizer,
+        already_closed, check_no_path_collision, generation_under_lock, quota_exceeded_error,
+        spawn_finalization, under_generation, unexpected, Finalizer,
     },
     would_exceed_quota, write_bytes_delta, write_lock,
 };
@@ -37,11 +35,7 @@ impl PreparedWrite {
     ) -> Result<Self> {
         let bytes_delta = write_bytes_delta(existing_entry.as_ref(), file_metadata.length as u64);
         if would_exceed_quota(&user, bytes_delta, default_storage_mb) {
-            return Err(opendal::Error::new(
-                opendal::ErrorKind::RateLimited,
-                "User quota exceeded",
-            )
-            .set_source(LayerDomainError::DiskSpaceQuotaExceeded));
+            return Err(quota_exceeded_error());
         }
 
         Ok(Self {

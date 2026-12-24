@@ -188,11 +188,14 @@ mod tests {
     };
     use axum_test::TestServer;
     use base64::Engine;
-    use pubky_common::crypto::Keypair;
+    use pubky_common::crypto::{Keypair, PublicKey};
 
     use crate::admin_server::AdminAuthExt;
-    use crate::persistence::sql::signup_code::SignupCode;
+    use crate::persistence::sql::{entry::EntryRepository, signup_code::SignupCode};
+    use crate::services::user_service::FILE_METADATA_SIZE;
     use crate::shared::quota::{BandwidthQuota, UserQuota};
+    use crate::shared::webdav::{EntryPath, StoragePath};
+    use crate::storage_config::StorageConfigToml;
 
     use super::*;
 
@@ -728,6 +731,163 @@ mod tests {
             .expect_failure()
             .await;
         response.assert_status(axum::http::StatusCode::NOT_FOUND);
+    }
+
+    /// A server over the filesystem backend, which has real folders and a
+    /// rename of its own, with a signed-up user.
+    async fn fs_server_with_user() -> (Arc<AppContext>, TestServer, PublicKey) {
+        let context = AppContext::test_with_config(|config| {
+            config.storage.backend = StorageConfigToml::FileSystem;
+        })
+        .await;
+        let server = create_test_server(&context);
+        let pubkey = Keypair::random().public_key();
+        context.user_service.create(&pubkey).await.unwrap();
+        (context, server, pubkey)
+    }
+
+    /// A WebDAV request, with the admin's credentials, for `path` in
+    /// `pubkey`'s drive.
+    fn dav(
+        server: &TestServer,
+        method: &str,
+        pubkey: &PublicKey,
+        path: &str,
+    ) -> axum_test::TestRequest {
+        server
+            .method(
+                Method::from_bytes(method.as_bytes()).unwrap(),
+                &dav_url(pubkey, path),
+            )
+            .add_header("Authorization", auth_header().as_str())
+    }
+
+    fn dav_url(pubkey: &PublicKey, path: &str) -> String {
+        format!("/dav/{}{path}", pubkey.z32())
+    }
+
+    /// The length the database records for the file at `path`, if it
+    /// records one.
+    async fn entry_length(context: &AppContext, pubkey: &PublicKey, path: &str) -> Option<u64> {
+        let path = EntryPath::new(pubkey.clone(), StoragePath::new(path).unwrap());
+        EntryRepository::get_by_path(&path, &mut context.sql_db.pool().into())
+            .await
+            .map(|entry| entry.content_length)
+            .ok()
+    }
+
+    /// A file manager moves a folder with one `MOVE` and duplicates a file
+    /// with one `COPY`. Both must leave the entries, and so REST and the
+    /// quota, agreeing with where the bytes now are.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_dav_move_and_copy_keep_entries_in_step() {
+        let (context, server, pubkey) = fs_server_with_user().await;
+        let operator = &context.file_service.opendal.admin_operator;
+        for path in ["/pub/docs/a.txt", "/pub/docs/sub/b.txt"] {
+            let key = format!("{}{path}", pubkey.z32());
+            operator.write(&key, "hello").await.unwrap();
+        }
+        // A folder a file manager made and has not put anything in yet.
+        dav(&server, "MKCOL", &pubkey, "/pub/docs/empty/")
+            .await
+            .assert_status(StatusCode::CREATED);
+
+        dav(&server, "MOVE", &pubkey, "/pub/docs/")
+            .add_header("Destination", dav_url(&pubkey, "/pub/notes/"))
+            .await
+            .assert_status(StatusCode::CREATED);
+        dav(&server, "COPY", &pubkey, "/pub/notes/a.txt")
+            .add_header("Destination", dav_url(&pubkey, "/pub/notes/c.txt"))
+            .await
+            .assert_status(StatusCode::CREATED);
+        dav(&server, "COPY", &pubkey, "/pub/notes/sub/")
+            .add_header("Destination", dav_url(&pubkey, "/pub/copied/"))
+            .await
+            .assert_status(StatusCode::CREATED);
+
+        for moved_away in ["/pub/docs/a.txt", "/pub/docs/sub/b.txt"] {
+            let length = entry_length(&context, &pubkey, moved_away).await;
+            assert_eq!(length, None, "{moved_away}");
+        }
+        let files = [
+            "/pub/notes/a.txt",
+            "/pub/notes/sub/b.txt",
+            "/pub/notes/c.txt",
+            "/pub/copied/b.txt",
+        ];
+        for file in files {
+            let length = entry_length(&context, &pubkey, file).await;
+            assert_eq!(length, Some(5), "{file}");
+            dav(&server, "GET", &pubkey, file)
+                .await
+                .assert_text("hello");
+        }
+        dav(&server, "PROPFIND", &pubkey, "/pub/docs/")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        dav(&server, "PROPFIND", &pubkey, "/pub/notes/empty/")
+            .add_header("Depth", "0")
+            .await
+            .assert_status(StatusCode::MULTI_STATUS);
+        let user = context.user_service.get(&pubkey).await.unwrap();
+        assert_eq!(
+            user.used_bytes,
+            files.len() as u64 * (5 + FILE_METADATA_SIZE)
+        );
+    }
+
+    /// A folder holding a file the database does not know is moved up to
+    /// that file: what moved has its entry at the new path, the rest is where
+    /// it was, and the client is told the move failed. Nor is a folder moved
+    /// into itself.
+    #[tokio::test]
+    #[pubky_test_utils::test]
+    async fn test_dav_folder_move_that_cannot_finish_keeps_entries_in_step() {
+        let (context, server, pubkey) = fs_server_with_user().await;
+        let z32 = pubkey.z32();
+        let operator = &context.file_service.opendal.admin_operator;
+        for path in ["/pub/docs/a.txt", "/pub/docs/z.txt"] {
+            operator
+                .write(&format!("{z32}{path}"), "hello")
+                .await
+                .unwrap();
+        }
+
+        dav(&server, "MOVE", &pubkey, "/pub/docs/")
+            .add_header("Destination", dav_url(&pubkey, "/pub/docs/inside/"))
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        let length = entry_length(&context, &pubkey, "/pub/docs/a.txt").await;
+        assert_eq!(length, Some(5));
+
+        // Behind the layer's back, as a copy through the share once left one.
+        let untracked = context
+            .data_path
+            .join("data/files")
+            .join(format!("{z32}/pub/docs/m.txt"));
+        std::fs::write(untracked, "unknown to the database").unwrap();
+
+        let moved = dav(&server, "MOVE", &pubkey, "/pub/docs/")
+            .add_header("Destination", dav_url(&pubkey, "/pub/notes/"))
+            .await;
+
+        assert!(!moved.status_code().is_success(), "{}", moved.status_code());
+        dav(&server, "GET", &pubkey, "/pub/docs/m.txt")
+            .await
+            .assert_text("unknown to the database");
+        // The backend lists in no set order, so either file may have moved
+        // before the move stopped. Each is at one path, with its entry.
+        for (old, new) in [
+            ("/pub/docs/a.txt", "/pub/notes/a.txt"),
+            ("/pub/docs/z.txt", "/pub/notes/z.txt"),
+        ] {
+            let moved = entry_length(&context, &pubkey, new).await.is_some();
+            let stayed = entry_length(&context, &pubkey, old).await.is_some();
+            assert_ne!(stayed, moved, "{old} is at one path");
+            let at = if moved { new } else { old };
+            dav(&server, "GET", &pubkey, at).await.assert_text("hello");
+        }
     }
 
     /// Exceeding user quota through the admin DAV endpoint currently returns 500.
