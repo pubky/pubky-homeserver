@@ -908,6 +908,7 @@ impl SessionCredential for GrantCredential {
         let response = match self.send(request, client).await {
             Err(Error::CredentialRefresh(CredentialRefreshError::Request {
                 status: Some(StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND),
+                ..
             })) => return Ok(None),
             result => result?,
         };
@@ -1610,7 +1611,8 @@ mod tests {
             matches!(
                 &error,
                 Error::CredentialRefresh(CredentialRefreshError::Request {
-                    status: Some(StatusCode::SERVICE_UNAVAILABLE)
+                    status: Some(StatusCode::SERVICE_UNAVAILABLE),
+                    ..
                 })
             ),
             "unexpected error: {error:?}"
@@ -1652,7 +1654,8 @@ mod tests {
         assert!(matches!(
             error,
             Error::CredentialRefresh(CredentialRefreshError::Request {
-                status: Some(StatusCode::SERVICE_UNAVAILABLE)
+                status: Some(StatusCode::SERVICE_UNAVAILABLE),
+                ..
             })
         ));
     }
@@ -1670,9 +1673,43 @@ mod tests {
         assert!(matches!(
             error,
             Error::CredentialRefresh(CredentialRefreshError::Request {
-                status: Some(StatusCode::OK)
+                status: Some(StatusCode::OK),
+                ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn refresh_server_failure_keeps_retry_after() {
+        for (status, headers, expected) in [
+            (429, "Retry-After: 7\r\n", Some(7)),
+            (503, "Retry-After: 7\r\n", Some(7)),
+            (429, "", None),
+            (429, "Retry-After: soon\r\n", None),
+            (429, "Retry-After: 7\r\nRetry-After: 8\r\n", None),
+        ] {
+            let fixture = RequestFailureFixture::new(TestServerBehavior::Reply(
+                format!("HTTP/1.1 {status} Test\r\n{headers}Content-Length: 9\r\n\r\nsensitive")
+                    .into_bytes(),
+            ))
+            .await;
+            let credential = fixture.grant_credential(true);
+
+            let error = credential.refresh(&fixture.client).await.unwrap_err();
+
+            let Error::CredentialRefresh(error) = &error else {
+                panic!("{status} {headers:?}: {error:?}");
+            };
+            assert!(
+                matches!(error, CredentialRefreshError::Request { status: Some(code), .. } if code.as_u16() == status),
+                "{status} {headers:?}: {error:?}"
+            );
+            assert_eq!(
+                error.retry_after(),
+                expected.map(Duration::from_secs),
+                "{status} {headers:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1700,7 +1737,10 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                Error::CredentialRefresh(CredentialRefreshError::Request { status: None })
+                Error::CredentialRefresh(CredentialRefreshError::Request {
+                    status: None,
+                    retry_after: None,
+                })
             ),
             "unexpected error: {error:?}"
         );
@@ -1726,7 +1766,8 @@ mod tests {
         assert!(matches!(
             error,
             Error::CredentialRefresh(CredentialRefreshError::Request {
-                status: Some(StatusCode::SERVICE_UNAVAILABLE)
+                status: Some(StatusCode::SERVICE_UNAVAILABLE),
+                ..
             })
         ));
     }
@@ -1972,7 +2013,7 @@ mod tests {
                     );
                 } else {
                     assert!(
-                        matches!(result, Err(Error::CredentialRefresh(CredentialRefreshError::Request { status: Some(code) })) if code.as_u16() == status),
+                        matches!(result, Err(Error::CredentialRefresh(CredentialRefreshError::Request { status: Some(code), .. })) if code.as_u16() == status),
                         "{status} refresh failure must remain an error"
                     );
                 }
@@ -1996,7 +2037,8 @@ mod tests {
         assert!(matches!(
             result,
             Err(Error::CredentialRefresh(CredentialRefreshError::Request {
-                status: None
+                status: None,
+                ..
             }))
         ));
     }
@@ -2203,7 +2245,8 @@ mod tests {
             matches!(
                 error,
                 Error::CredentialRefresh(CredentialRefreshError::Request {
-                    status: Some(StatusCode::SERVICE_UNAVAILABLE)
+                    status: Some(StatusCode::SERVICE_UNAVAILABLE),
+                    ..
                 })
             ),
             "unexpected refresh error: {error:?}"

@@ -21,7 +21,7 @@ use super::{
 };
 use crate::PubkyHttpClient;
 use crate::errors::{CredentialRefreshError, Error, RequestError, Result};
-use crate::util::{diagnostic_url, read_json_body};
+use crate::util::{diagnostic_url, read_json_body, retry_after};
 
 /// Maximum size, inclusive, of a `/auth/grant/session` response body: a
 /// session id, expiry and capabilities, the same shape as a cookie session
@@ -40,6 +40,7 @@ async fn decode_refreshed_grant_session(response: Response) -> Result<GrantSessi
             }
             _ => CredentialRefreshError::Request {
                 status: Some(status),
+                retry_after: None,
             }
             .into(),
         })
@@ -167,11 +168,13 @@ pub(crate) async fn refresh_grant_session(
     .map_err(redact_refresh_request_error)?;
     let status = response.status();
     if !status.is_success() {
+        let retry_after = retry_after(response.headers());
         // Acquiring then dropping the body stream cancels the unread browser
         // `ReadableStream`; native transports also release the response here.
         drop(response.bytes_stream());
         return Err(CredentialRefreshError::Request {
             status: Some(status),
+            retry_after,
         }
         .into());
     }
@@ -192,11 +195,20 @@ pub(crate) fn grant_proof_body(
 
 fn redact_refresh_request_error(error: Error) -> Error {
     match error {
-        Error::Request(RequestError::Server { status, .. }) => CredentialRefreshError::Request {
+        Error::Request(RequestError::Server {
+            status,
+            retry_after,
+            ..
+        }) => CredentialRefreshError::Request {
             status: Some(status),
+            retry_after,
         }
         .into(),
-        Error::Request(_) => CredentialRefreshError::Request { status: None }.into(),
+        Error::Request(_) => CredentialRefreshError::Request {
+            status: None,
+            retry_after: None,
+        }
+        .into(),
         error => error,
     }
 }
@@ -227,6 +239,8 @@ async fn post_grant_session_response(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod redaction_tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::util::tests::serve_response;
 
@@ -254,10 +268,32 @@ mod redaction_tests {
             assert!(matches!(
                 error,
                 Error::CredentialRefresh(CredentialRefreshError::Request {
-                    status: Some(reqwest::StatusCode::OK)
+                    status: Some(reqwest::StatusCode::OK),
+                    retry_after: None,
                 })
             ));
         }
+    }
+
+    #[test]
+    fn redacted_server_error_keeps_status_and_retry_after() {
+        let retry_after = Some(Duration::from_secs(7));
+        let error = redact_refresh_request_error(
+            RequestError::Server {
+                status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                message: "sensitive".to_string(),
+                retry_after,
+            }
+            .into(),
+        );
+        assert!(!format!("{error:?}").contains("sensitive"));
+        assert!(matches!(
+            error,
+            Error::CredentialRefresh(CredentialRefreshError::Request {
+                status: Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+                retry_after: actual,
+            }) if actual == retry_after
+        ));
     }
 
     #[tokio::test]

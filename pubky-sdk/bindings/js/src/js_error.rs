@@ -89,7 +89,7 @@ impl Display for PubkyErrorName {
 ///
 /// @property name - A machine-readable error code from {@link PubkyErrorName}. Use this for programmatic error handling.
 /// @property message - A human-readable, descriptive error message suitable for logging.
-/// @property data - Optional structured context. For a `RequestError` it is a {@link RequestErrorData}, e.g. `{ reason: "Http", statusCode: 404 }`.
+/// @property data - Optional structured context. For a `RequestError` it is a {@link RequestErrorData}, e.g. `{ reason: "Http", statusCode: 404 }`. A `CredentialRefreshError` uses the same `statusCode` and `retryAfter` fields.
 ///
 /// @example
 /// ```typescript
@@ -178,7 +178,7 @@ impl PubkyError {
         self
     }
 
-    /// Add the server's requested wait, in whole seconds, to request error data.
+    /// Add the server's requested wait, in whole seconds, to the error's data.
     fn with_retry_after(mut self, wait: Option<Duration>) -> Self {
         if let (Some(wait), Some(Value::Object(map))) = (wait, &mut self.data) {
             // The serializer drops the whole payload for integers a JS number
@@ -205,7 +205,7 @@ const TS_PUBKY_ERROR: &str = r#"/**
  *
  * @property name - A machine-readable error code from {@link PubkyErrorName}. Use this for programmatic error handling.
  * @property message - A human-readable, descriptive error message suitable for logging.
- * @property data - Optional structured context. For a `RequestError` it is a {@link RequestErrorData}, e.g. `{ reason: "Http", statusCode: 404 }`.
+ * @property data - Optional structured context. For a `RequestError` it is a {@link RequestErrorData}, e.g. `{ reason: "Http", statusCode: 404 }`. A `CredentialRefreshError` uses the same `statusCode` and `retryAfter` fields.
  *
  * @example
  * ```typescript
@@ -286,7 +286,8 @@ impl From<pubky::Error> for PubkyError {
             // Only errors that carry an HTTP status populate `data.statusCode`.
             pubky::Error::CredentialRefresh(pubky::CredentialRefreshError::Request {
                 status: Some(status),
-            }) => Self::new_with_status(name, &err, status.as_u16()),
+                retry_after,
+            }) => Self::new_with_status(name, &err, status.as_u16()).with_retry_after(*retry_after),
             pubky::Error::CredentialRefresh(pubky::CredentialRefreshError::Oversized {
                 ..
             }) => Self::new(name, &err).with_data(json!({ "reason": "Oversized" })),
@@ -623,6 +624,7 @@ mod tests {
         let server = PubkyError::from(pubky::Error::CredentialRefresh(
             pubky::CredentialRefreshError::Request {
                 status: Some(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+                retry_after: None,
             },
         ));
         assert_eq!(server.name.as_str(), "CredentialRefreshError");
@@ -632,8 +634,23 @@ mod tests {
         );
         assert_eq!(server.data, Some(json!({ "statusCode": 503 })));
 
+        let rate_limited = PubkyError::from(pubky::Error::CredentialRefresh(
+            pubky::CredentialRefreshError::Request {
+                status: Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+                retry_after: Some(Duration::from_secs(7)),
+            },
+        ));
+        assert_eq!(rate_limited.name.as_str(), "CredentialRefreshError");
+        assert_eq!(
+            rate_limited.data,
+            Some(json!({ "statusCode": 429, "retryAfter": 7 }))
+        );
+
         let transport = PubkyError::from(pubky::Error::CredentialRefresh(
-            pubky::CredentialRefreshError::Request { status: None },
+            pubky::CredentialRefreshError::Request {
+                status: None,
+                retry_after: None,
+            },
         ));
         assert_eq!(transport.name.as_str(), "CredentialRefreshError");
         assert_eq!(transport.data, None);

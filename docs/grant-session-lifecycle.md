@@ -64,7 +64,8 @@ the same credential and retries the original replayable HTTP request once with
 the refreshed bearer. It does not
 replay non-cloneable bodies, transport failures, other HTTP errors, or a second
 401. A rejected refresh is returned as `Error::CredentialRefresh`, including
-the HTTP status when available; a revoked grant cannot regain access this way.
+the HTTP status and `Retry-After` delay when available; a revoked grant cannot
+regain access this way.
 This does not coordinate independent applications or replay an interrupted
 application operation. Callers must reconcile uncertain mutation outcomes
 before retrying their own work.

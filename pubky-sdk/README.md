@@ -91,10 +91,11 @@ bodies regardless of `max_error_body_bytes`. Refresh request failures surface
 as `Error::CredentialRefresh(CredentialRefreshError)`; a refresh response over
 the client's byte limit is its `Oversized` variant. Other error categories
 keep their original variants. The refresh request error retains an optional
-HTTP status but redacts HTTP response bodies and request URLs from `Display`
-and `Debug`. Other checked request errors use the captured message. Set the
-limit to `0` to skip error-body reads and use the HTTP status reason as that
-message. Positive limits preserve short messages and mark longer ones with
+HTTP status and the `Retry-After` delay, which `retry_after()` returns, but
+redacts HTTP response bodies and request URLs from `Display` and `Debug`.
+Other checked request errors use the captured message. Set the limit to `0`
+to skip error-body reads and use the HTTP status reason as that message.
+Positive limits preserve short messages and mark longer ones with
 `\n[response body truncated at N bytes]`.
 
 The limit caps captured response bytes. Invalid UTF-8 can expand the message to
