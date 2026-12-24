@@ -10,7 +10,7 @@ Commands and package names assume a Debian-based system (Ubuntu, Debian, etc.), 
 ## Contents
 
 - [Install the Homeserver](#install-the-homeserver)
-    - [Release Binary](#release-binary) | [Build From Source](#build-from-source) ([Cargo](#build-a-binary-with-cargo) | [Docker](#build-a-docker-image))
+    - [Debian Package](#debian-package) | [Release Binary](#release-binary) | [Build From Source](#build-from-source) ([Cargo](#build-a-binary-with-cargo) | [Docker](#build-a-docker-image))
   - [Initialise the Data Directory](#initialise-the-data-directory)
   - [Set Up PostgreSQL](#set-up-postgresql)
     - [Docker](#docker) | [Native](#native) | [Existing](#existing-instance)
@@ -30,6 +30,71 @@ Pick a version and platform from the [releases page](https://github.com/pubky/pu
 PUBKY_VERSION=0.17.0
 PUBKY_PLATFORM=linux-amd64  # or linux-arm64. Alternatively: osx-arm64, osx-amd64, windows-amd64
 ```
+
+### Debian Package
+
+The quickest way on Debian (12 or later) and Ubuntu (24.04 or later), for releases after v0.20.0 (set `PUBKY_VERSION` to one of those). It installs the homeserver as a systemd service with a PostgreSQL database, so you can skip the rest of the setup and continue with [Next Steps](#next-steps).
+
+```bash
+PUBKY_ARCH=$(dpkg --print-architecture)  # amd64 or arm64
+PUBKY_RELEASE=https://github.com/pubky/pubky-homeserver/releases/download/v${PUBKY_VERSION}
+curl -fLO ${PUBKY_RELEASE}/pubky-homeserver_${PUBKY_VERSION}_${PUBKY_ARCH}.deb
+curl -fLO ${PUBKY_RELEASE}/pubky-homeserver-postgres_${PUBKY_VERSION}_all.deb
+sudo apt install ./pubky-homeserver_${PUBKY_VERSION}_${PUBKY_ARCH}.deb ./pubky-homeserver-postgres_${PUBKY_VERSION}_all.deb
+```
+
+To upgrade, do the same with the new version.
+
+The service runs as the system user `pubky-homeserver`. Where other guides say `~/.pubky`, the package uses:
+
+| Path | Contents |
+| --- | --- |
+| `/etc/pubky-homeserver/config.toml` | The configuration. Run `sudo systemctl restart pubky-homeserver` after editing it. |
+| `/var/lib/pubky-homeserver` | The server keypair (`secret`) and the users' files. |
+
+Removing the packages, even with `apt purge`, keeps both directories and the database. Without `secret`, the homeserver's identity cannot be recovered.
+
+#### Use your own database
+
+Install only the first of the two packages. The homeserver then does not start until you set `database_url` in `/etc/pubky-homeserver/config.toml` (see [Set Up PostgreSQL](#set-up-postgresql)) and run:
+
+```bash
+sudo systemctl enable --now pubky-homeserver
+```
+
+#### Move an existing homeserver to the package
+
+If you already run a homeserver with your own [systemd service](#systemd-service), installing the package leaves it alone. To switch to the package, keeping your identity, files and database:
+
+1. Install only the `pubky-homeserver` package.
+
+2. Stop your homeserver and remove its service file and binary:
+
+   ```bash
+   sudo systemctl disable --now pubky-homeserver
+   sudo rm /etc/systemd/system/pubky-homeserver.service /usr/local/bin/pubky-homeserver
+   sudo systemctl daemon-reload
+   ```
+
+3. Copy your data and configuration over:
+
+   ```bash
+   sudo cp -a ~/.pubky/. /var/lib/pubky-homeserver/
+   sudo mv /var/lib/pubky-homeserver/config.toml /etc/pubky-homeserver/config.toml
+   sudo ln -s /etc/pubky-homeserver/config.toml /var/lib/pubky-homeserver/config.toml
+   sudo chown -R pubky-homeserver:pubky-homeserver /var/lib/pubky-homeserver /etc/pubky-homeserver/config.toml
+   sudo chmod 700 /var/lib/pubky-homeserver
+   sudo chmod 660 /etc/pubky-homeserver/config.toml
+   ```
+
+4. Start it, and check that the admin API reports the same public key as before:
+
+   ```bash
+   sudo systemctl enable --now pubky-homeserver
+   curl -s "http://127.0.0.1:6288/info" -H "X-Admin-Password: admin"
+   ```
+
+Keep `~/.pubky` until you have checked that everything works.
 
 ### Release Binary
 

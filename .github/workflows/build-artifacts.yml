@@ -48,6 +48,12 @@ jobs:
       - name: Build Artifacts
         run: .scripts/build-artifacts.sh
 
+      - name: Build Debian packages
+        run: .scripts/build-deb.sh
+
+      - name: Test Debian packages
+        run: .scripts/test-deb.sh
+
       # Upload artifacts to Github
       - name: Gzip artifacts
         run: (cd target && tar -czf github-release.tar.gz github-release)

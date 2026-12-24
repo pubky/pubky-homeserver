@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+UNIT=pubky-homeserver.service
+
+@HAS_FOREIGN_UNIT@
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ] && ! has_foreign_unit; then
+    deb-systemd-invoke stop "$UNIT" || true
+fi
